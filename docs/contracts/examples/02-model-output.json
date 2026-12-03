@@ -1,0 +1,14 @@
+{
+  "action_type": "talk_to",
+  "target_id": "chr_azhe",
+  "affordance_id": "none",
+  "item_id": "none",
+  "item_mode": "none",
+  "utterance": "……是我吃的。對不起，我不知道那是要給文文的。明天我去買兩個回來。",
+  "tone": "apologetic",
+  "share_fact_id": "sec_ate_pudding",
+  "wait_minutes": 0,
+  "intent": "明天出門買兩個布丁，還給文文",
+  "appraisal": { "target_id": "none", "feeling": "none" },
+  "desired_but_unavailable": ""
+}

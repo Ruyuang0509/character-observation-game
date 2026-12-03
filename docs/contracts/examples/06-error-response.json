@@ -1,0 +1,20 @@
+{
+  "schema_version": "cog.v1",
+  "request_id": "req_01jf3kca0d4e6f",
+  "error": {
+    "code": "ILLEGAL_ACTION",
+    "http_status": 422,
+    "message": "Proposal is well-formed but breaks game rules. Nothing was committed; world state is unchanged at version 42.",
+    "retryable": true,
+    "retry_hint": { "kind": "repair_output", "attempts_left": 2 },
+    "violations": [
+      { "code": "OPTION_NOT_OFFERED", "path": "/output/action_type", "detail": "use_item was not among your legal actions: you are carrying nothing." },
+      { "code": "ITEM_NOT_HELD", "path": "/output/item_id", "detail": "You do not have itm_pudding." },
+      { "code": "TARGET_NOT_IN_RANGE", "path": "/output/target_id", "detail": "chr_wenwen is not in the kitchen." }
+    ],
+    "run_id": "run_01jf3k9q7x2m4n",
+    "decision_id": "dec_01jf3kc4m7p2q9",
+    "proposal_id": "prp_01jf3kc9t5v8w1",
+    "current_state_version": 42
+  }
+}

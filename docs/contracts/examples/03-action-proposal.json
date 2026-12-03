@@ -1,0 +1,37 @@
+{
+  "schema_version": "cog.v1",
+  "run_id": "run_01jf3k9q7x2m4n",
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "proposal_id": "prp_01jf3kb5x1y2z3",
+  "base_state_version": 41,
+  "context_digest": "sha256:fc0d015d28c7d4e08ea7a432abd98515c7ac4374f5ccd65d5bb8885480f3dcec",
+  "attempt": 1,
+  "output": {
+    "action_type": "talk_to",
+    "target_id": "chr_azhe",
+    "affordance_id": "none",
+    "item_id": "none",
+    "item_mode": "none",
+    "utterance": "……是我吃的。對不起，我不知道那是要給文文的。明天我去買兩個回來。",
+    "tone": "apologetic",
+    "share_fact_id": "sec_ate_pudding",
+    "wait_minutes": 0,
+    "intent": "明天出門買兩個布丁，還給文文",
+    "appraisal": {
+      "target_id": "none",
+      "feeling": "none"
+    },
+    "desired_but_unavailable": ""
+  },
+  "client_meta": {
+    "provider": "anthropic",
+    "model": "claude-haiku-5-5",
+    "latency_ms": 2140,
+    "usage": {
+      "input_tokens": 412,
+      "output_tokens": 236,
+      "cache_read_input_tokens": 1830,
+      "cache_write_input_tokens": 0
+    }
+  }
+}

@@ -1,0 +1,368 @@
+{
+  "schema_version": "cog.v1",
+  "kind": "character_action",
+  "run_id": "run_01jf3k9q7x2m4n",
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "turn_id": 57,
+  "actor_id": "chr_xiaoqing",
+  "base_state_version": 41,
+  "sim_tick": 2613,
+  "lease_expires_at": "2026-12-04T11:02:30Z",
+  "max_model_calls": 3,
+  "trigger": {
+    "reason": "addressed",
+    "source_event_id": "evt_000311"
+  },
+  "prompt_template_version": "pt_char_action.1",
+  "persona": {
+    "character_id": "chr_xiaoqing",
+    "profile_version": 2,
+    "name": "小晴",
+    "summary": "二十四歲的插畫接案者，和兩位室友合租。嘴硬心軟，怕麻煩別人，壓力大時會偷吃甜食。",
+    "traits": [
+      "內向",
+      "責任感強",
+      "嘴硬",
+      "怕衝突"
+    ],
+    "speech_style": "句子短，常用刪節號開頭；緊張時會先道歉再解釋。不用網路流行語。",
+    "backstory": [
+      "大學念視覺傳達，畢業後在家接案。",
+      "和阿哲是高中同學，兩年前一起搬進來。"
+    ],
+    "long_term_goals": [
+      "年底前把個人畫冊做完。",
+      "學會直接說出自己的需要。"
+    ],
+    "hard_limits": [
+      "不會對室友動手。",
+      "不會拿別人的東西去賣。"
+    ],
+    "secrets": [],
+    "likes": [
+      "甜點",
+      "雨天",
+      "深夜畫圖"
+    ],
+    "dislikes": [
+      "被催稿",
+      "大聲說話"
+    ]
+  },
+  "world_rules": [
+    "這是現代台北的一間三房公寓，沒有超自然事件。",
+    "冰箱裡的食物沒寫名字就算共用，但大家習慣先問一聲。"
+  ],
+  "visible_state": {
+    "clock_label": "第 2 天 19:33",
+    "weather": "rain",
+    "location": {
+      "location_id": "loc_kitchen",
+      "name": "廚房",
+      "exits": [
+        "loc_living"
+      ]
+    },
+    "self": {
+      "needs_words": [
+        "有點餓"
+      ],
+      "mood": "anxious",
+      "inventory": [],
+      "current_intent": "煮一碗泡麵當晚餐",
+      "current_action_label": null
+    },
+    "characters_present": [
+      {
+        "character_id": "chr_azhe",
+        "name": "阿哲",
+        "activity_label": "站在冰箱前，手裡拿著空的布丁盒",
+        "distance_tiles": 2
+      }
+    ],
+    "objects_present": [
+      {
+        "object_id": "obj_stove",
+        "name": "瓦斯爐",
+        "in_use_by": []
+      },
+      {
+        "object_id": "obj_fridge",
+        "name": "冰箱",
+        "in_use_by": [
+          "chr_azhe"
+        ]
+      }
+    ],
+    "recent_perceptions": [
+      {
+        "event_id": "evt_000309",
+        "tick": 2610,
+        "text": "阿哲走進廚房，打開冰箱。"
+      },
+      {
+        "event_id": "evt_000311",
+        "tick": 2612,
+        "text": "阿哲（語氣不耐）對你說：「冰箱裡那個布丁是誰吃的？那是我買給文文的。」"
+      }
+    ]
+  },
+  "relationships_view": [
+    {
+      "character_id": "chr_azhe",
+      "name": "阿哲",
+      "labels": [
+        "roommate",
+        "friend"
+      ],
+      "feeling_words": "喜歡他，信任他，但最近常為家事拌嘴"
+    },
+    {
+      "character_id": "chr_wenwen",
+      "name": "文文",
+      "labels": [
+        "roommate"
+      ],
+      "feeling_words": "有好感，還不太熟"
+    }
+  ],
+  "memories": [
+    {
+      "memory_id": "mem_xq_0042",
+      "epistemic": "witnessed",
+      "text": "昨晚 23:10 我趕稿趕到很煩，打開冰箱吃掉了一個布丁，上面沒寫名字。",
+      "tick": 1390
+    },
+    {
+      "memory_id": "mem_xq_0047",
+      "epistemic": "hearsay",
+      "text": "文文下午說她明天生日，但不想大家特別準備。",
+      "tick": 2340
+    },
+    {
+      "memory_id": "mem_xq_s003",
+      "epistemic": "inferred",
+      "text": "（我的回想，可能不完整）最近和阿哲常為倒垃圾、洗碗這類小事拌嘴，但我其實很在意他怎麼看我。",
+      "tick": 2520
+    }
+  ],
+  "known_threads": [
+    {
+      "thread_id": "thr_missing_pudding",
+      "title": "布丁不見了",
+      "my_view": "阿哲在找吃掉布丁的人，而那個人是我。"
+    }
+  ],
+  "conversation": {
+    "conversation_id": "cnv_0019",
+    "lines": [
+      {
+        "event_id": "evt_000311",
+        "speaker_name": "阿哲",
+        "text": "冰箱裡那個布丁是誰吃的？那是我買給文文的。"
+      }
+    ]
+  },
+  "known_facts": [
+    {
+      "fact_id": "sec_ate_pudding",
+      "text": "昨晚十一點多，是你吃掉了冰箱裡那個布丁，當時沒人看見。",
+      "is_secret": true
+    }
+  ],
+  "legal_actions": [
+    {
+      "action_type": "talk_to",
+      "options": [
+        {
+          "target_id": "chr_azhe",
+          "label": "對阿哲說話",
+          "est_duration_ticks": 1
+        },
+        {
+          "target_id": "room",
+          "label": "對廚房裡的人說話",
+          "est_duration_ticks": 1
+        }
+      ]
+    },
+    {
+      "action_type": "move_to",
+      "options": [
+        {
+          "target_id": "loc_living",
+          "label": "去客廳",
+          "est_duration_ticks": 3
+        },
+        {
+          "target_id": "loc_room_xiaoqing",
+          "label": "回自己房間",
+          "est_duration_ticks": 5
+        }
+      ]
+    },
+    {
+      "action_type": "interact_with",
+      "options": [
+        {
+          "target_id": "obj_stove",
+          "label": "瓦斯爐",
+          "affordance_ids": [
+            "aff_cook"
+          ],
+          "est_duration_ticks": 15
+        }
+      ]
+    },
+    {
+      "action_type": "wait",
+      "options": [
+        {
+          "target_id": "none",
+          "label": "停下來，什麼都不做"
+        }
+      ]
+    }
+  ],
+  "response_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "action_type",
+      "target_id",
+      "affordance_id",
+      "item_id",
+      "item_mode",
+      "utterance",
+      "tone",
+      "share_fact_id",
+      "wait_minutes",
+      "intent",
+      "appraisal",
+      "desired_but_unavailable"
+    ],
+    "properties": {
+      "action_type": {
+        "type": "string",
+        "enum": [
+          "talk_to",
+          "move_to",
+          "interact_with",
+          "wait"
+        ]
+      },
+      "target_id": {
+        "type": "string",
+        "enum": [
+          "none",
+          "room",
+          "chr_azhe",
+          "loc_living",
+          "loc_room_xiaoqing",
+          "obj_stove"
+        ]
+      },
+      "affordance_id": {
+        "type": "string",
+        "enum": [
+          "none",
+          "aff_cook"
+        ]
+      },
+      "item_id": {
+        "type": "string",
+        "enum": [
+          "none"
+        ]
+      },
+      "item_mode": {
+        "type": "string",
+        "enum": [
+          "none"
+        ]
+      },
+      "utterance": {
+        "type": "string",
+        "description": "Spoken words only, at most 280 characters. Empty unless action_type is talk_to. No stage directions."
+      },
+      "tone": {
+        "type": "string",
+        "enum": [
+          "none",
+          "neutral",
+          "warm",
+          "playful",
+          "apologetic",
+          "annoyed",
+          "angry",
+          "sad",
+          "nervous",
+          "teasing",
+          "formal"
+        ]
+      },
+      "share_fact_id": {
+        "type": "string",
+        "enum": [
+          "none",
+          "sec_ate_pudding"
+        ]
+      },
+      "wait_minutes": {
+        "type": "integer",
+        "description": "1 to 60 when action_type is wait, otherwise 0."
+      },
+      "intent": {
+        "type": "string",
+        "description": "What you plan to do next, one short sentence, at most 120 characters."
+      },
+      "appraisal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "target_id",
+          "feeling"
+        ],
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "enum": [
+              "none",
+              "chr_azhe",
+              "chr_wenwen"
+            ]
+          },
+          "feeling": {
+            "type": "string",
+            "enum": [
+              "none",
+              "warmer",
+              "cooler",
+              "more_trust",
+              "less_trust"
+            ]
+          }
+        }
+      },
+      "desired_but_unavailable": {
+        "type": "string",
+        "description": "If you wanted to do something none of the options allow, name it in a few words; otherwise empty."
+      }
+    }
+  },
+  "output_rules": [
+    "Choose exactly one action from legal_actions.",
+    "Use only ids listed in legal_actions; use none, empty text or 0 for fields that do not apply.",
+    "utterance is speech only: no narration, no actions in brackets or asterisks.",
+    "You know only what is in persona, memories, recent_perceptions and conversation. Do not invent what others think or did off-screen.",
+    "Stay consistent with persona.hard_limits and world_rules."
+  ],
+  "read_set": {
+    "chr_xiaoqing": 18,
+    "chr_azhe": 22,
+    "obj_stove": 3,
+    "obj_fridge": 5,
+    "cnv_0019": 1
+  },
+  "context_digest": "sha256:fc0d015d28c7d4e08ea7a432abd98515c7ac4374f5ccd65d5bb8885480f3dcec"
+}

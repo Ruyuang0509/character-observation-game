@@ -1,0 +1,29 @@
+{
+  "schema_version": "cog.v1",
+  "run_id": "run_01jf3k9q7x2m4n",
+  "decision_id": "dec_01jf3kc4m7p2q9",
+  "proposal_id": "prp_01jf3kc9t5v8w1",
+  "base_state_version": 42,
+  "context_digest": "sha256:9d3a5c7e1b2f4a6c8e0d1b3f5a7c9e1d3b5f7a9c1e3d5b7f9a1c3e5d7b9f1a3c",
+  "attempt": 1,
+  "output": {
+    "action_type": "use_item",
+    "target_id": "chr_wenwen",
+    "affordance_id": "none",
+    "item_id": "itm_pudding",
+    "item_mode": "give",
+    "utterance": "",
+    "tone": "none",
+    "share_fact_id": "none",
+    "wait_minutes": 0,
+    "intent": "把布丁拿給文文當生日禮物",
+    "appraisal": { "target_id": "chr_xiaoqing", "feeling": "more_trust" },
+    "desired_but_unavailable": ""
+  },
+  "client_meta": {
+    "provider": "mock",
+    "model": "mock-chaos-1",
+    "latency_ms": 12,
+    "usage": { "input_tokens": 0, "output_tokens": 0 }
+  }
+}

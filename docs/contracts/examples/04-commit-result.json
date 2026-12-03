@@ -1,0 +1,173 @@
+{
+  "schema_version": "cog.v1",
+  "status": "committed",
+  "replayed": false,
+  "run_id": "run_01jf3k9q7x2m4n",
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "proposal_id": "prp_01jf3kb5x1y2z3",
+  "state_version": 42,
+  "sim_tick": 2613,
+  "events": [
+    {
+      "event_id": "evt_000312",
+      "run_id": "run_01jf3k9q7x2m4n",
+      "seq": 312,
+      "state_version": 42,
+      "tick": 2613,
+      "type": "action_started",
+      "actor_id": "chr_xiaoqing",
+      "payload": {
+        "action_type": "talk_to",
+        "target_id": "chr_azhe",
+        "end_tick": 2614,
+        "path": [ { "x": 4, "y": 3 }, { "x": 5, "y": 3 } ],
+        "reserved_object_ids": [],
+        "animation_key": "talk_gesture"
+      },
+      "source": "model",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": "prp_01jf3kb5x1y2z3",
+      "cause_event_ids": ["evt_000311"],
+      "perceived_by": ["chr_xiaoqing", "chr_azhe"],
+      "log_text": "小晴走近阿哲。"
+    },
+    {
+      "event_id": "evt_000313",
+      "run_id": "run_01jf3k9q7x2m4n",
+      "seq": 313,
+      "state_version": 42,
+      "tick": 2613,
+      "type": "utterance",
+      "actor_id": "chr_xiaoqing",
+      "payload": {
+        "conversation_id": "cnv_0019",
+        "addressee_ids": ["chr_azhe"],
+        "text": "……是我吃的。對不起，我不知道那是要給文文的。明天我去買兩個回來。",
+        "tone": "apologetic",
+        "shared_fact_id": "sec_ate_pudding"
+      },
+      "source": "model",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": "prp_01jf3kb5x1y2z3",
+      "cause_event_ids": ["evt_000311"],
+      "perceived_by": ["chr_xiaoqing", "chr_azhe"],
+      "log_text": "小晴（帶著歉意）對阿哲說：「……是我吃的。對不起，我不知道那是要給文文的。明天我去買兩個回來。」"
+    },
+    {
+      "event_id": "evt_000314",
+      "run_id": "run_01jf3k9q7x2m4n",
+      "seq": 314,
+      "state_version": 42,
+      "tick": 2613,
+      "type": "knowledge_gained",
+      "actor_id": "chr_azhe",
+      "payload": { "fact_id": "sec_ate_pudding", "via": "told", "from_id": "chr_xiaoqing" },
+      "source": "rule",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": "prp_01jf3kb5x1y2z3",
+      "cause_event_ids": ["evt_000313"],
+      "perceived_by": ["chr_azhe"],
+      "log_text": "阿哲知道了：布丁是小晴吃的。"
+    },
+    {
+      "event_id": "evt_000315",
+      "run_id": "run_01jf3k9q7x2m4n",
+      "seq": 315,
+      "state_version": 42,
+      "tick": 2613,
+      "type": "relationship_changed",
+      "actor_id": "chr_azhe",
+      "payload": {
+        "from_id": "chr_azhe",
+        "to_id": "chr_xiaoqing",
+        "delta": { "affinity": 1, "trust": 3 },
+        "after": { "affinity": 41, "trust": 58, "familiarity": 70 },
+        "reason_code": "rr_confessed_when_asked"
+      },
+      "source": "rule",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": "prp_01jf3kb5x1y2z3",
+      "cause_event_ids": ["evt_000313"],
+      "perceived_by": [],
+      "log_text": "阿哲對小晴的信任上升了。"
+    },
+    {
+      "event_id": "evt_000316",
+      "run_id": "run_01jf3k9q7x2m4n",
+      "seq": 316,
+      "state_version": 42,
+      "tick": 2613,
+      "type": "thread_closed",
+      "actor_id": null,
+      "payload": { "thread_id": "thr_missing_pudding", "status": "resolved", "condition_id": "cond_culprit_known", "title": "布丁不見了" },
+      "source": "rule",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": "prp_01jf3kb5x1y2z3",
+      "cause_event_ids": ["evt_000314"],
+      "perceived_by": [],
+      "log_text": "「布丁不見了」告一段落：阿哲知道是誰吃的了。"
+    }
+  ],
+  "changed": {
+    "characters": [
+      {
+        "character_id": "chr_xiaoqing",
+        "entity_version": 19,
+        "status": "active",
+        "location_id": "loc_kitchen",
+        "position": { "x": 5, "y": 3 },
+        "current_action": {
+          "action_type": "talk_to",
+          "target_id": "chr_azhe",
+          "path": [ { "x": 4, "y": 3 }, { "x": 5, "y": 3 } ],
+          "started_tick": 2613,
+          "end_tick": 2614,
+          "interruptible": true,
+          "started_event_id": "evt_000312"
+        },
+        "needs": { "hunger": 55, "energy": 40, "social": 30, "fun": 45 },
+        "mood": { "valence": -10, "arousal": 55, "label": "embarrassed" },
+        "inventory": [],
+        "short_term_intent": { "text": "明天出門買兩個布丁，還給文文", "set_tick": 2613, "set_by_event_id": "evt_000312" },
+        "conversation_id": "cnv_0019"
+      }
+    ],
+    "relationships": [
+      {
+        "from_id": "chr_azhe",
+        "to_id": "chr_xiaoqing",
+        "affinity": 41,
+        "trust": 58,
+        "familiarity": 70,
+        "labels": ["roommate", "friend"],
+        "last_change_event_ids": ["evt_000315", "evt_000287"]
+      }
+    ],
+    "objects": [],
+    "items": [],
+    "threads": [
+      {
+        "thread_id": "thr_missing_pudding",
+        "kind": "mystery",
+        "title": "布丁不見了",
+        "participant_ids": ["chr_azhe", "chr_xiaoqing", "chr_wenwen"],
+        "status": "resolved",
+        "opened_event_id": "evt_000309",
+        "opened_tick": 2610,
+        "deadline_tick": 4050,
+        "conditions": [
+          { "condition_id": "cond_culprit_known", "type": "knowledge_known_by", "params": { "character_id": "chr_azhe", "fact_id": "sec_ate_pudding" }, "outcome": "resolved" },
+          { "condition_id": "cond_deadline", "type": "flag_set", "params": { "flag": "deadline_passed" }, "outcome": "abandoned" }
+        ],
+        "beat_event_ids": ["evt_000309", "evt_000311", "evt_000313", "evt_000314"],
+        "escalation_level": 0,
+        "closed_event_id": "evt_000316"
+      }
+    ]
+  },
+  "memories_written": ["mem_xq_0048", "mem_az_0061"],
+  "pending_decisions": [
+    { "actor_id": "chr_azhe", "reason": "addressed", "source_event_id": "evt_000313", "not_before_tick": 2614 }
+  ],
+  "state_hash": "sha256:6f1c2d0a9b8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a"
+}
