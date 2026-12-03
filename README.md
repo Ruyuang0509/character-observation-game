@@ -2,7 +2,7 @@
 
 玩家設定角色、關係與世界，看角色在 2D 公寓裡自己生活、對話，故事由角色的動機與行動後果推進。角色決策由玩家自備金鑰的 AI 模型提出，遊戲後端驗證後才成立。
 
-目前只有規格，還沒有程式碼。
+目前有規格、資料契約，以及 P0 實測頁（[tools/p0-probe](tools/p0-probe/README.md)：從瀏覽器直連 Claude，量延遲、用量與錯誤處理）。
 
 - 規格：[docs/character-observation-game-spec.md](docs/character-observation-game-spec.md)
 - 資料契約：[docs/contracts/](docs/contracts/)

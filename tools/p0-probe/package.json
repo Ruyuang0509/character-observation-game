@@ -1,0 +1,17 @@
+{
+  "name": "cog-p0-probe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5180",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "selftest": "node scripts/selftest.mjs",
+    "mock": "node scripts/mock-anthropic.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.1"
+  }
+}
