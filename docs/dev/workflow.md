@@ -23,7 +23,8 @@
 
 - **以套件為界**：`packages/engine`、`packages/contracts`、`apps/server`、`apps/web`、新套件各歸一份工作。兩份工作不改同一個套件。
 - **契約先行**：要改 `packages/contracts` 的工作先單獨做完並合併，其他工作再從它開分支。
-- **各自安裝**：每個 worktree 都要自己 `npm install`（node_modules 不共用）。
+- **各自安裝**：每個 worktree 都要自己安裝（node_modules 不共用）。在你的 Windows 電腦上用 `npm ci --ignore-scripts`：一般的 `npm install` 會讓 better-sqlite3 去編譯原生模組，而電腦上沒有 Visual Studio（套件本身附 Windows 預編檔，不需要編譯）。`new-worktree.ps1 -Install` 已經這樣做。
+- **Codex 參數**：模型用 `gpt-5.6-sol`，沙箱加 `-c windows.sandbox=unelevated`；兩支腳本已內建。
 - 做完、審完、合併後用 `git worktree remove ..\cog-wt\<名稱>` 收掉。
 
 ## 3. 分工
