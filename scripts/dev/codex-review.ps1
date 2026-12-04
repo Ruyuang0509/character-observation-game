@@ -3,9 +3,10 @@
 param(
   [Parameter(Mandatory = $true)][string]$Base,
   [string]$Model = "gpt-5.6-sol",
-  [string[]]$CodexArgs = @("--sandbox", "read-only")
+  [string[]]$CodexArgs = @("--sandbox", "read-only", "-c", "windows.sandbox=unelevated")
 )
 $ErrorActionPreference = "Continue"
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $repo = (git rev-parse --show-toplevel).Trim()
 Set-Location $repo
 $runDir = Join-Path $repo ".codex-run"
@@ -19,6 +20,8 @@ Look for correctness bugs, missed requirements from any brief under docs/dev/bri
 List findings most severe first. For each: file:line, what is wrong, why it matters, a suggested fix. Say plainly if you found nothing serious.
 Do not edit files.
 "@
-$prompt | codex exec -m $Model @CodexArgs --output-last-message $out - *>&1 | Out-Null
-Write-Output "Review written to $out"
-exit $LASTEXITCODE
+$log = Join-Path $runDir "review-$stamp.log"
+$prompt | codex exec -m $Model @CodexArgs -C $repo --output-last-message $out - *>&1 | Set-Content -Encoding utf8 $log
+$exit = $LASTEXITCODE
+Write-Output "Review (exit $exit) written to $out; log: $log"
+exit $exit

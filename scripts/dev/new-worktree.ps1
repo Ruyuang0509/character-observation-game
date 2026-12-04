@@ -2,7 +2,7 @@
 # Usage: .\scripts\dev\new-worktree.ps1 -Name provider -Base claude/project-thread-h7n99l
 param(
   [Parameter(Mandatory = $true)][string]$Name,
-  [string]$Base = "main",
+  [string]$Base = "master",
   [string]$Branch = "codex/$Name",
   [switch]$Install
 )
@@ -19,7 +19,12 @@ if ($LASTEXITCODE -ne 0) { throw "git worktree add failed" }
 
 if ($Install) {
   Push-Location $path
-  try { npm install } finally { Pop-Location }
+  # --ignore-scripts: better-sqlite3 ships win32 prebuilds, but npm's default install step
+  # runs node-gyp, which fails on machines without Visual Studio build tools.
+  try {
+    npm ci --ignore-scripts
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+  } finally { Pop-Location }
 }
 Write-Output "Worktree: $path"
 Write-Output "Branch:   $Branch (from origin/$Base)"

@@ -5,10 +5,17 @@ param(
   [Parameter(Mandatory = $true)][string]$Task,
   [Parameter(Mandatory = $true)][string]$Brief,
   [string]$Model = "gpt-5.6-sol",
-  [string[]]$CodexArgs = @("--sandbox", "workspace-write"),
+  # Windows: the elevated sandbox needs codex-windows-sandbox-setup.exe, which is often missing;
+  # the unelevated sandbox still confines writes. Network is on so Codex can npm install.
+  [string[]]$CodexArgs = @(
+    "--sandbox", "workspace-write",
+    "-c", "windows.sandbox=unelevated",
+    "-c", "sandbox_workspace_write.network_access=true"
+  ),
   [switch]$NoPush
 )
 $ErrorActionPreference = "Continue"
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)  # prompt is piped to codex as UTF-8
 $repo = (git rev-parse --show-toplevel).Trim()
 Set-Location $repo
 $runDir = Join-Path $repo ".codex-run\$Task"
@@ -32,7 +39,7 @@ When you finish, print a short summary: what you built, test results, anything l
 
 $log = Join-Path $runDir "codex.log"
 $last = Join-Path $runDir "last-message.md"
-$prompt | codex exec -m $Model @CodexArgs --output-last-message $last - *>&1 | Tee-Object -FilePath $log
+$prompt | codex exec -m $Model @CodexArgs -C $repo --output-last-message $last - *>&1 | Tee-Object -FilePath $log
 $exit = $LASTEXITCODE
 
 # Commit first, review later: nothing Codex wrote can be lost to a stalled review step.
