@@ -2,9 +2,8 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "src",
-    "types": [
-      "node"
-    ]
+    "lib": ["ES2023", "DOM"],
+    "types": ["node", "@playwright/test"]
   },
   "include": [
     "src/**/*.ts"

@@ -359,6 +359,9 @@ describe("Milestone 3 HTTP API", () => {
     expect(firstResult.response.status).toBe(200);
     const stale = await submit(client, shared.runId, shared.epoch, later, proposal(later, "prp_reserve00002", interact(later)));
     expectError(stale as unknown as JsonResponse<ErrorResponse>, "STALE_CONTEXT", 409);
+    const refreshed = await decision(client, shared.runId, shared.epoch, "chr_azhe");
+    expect(refreshed.decision_id).not.toBe(later.decision_id);
+    expect(refreshed.context_digest).not.toBe(later.context_digest);
   });
 
   it("scopes idempotency keys to the run so another player cannot replay a foreign result", async () => {

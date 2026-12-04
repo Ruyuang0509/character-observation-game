@@ -7,3 +7,6 @@ __pycache__/
 .env
 .env.*
 .npm-cache/
+tests/acceptance/test-results/
+tests/acceptance/.playwright.sqlite*
+playwright-report/

@@ -193,7 +193,7 @@ function commitResult(before: EngineState, after: EngineState, events: EngineSta
     pending_decisions: after.pendingDecisions,
     state_hash: after.world.state_hash,
   };
-  if (!commitResultValidator(result)) throw new AppError("INTERNAL");
+  if (!commitResultValidator(result)) throw selfCheckFailure("commitResultValidator", commitResultValidator.errors);
   return result;
 }
 
@@ -247,7 +247,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     events: run.state.events,
     event_chain_head: run.state.eventChainHead,
   };
-  if (!saveSnapshotValidator(snapshot)) throw new AppError("INTERNAL");
+  if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
   return snapshot;
 }
 
@@ -356,6 +356,18 @@ function stateFromSnapshot(
   };
 }
 
+// A response that fails its own contract is a server bug: report INTERNAL, and with COG_DEBUG_ERRORS=1 log which
+// contract failed and the validator's error paths (schema paths only, no payload values).
+function selfCheckFailure(contract: string, errors: unknown): AppError {
+  if (process.env["COG_DEBUG_ERRORS"] === "1") {
+    const paths = Array.isArray(errors)
+      ? errors.map((entry) => isRecord(entry) ? String(entry["instancePath"]) + " " + String(entry["message"]) : "?")
+      : [];
+    console.error("[cog-server] response failed its contract", contract, paths.slice(0, 10));
+  }
+  return new AppError("INTERNAL");
+}
+
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
   const database = new GameDatabase(options.databasePath ?? process.env["COG_DATABASE_PATH"] ?? "cog.sqlite");
   const clock = options.clock ?? { now: () => new Date() };
@@ -437,6 +449,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   });
 
   app.setErrorHandler((caught, request, reply) => {
+    // Opt-in diagnostics: logs the error (never request bodies or headers) when COG_DEBUG_ERRORS=1.
+    if (process.env["COG_DEBUG_ERRORS"] === "1" && !(caught instanceof AppError)) {
+      console.error("[cog-server] unexpected error on", request.method, request.routeOptions.url, caught);
+    }
     const error = caught instanceof AppError
       ? caught
       : (isRecord(caught) && (caught["code"] === "FST_ERR_CTP_INVALID_JSON" || caught["statusCode"] === 400))
@@ -543,7 +559,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         stopped_by: ticks < body.max_ticks ? "decision_grace" : "max_ticks",
         state_hash: advanced.newState.world.state_hash,
       };
-      if (!validatorFor<AdvanceResponse>("AdvanceResponse")(response)) throw new AppError("INTERNAL");
+      { const selfCheck = validatorFor<AdvanceResponse>("AdvanceResponse"); if (!selfCheck(response)) throw selfCheckFailure("AdvanceResponse", selfCheck.errors); }
       return response;
     }));
 
@@ -556,8 +572,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       const existing = database.getOpenDecision(run.runId, body.actor_id);
       if (existing !== undefined && clock.now().getTime() <= existing.expiresAtMs) {
-        reply.status(201);
-        return existing.context;
+        if (!isReadSetStale(run.state, existing.readSet)) {
+          reply.status(201);
+          return existing.context;
+        }
+        database.expireDecision(existing.decisionId);
       }
       if (existing !== undefined) database.expireDecision(existing.decisionId);
       const decisionId = id("dec");
@@ -575,7 +594,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         maxModelCalls,
       });
       const context = issued.context;
-      if (!decisionContextValidator(context)) throw new AppError("INTERNAL");
+      if (!decisionContextValidator(context)) throw selfCheckFailure("decisionContextValidator", decisionContextValidator.errors);
       const nextState: EngineState = {
         ...issued.newState,
         runtime: {
@@ -748,7 +767,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.get<{ Params: { saveId: string } }>("/v1/saves/:saveId/export", async (request) => {
     const snapshot = database.getSave(request.params.saveId, playerId(request));
     if (snapshot === undefined) throw new AppError("RUN_NOT_FOUND");
-    if (!saveSnapshotValidator(snapshot)) throw new AppError("INTERNAL");
+    if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
     return snapshot;
   });
 

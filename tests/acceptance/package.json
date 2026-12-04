@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "playwright test --trace off",
     "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@cog/server": "0.1.0",
+    "@playwright/test": "1.65.2",
+    "vite": "8.4.1"
   }
 }

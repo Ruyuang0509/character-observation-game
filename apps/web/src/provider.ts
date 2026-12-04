@@ -1,0 +1,48 @@
+import { modelOutputValidator, type DecisionContext, type ModelOutput } from "@cog/contracts";
+
+export interface RepairInstruction {
+  readonly kind: "format" | "rules" | "stale";
+  readonly details: string[];
+}
+
+export type ProviderResult =
+  | { readonly kind: "success"; readonly output: unknown; readonly latencyMs: number }
+  | { readonly kind: "refusal"; readonly latencyMs: number }
+  | { readonly kind: "timeout"; readonly latencyMs: number }
+  | { readonly kind: "bad_output"; readonly latencyMs: number };
+
+export interface ProposalProvider {
+  readonly id: string;
+  request(context: DecisionContext, repair?: RepairInstruction): Promise<ProviderResult>;
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+export function whitelistModelOutput(value: unknown): ModelOutput | null {
+  const source = record(value);
+  if (source === null) return null;
+  const appraisalSource = record(source["appraisal"]);
+  if (appraisalSource === null) return null;
+  const candidate = {
+    action_type: source["action_type"],
+    target_id: source["target_id"],
+    affordance_id: source["affordance_id"],
+    item_id: source["item_id"],
+    item_mode: source["item_mode"],
+    utterance: source["utterance"],
+    tone: source["tone"],
+    share_fact_id: source["share_fact_id"],
+    wait_minutes: source["wait_minutes"],
+    intent: source["intent"],
+    appraisal: {
+      target_id: appraisalSource["target_id"],
+      feeling: appraisalSource["feeling"],
+    },
+    desired_but_unavailable: source["desired_but_unavailable"],
+  };
+  return modelOutputValidator(candidate) ? candidate : null;
+}

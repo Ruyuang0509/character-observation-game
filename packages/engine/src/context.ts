@@ -262,7 +262,8 @@ export function buildDecisionContext(
       })),
       recent_perceptions: state.events
         .filter((event) => (event.perceived_by as readonly string[]).includes(actor.character_id))
-        .slice(-20)
+        // The contract caps recent_perceptions at 12; spec 5.5 drops the oldest perceptions first.
+        .slice(-12)
         .map((event) => ({ event_id: event.event_id, tick: event.tick, text: event.log_text })),
     },
     relationships_view: state.world.relationships
