@@ -175,9 +175,11 @@ export function buildDecisionContext(
       is_secret: knowledge.fact_id.startsWith("sec_"),
     }));
   const legalActions = legalActionsFor(state, actor.character_id);
+  // Spec 5.8: unrelated changes must not invalidate a decision. Present
+  // bystanders are visible context, but talk/give range and awake state are
+  // re-checked by the rules at apply time, so their versions do not belong here.
   const readIds = [
     actor.character_id,
-    ...present.map((character) => character.character_id),
     ...objects.map((object) => object.object_id),
     ...actor.inventory,
     ...(actor.conversation_id === null ? [] : [actor.conversation_id]),

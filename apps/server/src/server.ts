@@ -40,6 +40,7 @@ import {
   canonicalJson,
   createBuiltInSample,
   createEngineState,
+  entityVersion,
   isReadSetStale,
   issueDecision,
   nextEventChainHash,
@@ -161,6 +162,23 @@ function createInitialState(body: CreateRunBody, runId: string, seed: string): E
       { kind: "location" as const, id: firstLocation.location_id },
     ])),
   });
+}
+
+function retainOpenDecisionRecords(
+  state: EngineState,
+  openDecisionIds: ReadonlySet<string>,
+): EngineState {
+  const decisions = Object.fromEntries(Object.entries(state.runtime.decisions)
+    .filter(([decisionId]) => openDecisionIds.has(decisionId)));
+  if (Object.keys(decisions).length === Object.keys(state.runtime.decisions).length) return state;
+  return { ...state, runtime: { ...state.runtime, decisions } };
+}
+
+function removeActorDecisionRecords(state: EngineState, actorId: string): EngineState {
+  const decisions = Object.fromEntries(Object.entries(state.runtime.decisions)
+    .filter(([, decision]) => decision.actorId !== actorId));
+  if (Object.keys(decisions).length === Object.keys(state.runtime.decisions).length) return state;
+  return { ...state, runtime: { ...state.runtime, decisions } };
 }
 
 function changedBetween(before: EngineState, after: EngineState): CommitResult["changed"] {
@@ -327,13 +345,14 @@ function stateFromSnapshot(
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
-  const lastModelDecisionTick = Object.fromEntries(snapshot.profiles.map((profile) => [
-    profile.character_id,
-    events.reduce((latest, event) =>
-      event.actor_id === profile.character_id && (event.source === "model" || event.source === "fallback")
-        ? Math.max(latest, event.tick)
-        : latest, snapshot.world_config.time.start_tick),
-  ]));
+  const lastModelDecisionTick = Object.fromEntries(snapshot.profiles.flatMap((profile) => {
+    const modelTicks = events
+      .filter((event) => event.actor_id === profile.character_id && event.source === "model")
+      .map((event) => event.tick);
+    return modelTicks.length === 0
+      ? []
+      : [[profile.character_id, Math.max(...modelTicks)]];
+  }));
   const items = Object.fromEntries(snapshot.world_config.items.map((definition) => [
     definition.item_id,
     { definition, ownerId: previousRuntime?.items[definition.item_id]?.ownerId ?? null },
@@ -532,23 +551,39 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         database.expireDecision(decision.decisionId);
         return false;
       });
+      const reconciledState = retainOpenDecisionRecords(
+        run.state,
+        new Set(open.map((decision) => decision.decisionId)),
+      );
       const remaining = open.length === 0
         ? body.max_ticks
         : Math.max(0, Math.min(...open.map((decision) => decision.issuedTick + graceTicks - run.state.world.sim_tick)));
       const ticks = Math.min(body.max_ticks, remaining);
       if (ticks === 0) {
+        if (reconciledState !== run.state) {
+          database.commitState(
+            run.runId,
+            reconciledState,
+            run.state.events.length,
+            run.state.memories.length,
+          );
+        }
         const response: AdvanceResponse = {
           schema_version: "cog.v1",
-          state_version: run.state.world.state_version,
-          sim_tick: run.state.world.sim_tick,
+          state_version: reconciledState.world.state_version,
+          sim_tick: reconciledState.world.sim_tick,
           events: [],
-          pending_decisions: run.state.pendingDecisions,
+          pending_decisions: reconciledState.pendingDecisions,
           stopped_by: "decision_grace",
-          state_hash: run.state.world.state_hash,
+          state_hash: reconciledState.world.state_hash,
         };
         return response;
       }
-      const advanced = advance(run.state, ticks, new SeededRng(run.state.world.rng_state));
+      const advanced = advance(
+        reconciledState,
+        ticks,
+        new SeededRng(reconciledState.world.rng_state),
+      );
       database.commitState(run.runId, advanced.newState, run.state.events.length, run.state.memories.length);
       const response: AdvanceResponse = {
         schema_version: "cog.v1",
@@ -579,13 +614,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         database.expireDecision(existing.decisionId);
       }
       if (existing !== undefined) database.expireDecision(existing.decisionId);
+      const decisionState = removeActorDecisionRecords(run.state, body.actor_id);
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
       const countRow = database.raw.prepare("SELECT COUNT(*) AS count FROM decisions WHERE run_id = ?")
         .get(run.runId) as { count: number };
-      const trigger = run.state.pendingDecisions.find((pending) =>
-        pending.actor_id === body.actor_id && pending.not_before_tick <= run.state.world.sim_tick);
-      const issued = issueDecision(run.state, {
+      const trigger = decisionState.pendingDecisions.find((pending) =>
+        pending.actor_id === body.actor_id && pending.not_before_tick <= decisionState.world.sim_tick);
+      const issued = issueDecision(decisionState, {
         actorId: body.actor_id,
         decisionId,
         turnId: countRow.count + 1,
@@ -678,6 +714,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       if (isReadSetStale(run.state, decision.readSet)) {
+        if (process.env["COG_DEBUG_ERRORS"] === "1") {
+          const changed = Object.entries(decision.readSet)
+            .filter(([entityId, version]) => entityVersion(run.state, entityId) !== version)
+            .map(([entityId, version]) => entityId + ":" + version + "->" + String(entityVersion(run.state, entityId)));
+          console.error("[cog-server] stale context", decision.context.actor_id, changed.join(" "));
+        }
         database.recordDecisionAttempt(decision.decisionId);
         throw new AppError("STALE_CONTEXT", {
           details: {

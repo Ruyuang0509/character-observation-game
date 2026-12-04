@@ -9,6 +9,7 @@ declare global {
       schedulerErrorResponseCount: number;
       replayHashMatches: boolean | null;
       replayComparisons: Array<{ stateVersion: number; expected: string; actual: string; matches: boolean }>;
+      replayAnimationRunning: boolean;
       renderedPositions: Record<string, Position>;
       currentRunId: string | null;
       runLockEpoch: number | null;

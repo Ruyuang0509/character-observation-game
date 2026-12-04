@@ -364,6 +364,94 @@ describe("Milestone 3 HTTP API", () => {
     expect(refreshed.context_digest).not.toBe(later.context_digest);
   });
 
+  it("does not stale an open decision when a present bystander walks away", async () => {
+    const { client } = await startServer({ decisionGraceTicks: 20 });
+    const { runId, epoch } = await createRun(client, "wld_bystander_walk");
+    const observer = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(observer.read_set).not.toHaveProperty("chr_azhe");
+
+    const before = await client.json<{ characters: Array<{
+      character_id: string;
+      position: { x: number; y: number };
+    }> }>("/v1/runs/" + runId + "/state");
+    const walker = await decision(client, runId, epoch, "chr_azhe");
+    const walking = await submit(
+      client,
+      runId,
+      epoch,
+      walker,
+      proposal(walker, "prp_walkaway0001", {
+        ...waitOutput(0),
+        action_type: "move_to",
+        target_id: "loc_living",
+      }),
+    );
+    expect(walking.response.status).toBe(200);
+    const advanced = await client.post(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    const after = await client.json<{ characters: Array<{
+      character_id: string;
+      position: { x: number; y: number };
+    }> }>("/v1/runs/" + runId + "/state");
+    const positionFor = (characters: Array<{
+      character_id: string;
+      position: { x: number; y: number };
+    }>, actorId: string): { x: number; y: number } | undefined =>
+      characters.find((character) => character.character_id === actorId)?.position;
+    expect(positionFor(after.body.characters, "chr_azhe"))
+      .not.toEqual(positionFor(before.body.characters, "chr_azhe"));
+
+    const committed = await submit(
+      client,
+      runId,
+      epoch,
+      observer,
+      proposal(observer, "prp_afterwalk001"),
+    );
+    expect(committed.response.status).toBe(200);
+  });
+
+  it("does not stale an actor's context for passive need drift", async () => {
+    const { client } = await startServer({ decisionGraceTicks: 20 });
+    const { runId, epoch } = await createRun(client, "wld_actor_drift");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const before = await client.json<{ characters: Array<{
+      character_id: string;
+      entity_version: number;
+      needs: Record<string, number>;
+    }> }>("/v1/runs/" + runId + "/state");
+    const advanced = await client.post(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 10 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    const after = await client.json<{ characters: Array<{
+      character_id: string;
+      entity_version: number;
+      needs: Record<string, number>;
+    }> }>("/v1/runs/" + runId + "/state");
+    const beforeActor = before.body.characters.find((character) =>
+      character.character_id === "chr_xiaoqing");
+    const afterActor = after.body.characters.find((character) =>
+      character.character_id === "chr_xiaoqing");
+    expect(afterActor?.needs).not.toEqual(beforeActor?.needs);
+    expect(afterActor?.entity_version).toBe(beforeActor?.entity_version);
+
+    const committed = await submit(
+      client,
+      runId,
+      epoch,
+      context,
+      proposal(context, "prp_afterdrift01"),
+    );
+    expect(committed.response.status).toBe(200);
+  });
+
   it("scopes idempotency keys to the run so another player cannot replay a foreign result", async () => {
     const { client } = await startServer();
     const other = new Client(client.baseUrl);
@@ -618,7 +706,9 @@ describe("Milestone 3 HTTP API", () => {
       claimed.body.run_lock_epoch,
     );
     expect(afterLoadAdvance.response.status).toBe(200);
-    expect(afterLoadAdvance.body.events).toHaveLength(0);
+    expect(afterLoadAdvance.body.events.length).toBeGreaterThan(0);
+    expect(afterLoadAdvance.body.events.every((event) =>
+      event.type === "action_started" && event.source === "rule")).toBe(true);
     const next = await decision(restartedClient, runId, claimed.body.run_lock_epoch, "chr_azhe");
     expect(next.memories.map((memory) => memory.memory_id)).toContain(priorMemoryId);
     const continued = await submit(
@@ -630,7 +720,9 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(continued.response.status).toBe(200);
     expect(continued.body.run_id).toBe(runId);
-    expect(continued.body.events[0]?.seq).toBe(eventCountBefore + 1);
+    expect(continued.body.events[0]?.seq).toBe(
+      eventCountBefore + afterLoadAdvance.body.events.length + 1,
+    );
   });
 
   it("rejects a tampered save for load and import, and verifies every event hash", async () => {

@@ -1,36 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-interface EventShape {
-  event_id: string;
-  seq: number;
-  state_version: number;
-  tick: number;
-  type: string;
-  actor_id: string | null;
-  payload: Record<string, unknown>;
-  log_text: string;
-}
-
-interface DebugSurface {
-  currentRunId: string | null;
-  providerRequestCount: number;
-  schedulerErrorResponseCount: number;
-  displayedEvents: EventShape[];
-  displayTick: number;
-  idle: boolean;
-  renderedPositions: Record<string, { x: number; y: number }>;
-  replayHashMatches: boolean | null;
-  replayComparisons: Array<{ stateVersion: number; expected: string; actual: string; matches: boolean }>;
-  lastExport: { events: EventShape[] } | null;
-  advanceForTest: (ticks: number) => Promise<void>;
-  flushDecisions: () => Promise<void>;
-}
-
-declare global {
-  interface Window {
-    __cog?: DebugSurface;
-  }
-}
+import type { EventShape, SnapshotShape } from "./debug-surface.js";
 
 async function loadExample(page: Page): Promise<void> {
   await page.goto("/");
@@ -95,6 +65,12 @@ test("驗收 6：回放逐字一致、逐版雜湊一致且不呼叫供應商", 
   const snapshot = await page.evaluate(() => window.__cog?.lastExport ?? null);
   expect(snapshot).not.toBeNull();
   await page.getByRole("button", { name: "從頭回放" }).click();
+  const skipReplay = page.getByRole("button", { name: "跳到結尾" });
+  await expect(skipReplay).toBeVisible();
+  await expect.poll(async () =>
+    await page.evaluate(() => window.__cog?.replayAnimationRunning ?? false),
+  ).toBe(true);
+  await skipReplay.click();
   await expect(page.getByText("回放完成，所有狀態雜湊都一致。")).toBeVisible({ timeout: 30_000 });
   const after = await page.evaluate(() => window.__cog?.providerRequestCount ?? -2);
   expect(after).toBe(before);
@@ -107,7 +83,7 @@ test("驗收 6：回放逐字一致、逐版雜湊一致且不呼叫供應商", 
   expect(replayCheck.comparisons.length).toBeGreaterThan(0);
   expect(replayCheck.comparisons.every((entry) => entry.matches)).toBe(true);
 
-  const savedEventCount = (snapshot as { events: EventShape[] }).events.length;
+  const savedEventCount = (snapshot as SnapshotShape).events.length;
   // The completion status can render a frame before the replayed log rows; wait for the full log, then compare text.
   await expect(page.locator(".event-log > li")).toHaveCount(savedEventCount, { timeout: 10_000 });
   const rows = await page.locator(".event-log > li").evaluateAll((elements) =>
@@ -117,7 +93,7 @@ test("驗收 6：回放逐字一致、逐版雜湊一致且不呼叫供應商", 
       utterance: element.querySelector("blockquote")?.textContent?.trim() ?? null,
     })),
   );
-  const savedEvents = (snapshot as { events: EventShape[] }).events;
+  const savedEvents = (snapshot as SnapshotShape).events;
   expect(rows.map((row) => row.text)).toEqual(savedEvents.map((event) => event.log_text));
   expect(rows.filter((row) => row.utterance !== null).map((row) => row.utterance)).toEqual(
     savedEvents

@@ -94,10 +94,9 @@ export function createEngineState(options: CreateStateOptions): EngineState {
         { definition, ownerId: options.itemOwners?.[definition.item_id] ?? null },
       ])),
       factTexts,
-      lastModelDecisionTick: Object.fromEntries(options.profiles.map((profile) => [
-        profile.character_id,
-        options.worldConfig.time.start_tick,
-      ])),
+      // Absence means the character has never had a model decision and is
+      // therefore outside the drama cooldown.
+      lastModelDecisionTick: {},
     },
   };
   return withStateHash(state);

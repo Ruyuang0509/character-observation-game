@@ -20,11 +20,8 @@ export function prepareReplay(
   initialPositions: Readonly<Record<string, Position>>,
   checkpoints: ReadonlyMap<number, WorldState>,
 ): PreparedReplay {
-  const player = new PrefixPlayer(initialPositions);
-  player.enqueue(snapshot.events);
-  const displayed = player.playAvailable();
-  const isCompletePrefix = displayed.length === snapshot.events.length;
-
+  // Verify every saved state version before creating the playback prefix. The
+  // result must never depend on the UI timer or how quickly events are shown.
   const versions = new Set(snapshot.events.map((event) => event.state_version));
   versions.add(snapshot.state.state_version);
   const comparisons: ReplayComparison[] = [];
@@ -41,6 +38,10 @@ export function prepareReplay(
     comparisons.push({ stateVersion: version, expected, actual, matches: expected === actual });
   }
 
+  const player = new PrefixPlayer(initialPositions);
+  player.enqueue(snapshot.events);
+  const displayed = player.playAvailable();
+  const isCompletePrefix = displayed.length === snapshot.events.length;
   const played = player.snapshot();
   return {
     ...played,

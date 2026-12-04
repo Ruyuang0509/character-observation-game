@@ -6,7 +6,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/v1": {
-        target: process.env["COG_SERVER_URL"] ?? "http://127.0.0.1:8787",
+        target: process.env["COG_SERVER_URL"] ?? "http://127.0.0.1:8790",
         changeOrigin: true,
       },
     },

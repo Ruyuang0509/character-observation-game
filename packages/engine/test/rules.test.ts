@@ -6,6 +6,7 @@ import {
   apply,
   buildDecisionContext,
   computeReadSet,
+  createBuiltInSample,
   isReadSetStale,
   selectMemories,
   withStateHash,
@@ -239,6 +240,108 @@ describe("relationships and interruption", () => {
 });
 
 describe("time, routine scheduling, reservations, and read sets", () => {
+  it("keeps bystanders out while tracking actor, local objects, inventory, and conversation", () => {
+    const held = giveItem(kitchenState(), "chr_xiaoqing", "itm_pudding");
+    const contextual = withStateHash({
+      ...held,
+      world: {
+        ...held.world,
+        characters: held.world.characters.map((character) =>
+          character.character_id === "chr_xiaoqing"
+            ? { ...character, conversation_id: "cnv_readset" }
+            : character) as WorldState["characters"],
+        conversations: [{
+          conversation_id: "cnv_readset",
+          participant_ids: ["chr_xiaoqing", "chr_azhe"],
+          location_id: "loc_kitchen",
+          started_tick: held.world.sim_tick,
+          turn_count: 2,
+          last_speaker_id: "chr_azhe",
+          status: "open",
+        }] as WorldState["conversations"],
+      },
+    });
+    const context = buildDecisionContext(contextual, {
+      actorId: "chr_xiaoqing",
+      decisionId: "dec_readset0001",
+      turnId: 1,
+      leaseExpiresAt: "2030-01-01T00:00:00Z",
+    });
+
+    expect(context.read_set).toMatchObject({
+      chr_xiaoqing: 1,
+      obj_stove: 1,
+      obj_fridge: 1,
+      itm_pudding: 1,
+      cnv_readset: 2,
+    });
+    expect(context.read_set).not.toHaveProperty("chr_azhe");
+    expect(context.read_set).not.toHaveProperty("chr_wenwen");
+  });
+
+  it("schedules every initially idle built-in character within two ticks", () => {
+    const base = createBuiltInSample("initial-idle");
+    const progressed = advance(base, 2, new SeededRng("initial-idle-advance"));
+
+    for (const actor of base.world.characters) {
+      const hasPendingIdle = progressed.newState.pendingDecisions.some((pending) =>
+        pending.actor_id === actor.character_id && pending.reason === "idle");
+      const hasRuleRoutine = progressed.events.some((event) =>
+        event.type === "action_started" && event.actor_id === actor.character_id && event.source === "rule");
+      expect(hasPendingIdle || hasRuleRoutine).toBe(true);
+    }
+  });
+
+  it("does not duplicate idle decisions for actors with a pending decision or open lease", () => {
+    const base = createBuiltInSample("idle-dedup");
+    const withPending = {
+      ...base,
+      pendingDecisions: [{
+        actor_id: "chr_xiaoqing",
+        reason: "idle" as const,
+        source_event_id: null,
+        not_before_tick: base.world.sim_tick,
+      }],
+    };
+    const leased = issue(withPending, "chr_azhe").state;
+    const once = advance(leased, 2, new SeededRng("idle-dedup-once"));
+    const twice = advance(once.newState, 2, new SeededRng("idle-dedup-twice"));
+
+    expect(twice.newState.pendingDecisions.filter((pending) =>
+      pending.actor_id === "chr_xiaoqing")).toHaveLength(1);
+    expect(twice.newState.pendingDecisions.filter((pending) =>
+      pending.actor_id === "chr_azhe")).toHaveLength(0);
+    expect(twice.newState.pendingDecisions.filter((pending) =>
+      pending.actor_id === "chr_wenwen" && pending.reason === "idle")).toHaveLength(1);
+  });
+
+  it("starts a rule routine instead of a model decision during the drama cooldown", () => {
+    const base = createBuiltInSample("initial-idle-cooldown");
+    const cooling = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((entry) =>
+          entry.character_id === "chr_xiaoqing"
+            ? entry
+            : { ...entry, status: "asleep" as const }) as WorldState["characters"],
+      },
+      runtime: {
+        ...base.runtime,
+        lastModelDecisionTick: { chr_xiaoqing: base.world.sim_tick },
+      },
+    });
+    const progressed = advance(cooling, 2, new SeededRng("initial-idle-cooldown-advance"));
+
+    expect(progressed.events).toContainEqual(expect.objectContaining({
+      type: "action_started",
+      actor_id: "chr_xiaoqing",
+      source: "rule",
+    }));
+    expect(progressed.newState.pendingDecisions.some((pending) =>
+      pending.actor_id === "chr_xiaoqing")).toBe(false);
+  });
+
   it("advances one game-minute tick and schedules an urgent need through rules", () => {
     const base = kitchenState();
     const urgent = withStateHash({

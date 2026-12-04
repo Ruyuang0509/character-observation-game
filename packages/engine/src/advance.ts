@@ -521,6 +521,8 @@ function startRoutine(
 
 function updateNeeds(draft: MutableEngineState): void {
   // Integer-only need steps keep canonical JSON hashes and SQLite round-trips exact.
+  // Passive drift is unrelated to an already-open decision, so it deliberately
+  // does not bump entity_version and make the actor's own context stale.
   const tick = draft.world.sim_tick;
   draft.world = {
     ...draft.world,
@@ -552,27 +554,27 @@ export function advance(
     draft.world = { ...draft.world, sim_tick: draft.world.sim_tick + 1 };
     updateNeeds(draft);
     const activeAtStart = Object.keys(draft.runtime.inFlight).sort();
-    const completed: string[] = [];
+    const completionEventByActor = new Map<string, string>();
     for (const actorId of activeAtStart) {
       if (!progressPath(draft, actorId)) continue;
       const character = characterById(draft, actorId);
       if (character?.current_action !== null &&
           character?.current_action !== undefined &&
           character.current_action.end_tick <= draft.world.sim_tick) {
-        if (completeAction(draft, actorId) !== null) completed.push(actorId);
+        const completion = completeAction(draft, actorId);
+        if (completion !== null) completionEventByActor.set(actorId, completion.event_id);
       }
     }
     for (const character of draft.world.characters) {
       if (character.current_action !== null || character.status !== "active") continue;
       if (draft.pendingDecisions.some((pending) =>
-        pending.actor_id === character.character_id &&
-        (pending.reason === "addressed" || pending.reason === "interrupted" ||
-          pending.reason === "perceived_event" || pending.reason === "thread_beat" ||
-          pending.reason === "plan_complete"))) continue;
+        pending.actor_id === character.character_id) ||
+          Object.values(draft.runtime.decisions).some((decision) =>
+            decision.actorId === character.character_id)) continue;
       const urgent = Object.values(character.needs).some((value) => value > 85);
       if (urgent) {
         currentRng = startRoutine(draft, character.character_id, "need_urgent", currentRng);
-      } else if (completed.includes(character.character_id)) {
+      } else {
         const elapsed = draft.world.sim_tick -
           (draft.runtime.lastModelDecisionTick[character.character_id] ?? Number.NEGATIVE_INFINITY);
         if (elapsed < 30) {
@@ -581,7 +583,7 @@ export function advance(
           addPending(draft, {
             actor_id: character.character_id,
             reason: "idle",
-            source_event_id: draft.events[draft.events.length - 1]?.event_id ?? null,
+            source_event_id: completionEventByActor.get(character.character_id) ?? null,
             not_before_tick: draft.world.sim_tick,
           });
         }

@@ -69,6 +69,7 @@ export function App(): React.JSX.Element {
   const scheduler = useRef<SimulationScheduler | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const initialState = useRef<WorldState | null>(null);
+  const replayResult = useRef<boolean | null>(null);
 
   const [world, setWorld] = useState<WorldState | null>(null);
   const [displayedEvents, setDisplayedEvents] = useState<CommittedEvent[]>([]);
@@ -95,6 +96,7 @@ export function App(): React.JSX.Element {
       get schedulerErrorResponseCount() { return scheduler.current?.errorResponseCount ?? 0; },
       replayHashMatches: replayMatches,
       replayComparisons,
+      get replayAnimationRunning() { return replaying && player.current.isAnimating; },
       get renderedPositions() {
         return Object.fromEntries(
           Object.entries(player.current.snapshot().renderedPositions)
@@ -129,7 +131,7 @@ export function App(): React.JSX.Element {
       },
       flushDecisions: async () => { await scheduler.current?.flush(); },
     };
-  }, [lastExport, replayMatches]);
+  }, [lastExport, replayMatches, replaying]);
 
   const captureState = useCallback(async () => {
     if (api.current.runId === null) return;
@@ -168,18 +170,30 @@ export function App(): React.JSX.Element {
     };
   }, [queueEvents]);
 
+  const finishReplay = useCallback(() => {
+    player.current.pause();
+    setReplaying(false);
+    setStatus(replayResult.current === true
+      ? "回放完成，所有狀態雜湊都一致。"
+      : "回放偵測到狀態雜湊不一致。");
+  }, []);
+
   useEffect(() => {
     const timer = setInterval(() => {
       if (paused && !replaying) return;
       const event = player.current.playNext();
-      if (event === null) return;
+      if (event === null) {
+        if (replaying) finishReplay();
+        return;
+      }
       const snapshot = player.current.snapshot();
       setDisplayedEvents([...snapshot.displayed]);
       setRenderedPositions({ ...snapshot.renderedPositions });
       syncDebug();
-    }, 120);
+      if (replaying && !player.current.isAnimating) finishReplay();
+    }, Math.max(16, 120 / speed));
     return () => { clearInterval(timer); };
-  }, [paused, replaying, syncDebug]);
+  }, [finishReplay, paused, replaying, speed, syncDebug]);
 
   useEffect(() => {
     provider.current.mode = mode;
@@ -253,7 +267,11 @@ export function App(): React.JSX.Element {
       setLockLost(false);
       setLastSaveId(null);
       setLastExport(null);
+      replayResult.current = null;
       setReplayMatches(null);
+      if (import.meta.env.DEV && window.__cog !== undefined) {
+        window.__cog.replayComparisons = [];
+      }
       setStatus("範例已載入，可以開始觀察。");
       syncDebug();
     } catch (error) {
@@ -308,23 +326,36 @@ export function App(): React.JSX.Element {
     scheduler.current?.pause();
     setReplaying(true);
     setReplayMatches(null);
-    setStatus("正從第一個事件回放。");
+    replayResult.current = null;
+    setStatus("正在驗證回放狀態雜湊。");
     const base = initialState.current ?? lastExport.state;
     const prepared = prepareReplay(lastExport, positionsFrom(base), versionStates.current);
-    player.current.reset(positionsFrom(base), base.sim_tick);
-    player.current.enqueue(prepared.displayed);
-    player.current.resume();
-    player.current.playAvailable();
-    player.current.pause();
-    setDisplayedEvents([...prepared.displayed]);
-    setRenderedPositions({ ...prepared.renderedPositions });
+    replayResult.current = prepared.matches;
+    setReplayMatches(prepared.matches);
     if (import.meta.env.DEV && window.__cog !== undefined) {
       window.__cog.replayComparisons = [...prepared.comparisons];
     }
-    setReplaying(false);
-    setReplayMatches(prepared.matches);
-    setStatus(prepared.matches ? "回放完成，所有狀態雜湊都一致。" : "回放偵測到狀態雜湊不一致。");
-  }, [lastExport]);
+    player.current.reset(positionsFrom(base), base.sim_tick);
+    player.current.enqueue(prepared.displayed);
+    player.current.resume();
+    const replayStart = player.current.snapshot();
+    setDisplayedEvents([]);
+    setRenderedPositions({ ...replayStart.renderedPositions });
+    setStatus(prepared.matches
+      ? "雜湊驗證完成，正從第一個事件依序回放。"
+      : "回放偵測到狀態雜湊不一致。");
+    if (!player.current.isAnimating) finishReplay();
+  }, [finishReplay, lastExport]);
+
+  const skipReplay = useCallback(() => {
+    if (!replaying) return;
+    player.current.resume();
+    player.current.playAvailable();
+    const played = player.current.snapshot();
+    setDisplayedEvents([...played.displayed]);
+    setRenderedPositions({ ...played.renderedPositions });
+    finishReplay();
+  }, [finishReplay, replaying]);
 
   const importFile = useCallback(async (file: File) => {
     try {
@@ -476,6 +507,7 @@ export function App(): React.JSX.Element {
                 }} />
               </label>
               <button type="button" onClick={() => { void replay(); }} disabled={lastExport === null || replaying}>從頭回放</button>
+              {replaying && <button type="button" onClick={skipReplay}>跳到結尾</button>}
             </div>
             {replayMatches === false && <p className="mismatch">回放錯誤：狀態雜湊不一致。</p>}
           </section>
