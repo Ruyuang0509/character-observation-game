@@ -188,11 +188,12 @@ export class GameDatabase {
       CREATE INDEX IF NOT EXISTS decisions_open_actor
         ON decisions(run_id, actor_id, status);
       CREATE TABLE IF NOT EXISTS proposals (
-        proposal_id TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL,
         run_id TEXT NOT NULL,
         proposal_hash TEXT NOT NULL,
         result_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, proposal_id),
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS saves (
@@ -296,10 +297,11 @@ export class GameDatabase {
       .run(decisionId);
   }
 
-  recordDecisionAttempt(decisionId: string, attempt: number): void {
+  // The attempt counter is kept by the server; the client's `attempt` field is self-reported and never trusted.
+  recordDecisionAttempt(decisionId: string): void {
     this.raw.prepare(`
-      UPDATE decisions SET attempts_used = MAX(attempts_used, ?) WHERE decision_id = ? AND status = 'open'
-    `).run(attempt, decisionId);
+      UPDATE decisions SET attempts_used = attempts_used + 1 WHERE decision_id = ? AND status = 'open'
+    `).run(decisionId);
   }
 
   openDecisions(runId: string): StoredDecision[] {
@@ -307,9 +309,10 @@ export class GameDatabase {
       .all(runId) as DecisionRow[]).map(parseDecision);
   }
 
-  getProposal(proposalId: string): ProposalRow | undefined {
-    return this.raw.prepare("SELECT proposal_hash, result_json FROM proposals WHERE proposal_id = ?")
-      .get(proposalId) as ProposalRow | undefined;
+  // Idempotency keys are scoped to a run so one player's proposal_id can never replay another run's result.
+  getProposal(runId: string, proposalId: string): ProposalRow | undefined {
+    return this.raw.prepare("SELECT proposal_hash, result_json FROM proposals WHERE run_id = ? AND proposal_id = ?")
+      .get(runId, proposalId) as ProposalRow | undefined;
   }
 
   commitState(runId: string, state: EngineState, oldEventCount: number, oldMemoryCount: number, options: CommitStateOptions = {}): void {
@@ -407,11 +410,11 @@ export class GameDatabase {
         .run(runId);
       const proposalRows = this.raw.prepare("SELECT proposal_id, result_json FROM proposals WHERE run_id = ?")
         .all(runId) as ProposalResultRow[];
-      const deleteProposal = this.raw.prepare("DELETE FROM proposals WHERE proposal_id = ?");
+      const deleteProposal = this.raw.prepare("DELETE FROM proposals WHERE run_id = ? AND proposal_id = ?");
       for (const row of proposalRows) {
         const result = JSON.parse(row.result_json) as CommitResult;
         if (result.events.some((event) => event.seq > snapshot.state.last_event_seq)) {
-          deleteProposal.run(row.proposal_id);
+          deleteProposal.run(runId, row.proposal_id);
         }
       }
     });

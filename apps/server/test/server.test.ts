@@ -361,6 +361,41 @@ describe("Milestone 3 HTTP API", () => {
     expectError(stale as unknown as JsonResponse<ErrorResponse>, "STALE_CONTEXT", 409);
   });
 
+  it("scopes idempotency keys to the run so another player cannot replay a foreign result", async () => {
+    const { client } = await startServer();
+    const other = new Client(client.baseUrl);
+    const mine = await createRun(client);
+    const theirs = await createRun(other);
+    const myContext = await decision(client, mine.runId, mine.epoch, "chr_xiaoqing");
+    const theirContext = await decision(other, theirs.runId, theirs.epoch, "chr_xiaoqing");
+    const shared = "prp_sharedkey001";
+    const first = await submit(client, mine.runId, mine.epoch, myContext, proposal(myContext, shared));
+    expect(first.response.status).toBe(200);
+    const second = await submit(other, theirs.runId, theirs.epoch, theirContext, proposal(theirContext, shared));
+    expect(second.response.status).toBe(200);
+    expect(second.body.replayed).toBe(false);
+    expect(second.body.run_id).toBe(theirs.runId);
+    expect(second.body.run_id).not.toBe(first.body.run_id);
+  });
+
+  it("counts failed attempts on the server even when the client keeps reporting attempt 1", async () => {
+    const { client } = await startServer({ maxModelCalls: 3 });
+    const { runId, epoch } = await createRun(client);
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    for (let index = 0; index < 3; index += 1) {
+      const invalid = await submit(
+        client,
+        runId,
+        epoch,
+        context,
+        proposal(context, "prp_selfreport0" + index, waitOutput(0), 1),
+      );
+      expectError(invalid as unknown as JsonResponse<ErrorResponse>, "ILLEGAL_ACTION", 422);
+    }
+    const capped = await submit(client, runId, epoch, context, proposal(context, "prp_selfreport09", waitOutput(), 1));
+    expectError(capped as unknown as JsonResponse<ErrorResponse>, "ATTEMPTS_EXHAUSTED", 409);
+  });
+
   it("commits one event set for ten duplicate submissions and rejects changed content", async () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client);

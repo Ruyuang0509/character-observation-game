@@ -624,7 +624,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const hash = proposalHash(request.body);
       const rawProposalId = isRecord(request.body) ? request.body["proposal_id"] : undefined;
       if (typeof rawProposalId === "string") {
-        const stored = database.getProposal(rawProposalId);
+        const stored = database.getProposal(run.runId, rawProposalId);
         if (stored !== undefined) {
           if (stored.proposal_hash !== hash) {
             throw new AppError("IDEMPOTENCY_CONFLICT", {
@@ -653,12 +653,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       if (decision.attemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
+        // attemptsUsed is the server-side count of failed submissions; proposal.attempt is only a sanity bound.
         throw new AppError("ATTEMPTS_EXHAUSTED", {
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
       if (isReadSetStale(run.state, decision.readSet)) {
-        database.recordDecisionAttempt(decision.decisionId, proposal.attempt);
+        database.recordDecisionAttempt(decision.decisionId);
         throw new AppError("STALE_CONTEXT", {
           details: {
             run_id: run.runId,
@@ -666,12 +667,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - proposal.attempt),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
         });
       }
       const applied = apply(run.state, proposal, new SeededRng(run.state.world.rng_state));
       if (!applied.ok) {
-        database.recordDecisionAttempt(decision.decisionId, proposal.attempt);
+        database.recordDecisionAttempt(decision.decisionId);
         throw new AppError(applied.error.code, {
           violations: applied.error.violations,
           details: {
@@ -680,7 +681,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - proposal.attempt),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
         });
       }
       const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, proposal.proposal_id);
