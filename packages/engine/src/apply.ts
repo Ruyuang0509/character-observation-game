@@ -13,6 +13,7 @@ import {
   addPending,
   beginBatch,
   charactersInLocation,
+  clearAwaitingReply,
   emit,
   emitPerceivedTriggers,
   finalizeBatch,
@@ -263,6 +264,8 @@ function startTalk(
   });
 
   for (const targetId of addressees) {
+    // An answer ends the addressee's own wait for a reply.
+    clearAwaitingReply(draft, targetId);
     addPending(draft, {
       actor_id: targetId,
       reason: "addressed",
@@ -409,6 +412,8 @@ export function apply(
       [actorId]: draft.world.sim_tick,
     },
   };
+  // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
+  clearAwaitingReply(draft, actorId);
 
   if (output.action_type === "talk_to") startTalk(draft, validated, started);
   const appraisal = appraisalDelta(output.appraisal.feeling);

@@ -97,6 +97,7 @@ export function createEngineState(options: CreateStateOptions): EngineState {
       // Absence means the character has never had a model decision and is
       // therefore outside the drama cooldown.
       lastModelDecisionTick: {},
+      awaitingReply: {},
     },
   };
   return withStateHash(state);

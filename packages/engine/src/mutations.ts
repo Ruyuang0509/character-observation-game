@@ -165,3 +165,24 @@ export function finalizeBatch(draft: MutableEngineState, rngState: string): Engi
 export function actionLabel(state: EngineState, actorId: string, actionType: string): string {
   return profileName(state, actorId) + "開始" + actionType + "。";
 }
+
+/** Game minutes a speaker waits for an answer before it may speak or act again. */
+export const REPLY_WAIT_TICKS = 8;
+
+export function setAwaitingReply(draft: MutableEngineState, actorId: string, sourceEventId: string): void {
+  draft.runtime = {
+    ...draft.runtime,
+    awaitingReply: {
+      ...(draft.runtime.awaitingReply ?? {}),
+      [actorId]: { untilTick: draft.world.sim_tick + REPLY_WAIT_TICKS, sourceEventId },
+    },
+  };
+}
+
+export function clearAwaitingReply(draft: MutableEngineState, actorId: string): void {
+  const current = draft.runtime.awaitingReply;
+  if (current === undefined || !(actorId in current)) return;
+  const next = { ...current };
+  delete next[actorId];
+  draft.runtime = { ...draft.runtime, awaitingReply: next };
+}

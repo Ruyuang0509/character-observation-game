@@ -11,11 +11,13 @@ import { findPath, pathToRange } from "./pathfinding.js";
 import {
   addPending,
   beginBatch,
+  clearAwaitingReply,
   charactersInLocation,
   emit,
   emitPerceivedTriggers,
   finalizeBatch,
   replaceCharacter,
+  setAwaitingReply,
   writeMemoriesForEvent,
   type MutableEngineState,
 } from "./mutations.js";
@@ -363,7 +365,13 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   }
   const hadIntent = character.short_term_intent !== null;
   clearAction(draft, actorId);
-  if (hadIntent) {
+  const spokeToSomeone = output.action_type === "talk_to" &&
+    perceivedBy.some((id) => id !== actorId);
+  if (spokeToSomeone) {
+    // Finishing a line is not finishing the plan: the speaker now waits for the
+    // answer instead of racing the addressee for the next line (spec 5.2).
+    setAwaitingReply(draft, actorId, completion.event_id);
+  } else if (hadIntent) {
     replaceCharacter(draft, actorId, (entry) => ({ ...entry, short_term_intent: null }));
     addPending(draft, {
       actor_id: actorId,
@@ -571,6 +579,22 @@ export function advance(
         pending.actor_id === character.character_id) ||
           Object.values(draft.runtime.decisions).some((decision) =>
             decision.actorId === character.character_id)) continue;
+      const awaiting = draft.runtime.awaitingReply?.[character.character_id];
+      if (awaiting !== undefined) {
+        if (draft.world.sim_tick < awaiting.untilTick) continue;
+        // Nobody answered: let the speaker decide again (say more, or move on).
+        clearAwaitingReply(draft, character.character_id);
+        if (character.short_term_intent !== null) {
+          replaceCharacter(draft, character.character_id, (entry) => ({ ...entry, short_term_intent: null }));
+        }
+        addPending(draft, {
+          actor_id: character.character_id,
+          reason: "plan_complete",
+          source_event_id: awaiting.sourceEventId,
+          not_before_tick: draft.world.sim_tick,
+        });
+        continue;
+      }
       const urgent = Object.values(character.needs).some((value) => value > 85);
       if (urgent) {
         currentRng = startRoutine(draft, character.character_id, "need_urgent", currentRng);

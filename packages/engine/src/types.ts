@@ -45,6 +45,17 @@ export interface EngineRuntime {
   readonly items: Readonly<Record<string, ItemRuntime>>;
   readonly factTexts: Readonly<Record<string, string>>;
   readonly lastModelDecisionTick: Readonly<Record<string, number>>;
+  /**
+   * Speakers waiting for an answer after a talk_to. Absent in older saves.
+   * While waiting they start no routine and get no plan_complete decision,
+   * so they do not race the person they just spoke to (spec 5.2).
+   */
+  readonly awaitingReply?: Readonly<Record<string, AwaitingReply>>;
+}
+
+export interface AwaitingReply {
+  readonly untilTick: number;
+  readonly sourceEventId: string;
 }
 
 export interface EngineState {
