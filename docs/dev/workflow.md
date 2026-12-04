@@ -1,0 +1,43 @@
+# 開發流程：GPT 寫、Claude 收尾
+
+這份是給協調開發的 Claude 和實作者（Codex）的工作規則。目標有三個：工作不會因為某一步中斷而默默停住、你已付費的 GPT 算力能同時跑好幾份工作、Claude 的用量集中在判斷而不是打字。
+
+## 1. 先提交，再審查
+
+昨晚的停擺是因為「審查」那一步在等待時中斷，前端早就寫好卻一直沒提交，十一小時沒人發現。規則：
+
+- **Codex 一跑完就提交並推上去**，不論成功或失敗。`scripts/dev/codex-task.ps1` 會自動做：跑完後 `git add -A`、提交訊息標 `WIP(codex)` 與結束碼、推到這個 worktree 的分支。審查是之後的另一步，中斷了也不會丟東西。
+- **每次執行都寫狀態檔** `.codex-run/<任務>/status.json`（開始時間、結束時間、結束碼、提交編號）。`.codex-run/` 不進 git。
+- **協調的 Claude 要排定回報。** 開一個 Codex 任務時，同時用排程提醒自己在 30、60、120 分鐘後檢查狀態檔與分支上的最新提交；兩次檢查之間沒有新提交、也沒有結束紀錄，就當作卡住，直接回報給使用者，不要再等。
+
+## 2. 多個 Codex 同時做，各用一個 worktree
+
+一個資料夾一次只給一個 Codex。要並行時用 `scripts/dev/new-worktree.ps1` 開獨立的工作資料夾：
+
+```powershell
+.\scripts\dev\new-worktree.ps1 -Name provider -Base claude/project-thread-h7n99l
+# 建立 ..\cog-wt\provider，分支 codex/provider
+```
+
+切工作的原則：
+
+- **以套件為界**：`packages/engine`、`packages/contracts`、`apps/server`、`apps/web`、新套件各歸一份工作。兩份工作不改同一個套件。
+- **契約先行**：要改 `packages/contracts` 的工作先單獨做完並合併，其他工作再從它開分支。
+- **各自安裝**：每個 worktree 都要自己 `npm install`（node_modules 不共用）。
+- 做完、審完、合併後用 `git worktree remove ..\cog-wt\<名稱>` 收掉。
+
+## 3. 分工
+
+| 誰 | 做什麼 |
+|---|---|
+| Codex（GPT） | 依任務說明寫程式與測試、跑測試、第二輪交叉審查（`codex-review.ps1`） |
+| Claude | 寫任務說明（`docs/dev/briefs/`）、看 diff 與測試結果、修小問題、合併、對使用者回報 |
+
+- 任務說明要寫清楚：範圍（可以改哪些資料夾）、驗收條件（哪些測試要過）、不能做的事。範例：[briefs/provider-anthropic.md](briefs/provider-anthropic.md)。
+- Claude 審查時只讀 `git diff` 與測試輸出，不要整個檔案重讀。
+- 交叉審查：`.\scripts\dev\codex-review.ps1 -Base <基準分支>` 讓 GPT 看同一份 diff，結果寫到 `.codex-run/review-*.md`。Claude 再判斷哪些要修。
+
+## 4. 測試
+
+- 修失敗時只重跑失敗的測試（`npx vitest run <檔案>`），全部通過後再跑一次完整的 `npm test`。
+- 不需要金鑰的測試永遠用模擬供應商或錄好的回應（`packages/provider-anthropic` 的 replay 模式），不在測試裡花真錢。
