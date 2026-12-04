@@ -1,2 +1,88 @@
-/** Pure engine rules are introduced in Milestone 2. */
-export const engineMilestone = 1;
+export { advance } from "./advance.js";
+export { apply } from "./apply.js";
+export {
+  buildDecisionContext,
+  issueDecision,
+  legalActionsFor,
+  type DecisionContextOptions,
+} from "./context.js";
+export {
+  EMPTY_EVENT_CHAIN_HASH,
+  bytesToHex,
+  canonicalJson,
+  concatBytes,
+  hexToBytes,
+  nextEventChainHash,
+  sha256,
+  sha256Bytes,
+  utf8Bytes,
+  type CanonicalJsonValue,
+} from "./hash.js";
+export {
+  memoryScore,
+  selectMemories,
+  type MemorySelectionContext,
+} from "./memory.js";
+export {
+  findPath,
+  pathToRange,
+  type GridMap,
+} from "./pathfinding.js";
+export { SeededRng } from "./rng.js";
+export {
+  BUILT_IN_PROFILES,
+  BUILT_IN_WORLD_CONFIG,
+  createBuiltInSample,
+} from "./sample.js";
+export {
+  characterById,
+  cloneState,
+  computeReadSet,
+  createEngineState,
+  entityVersion,
+  isReadSetStale,
+  locationAt,
+  manhattan,
+  profileName,
+  reservedObjectIds,
+  stateHash,
+  withStateHash,
+} from "./state.js";
+export { computePendingDecisions } from "./triggers.js";
+export type {
+  AdvanceResult,
+  AppliedResult,
+  ApplyResult,
+  CreateStateOptions,
+  DecisionRecord,
+  EngineError,
+  EngineRuntime,
+  EngineState,
+  InFlightAction,
+  ItemRuntime,
+  RejectedResult,
+  RuleViolation,
+} from "./types.js";
+
+export type {
+  ActionProposal,
+  CharacterProfile,
+  CharacterState,
+  CommittedEvent,
+  CurrentAction,
+  DecisionContext,
+  ErrorCode,
+  ItemState,
+  LegalAction,
+  Memory,
+  ModelOutput,
+  ObjectState,
+  PendingDecision,
+  Position,
+  Relationship,
+  ViolationCode,
+  WorldConfig,
+  WorldState,
+} from "@cog/contracts";
+
+export const engineMilestone = 2;
