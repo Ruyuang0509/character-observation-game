@@ -4,10 +4,14 @@ import {
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
   canonicalJson,
+  cloneState,
   findPath,
   nextEventChainHash,
   sha256,
+  stateHash,
+  type WorldState,
 } from "../src/index.js";
+import { kitchenState } from "./helpers.js";
 
 describe("pure SHA-256 and canonical JSON", () => {
   it.each([
@@ -27,6 +31,20 @@ describe("pure SHA-256 and canonical JSON", () => {
     const first = nextEventChainHash(EMPTY_EVENT_CHAIN_HASH, { z: 2, a: 1 });
     expect(first).toMatch(/^sha256:[0-9a-f]{64}$/u);
     expect(first).toBe(nextEventChainHash(EMPTY_EVENT_CHAIN_HASH, { a: 1, z: 2 }));
+  });
+
+  it("hashes every WorldState field except the hash itself and run identity", () => {
+    const state = kitchenState();
+    const world = state.world;
+    const baseline = stateHash(world);
+    expect(stateHash({ ...world, run_id: "run_otheridentity" })).toBe(baseline);
+    expect(stateHash({ ...world, state_hash: "sha256:" + "f".repeat(64) })).toBe(baseline);
+
+    for (const key of Object.keys(world).filter((entry) => entry !== "run_id" && entry !== "state_hash")) {
+      const changed = cloneState(state).world as unknown as Record<string, unknown>;
+      changed[key] = { changed: changed[key] };
+      expect(stateHash(changed as unknown as WorldState), key).not.toBe(baseline);
+    }
   });
 });
 

@@ -15,7 +15,8 @@ export function cloneState(state: EngineState): EngineState {
 }
 
 export function stateHash(world: WorldState): string {
-  const { state_hash: _ignored, ...hashable } = world;
+  // The hash covers every WorldState field except its self-reference and run identity, so imported copies retain the same world-content hash.
+  const { state_hash: _ignoredHash, run_id: _ignoredRunId, ...hashable } = world;
   return "sha256:" + sha256(canonicalJson(hashable as unknown as CanonicalJsonValue));
 }
 

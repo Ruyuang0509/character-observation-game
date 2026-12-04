@@ -1,5 +1,6 @@
 export { advance } from "./advance.js";
 export { apply } from "./apply.js";
+export { applyFallback, fallbackOutputFor } from "./fallback.js";
 export {
   buildDecisionContext,
   issueDecision,

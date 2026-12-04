@@ -4,6 +4,17 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "node --experimental-strip-types --experimental-loader ./scripts/typescript-loader.mjs src/main.ts",
     "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cog/contracts": "0.1.0",
+    "@cog/engine": "0.1.0",
+    "@fastify/cookie": "11.1.5",
+    "better-sqlite3": "13.2.0",
+    "fastify": "5.12.8"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0"
   }
 }

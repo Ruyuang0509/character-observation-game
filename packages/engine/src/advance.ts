@@ -520,15 +520,19 @@ function startRoutine(
 }
 
 function updateNeeds(draft: MutableEngineState): void {
+  // Integer-only need steps keep canonical JSON hashes and SQLite round-trips exact.
+  const tick = draft.world.sim_tick;
   draft.world = {
     ...draft.world,
     characters: draft.world.characters.map((character) => ({
       ...character,
       needs: {
-        hunger: clampNeed(character.needs.hunger + 0.1),
-        energy: clampNeed(character.needs.energy + (character.status === "asleep" ? -0.2 : 0.05)),
-        social: clampNeed(character.needs.social + 0.05),
-        fun: clampNeed(character.needs.fun + 0.03),
+        hunger: clampNeed(character.needs.hunger + (tick % 10 === 0 ? 1 : 0)),
+        energy: clampNeed(character.needs.energy + (character.status === "asleep"
+          ? (tick % 5 === 0 ? -1 : 0)
+          : (tick % 20 === 0 ? 1 : 0))),
+        social: clampNeed(character.needs.social + (tick % 20 === 0 ? 1 : 0)),
+        fun: clampNeed(character.needs.fun + (tick % 30 === 0 ? 1 : 0)),
       },
     })) as WorldState["characters"],
   };

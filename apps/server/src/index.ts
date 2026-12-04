@@ -1,2 +1,3 @@
-/** Fastify server implementation is deferred to Milestone 3. */
-export const serverMilestone = 1;
+export { createServer, type CogServer, type ServerClock, type ServerOptions } from "./server.js";
+
+export const serverMilestone = 3;
