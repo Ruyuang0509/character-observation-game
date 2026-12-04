@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { DecisionContext } from "@cog/contracts";
+import { modelOutputValidator, type DecisionContext } from "@cog/contracts";
+import { createHash } from "node:crypto";
 import {
   buildAnthropicRequest,
   estimateCost,
@@ -89,7 +90,7 @@ export function parseArguments(argv: readonly string[]): EvalBatchArguments {
   if (!Number.isInteger(repeat) || repeat < 1) throw new Error("--repeat must be a positive integer");
   return {
     inputDirectory: resolve(inputDirectory),
-    models,
+    models: [...new Set(models)],
     repeat,
     submit,
     outputDirectory: resolve(outputDirectory),
@@ -112,7 +113,7 @@ export async function buildBatchRequests(arguments_: EvalBatchArguments): Promis
     for (const model of arguments_.models) {
       for (let repetition = 1; repetition <= arguments_.repeat; repetition += 1) {
         requests.push({
-          custom_id: `${basename(filename, extname(filename))}-${model}-${repetition}`,
+          custom_id: batchCustomId(basename(filename, extname(filename)), model, repetition),
           params: buildAnthropicRequest(context, undefined, undefined, {
             routineModel: model,
             keyModel: model,
@@ -123,7 +124,23 @@ export async function buildBatchRequests(arguments_: EvalBatchArguments): Promis
       }
     }
   }
+  const seen = new Set<string>();
+  for (const request of requests) {
+    if (seen.has(request.custom_id)) throw new Error(`Duplicate batch custom_id: ${request.custom_id}`);
+    seen.add(request.custom_id);
+  }
   return requests;
+}
+
+// The Batches API requires custom_id to match ^[a-zA-Z0-9_-]{1,64}$ and be unique per batch.
+// Readable ids pass through; anything that had to be altered or shortened gets a hash suffix
+// of the raw id so two different inputs cannot collapse into the same id.
+export function batchCustomId(source: string, model: string, repetition: number): string {
+  const raw = `${source}-${model}-${repetition}`;
+  const safe = raw.replace(/[^A-Za-z0-9_-]/g, "_");
+  if (safe === raw && raw.length <= 64) return raw;
+  const hash = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 10);
+  return `${safe.slice(0, 64 - hash.length - 1)}-${hash}`;
 }
 
 export async function runEvalBatch(
@@ -204,7 +221,7 @@ function resultRow(response: BatchResult, request: BatchRequest): ResultRow {
     model: request.model,
     source: request.source,
     status: "succeeded",
-    format_valid: output !== undefined && isModelOutput(output),
+    format_valid: output !== undefined && modelOutputValidator(output),
     usage,
     batch_usd: estimateCost(request.model, usage) * 0.5,
   };
@@ -282,51 +299,6 @@ function isDecisionContext(value: unknown): value is DecisionContext {
     && typeof record["prompt_template_version"] === "string"
     && typeof record["persona"] === "object"
     && Array.isArray(record["legal_actions"]);
-}
-
-function isModelOutput(value: Record<string, unknown>): boolean {
-  const appraisal = value["appraisal"];
-  const required = [
-    "action_type", "target_id", "affordance_id", "item_id", "item_mode", "utterance",
-    "tone", "share_fact_id", "wait_minutes", "intent", "appraisal", "desired_but_unavailable",
-  ];
-  const allowedActions = new Set(["move_to", "talk_to", "interact_with", "use_item", "wait"]);
-  const allowedItemModes = new Set(["none", "consume", "give", "place"]);
-  const allowedTones = new Set([
-    "none", "neutral", "warm", "playful", "apologetic", "annoyed",
-    "angry", "sad", "nervous", "teasing", "formal",
-  ]);
-  const allowedFeelings = new Set(["none", "warmer", "cooler", "more_trust", "less_trust"]);
-  const appraisalRecord = typeof appraisal === "object" && appraisal !== null && !Array.isArray(appraisal)
-    ? appraisal as Record<string, unknown>
-    : undefined;
-  return Object.keys(value).length === required.length
-    && required.every((key) => Object.hasOwn(value, key))
-    && typeof value["action_type"] === "string"
-    && allowedActions.has(value["action_type"])
-    && typeof value["target_id"] === "string"
-    && typeof value["affordance_id"] === "string"
-    && typeof value["item_id"] === "string"
-    && typeof value["item_mode"] === "string"
-    && allowedItemModes.has(value["item_mode"])
-    && typeof value["utterance"] === "string"
-    && value["utterance"].length <= 280
-    && typeof value["tone"] === "string"
-    && allowedTones.has(value["tone"])
-    && typeof value["share_fact_id"] === "string"
-    && Number.isInteger(value["wait_minutes"])
-    && typeof value["wait_minutes"] === "number"
-    && value["wait_minutes"] >= 0
-    && value["wait_minutes"] <= 60
-    && typeof value["intent"] === "string"
-    && value["intent"].length <= 120
-    && typeof value["desired_but_unavailable"] === "string"
-    && value["desired_but_unavailable"].length <= 80
-    && appraisalRecord !== undefined
-    && Object.keys(appraisalRecord).length === 2
-    && typeof appraisalRecord["target_id"] === "string"
-    && typeof appraisalRecord["feeling"] === "string"
-    && allowedFeelings.has(appraisalRecord["feeling"]);
 }
 
 function requiredValue(argv: readonly string[], index: number, option: string): string {

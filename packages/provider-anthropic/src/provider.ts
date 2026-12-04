@@ -30,6 +30,8 @@ export interface AnthropicProviderOptions extends BuildRequestConfig {
 }
 
 const TIMED_OUT = Symbol("timed-out");
+export const TRUNCATION_REPAIR =
+  "The previous output was cut off at the token limit and could not be parsed. Return only one complete JSON object matching the response format, keeping every text field short.";
 
 export class AnthropicProvider {
   readonly id = "anthropic";
@@ -120,7 +122,13 @@ export class AnthropicProvider {
         };
       }
       if (call.message.stop_reason === "max_tokens" && attempt === 0) {
-        currentRequest = { ...currentRequest, max_tokens: currentRequest.max_tokens * 2 };
+        // Spec section 9: truncation is a format repair with a doubled limit. Append only,
+        // so the cached system blocks and earlier messages stay byte-identical.
+        currentRequest = {
+          ...currentRequest,
+          max_tokens: currentRequest.max_tokens * 2,
+          messages: [...currentRequest.messages, { role: "user", content: TRUNCATION_REPAIR }],
+        };
         continue;
       }
 

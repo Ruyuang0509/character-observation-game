@@ -87,6 +87,31 @@ describe("Anthropic request construction", () => {
     expect(JSON.stringify(a.messages)).not.toBe(JSON.stringify(b.messages));
   });
 
+  it("sends an output schema without keywords that structured outputs reject", async () => {
+    const forbidden = new Set([
+      "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+      "minLength", "maxLength", "oneOf", "not",
+    ]);
+    const found: string[] = [];
+    const walk = (node: unknown, path: string): void => {
+      if (Array.isArray(node)) {
+        node.forEach((item, index) => walk(item, `${path}[${index}]`));
+        return;
+      }
+      if (typeof node !== "object" || node === null) return;
+      for (const [key, value] of Object.entries(node)) {
+        // Inside "properties" the keys are field names, not schema keywords.
+        const isKeyword = !path.endsWith(".properties");
+        if (isKeyword && forbidden.has(key)) found.push(`${path}.${key}`);
+        if (isKeyword && key === "additionalProperties" && value !== false) found.push(`${path}.${key}`);
+        walk(value, `${path}.${key}`);
+      }
+    };
+    const request = buildAnthropicRequest(await exampleContext());
+    walk(request.output_config.format.schema, "schema");
+    expect(found).toEqual([]);
+  });
+
   it("shares the framework block but varies the persona block between actors", async () => {
     const first = await exampleContext();
     const second = structuredClone(first);
@@ -147,6 +172,12 @@ describe("Anthropic request construction", () => {
     expect(fake.create).toHaveBeenCalledTimes(2);
     expect(fake.create.mock.calls[0]?.[0]).toMatchObject({ max_tokens: 400 });
     expect(fake.create.mock.calls[1]?.[0]).toMatchObject({ max_tokens: 800 });
+    const firstCall = fake.create.mock.calls[0]?.[0] as typeof routine;
+    const retryCall = fake.create.mock.calls[1]?.[0] as typeof routine;
+    expect(retryCall.system).toEqual(firstCall.system);
+    expect(retryCall.messages.slice(0, firstCall.messages.length)).toEqual(firstCall.messages);
+    expect(retryCall.messages).toHaveLength(firstCall.messages.length + 1);
+    expect(retryCall.messages.at(-1)?.content).toContain("cut off");
   });
 
   it("maps refusal, timeout, and invalid JSON to provider results", async () => {
@@ -255,5 +286,24 @@ describe("eval-batch dry run", () => {
     ], { log });
     expect(result).toEqual(expect.objectContaining({ requestCount: 6, submitted: false }));
     expect(log).toHaveBeenCalledWith(expect.stringContaining("Dry run: 6 requests"));
+  });
+
+  it("builds batch custom_ids that the Batches API accepts and that never collide", async () => {
+    const moduleUrl = pathToFileURL(resolve(process.cwd(), "tools/eval-batch/src/cli.ts")).href;
+    const { batchCustomId } = await import(moduleUrl) as {
+      batchCustomId(source: string, model: string, repetition: number): string;
+    };
+    const valid = /^[a-zA-Z0-9_-]{1,64}$/;
+    expect(batchCustomId("01-decision-context", "claude-haiku-5-5", 1))
+      .toBe("01-decision-context-claude-haiku-5-5-1");
+    const ids = [
+      batchCustomId("a b", "claude-haiku-5-5", 1),
+      batchCustomId("a_b", "claude-haiku-5-5", 1),
+      batchCustomId("情境.v2", "claude-haiku-5-5", 1),
+      batchCustomId("x".repeat(100), "claude-sonnet-5-5", 1),
+      batchCustomId("x".repeat(100), "claude-sonnet-5-5", 2),
+    ];
+    for (const id of ids) expect(id).toMatch(valid);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 });

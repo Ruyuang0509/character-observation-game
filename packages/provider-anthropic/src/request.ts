@@ -62,14 +62,19 @@ export function fixedOutputSchema(promptTemplateVersion: string): Readonly<Recor
       affordance_id: { type: "string" },
       item_id: { type: "string" },
       item_mode: { type: "string", enum: ["none", "consume", "give", "place"] },
-      utterance: { type: "string", maxLength: 280, description: "Speech only, one or two short sentences; empty unless talking." },
+      // Structured outputs reject numeric and string-length constraints (minimum, maxLength, ...),
+      // so limits live in the descriptions; the rules engine and eval-batch enforce them.
+      utterance: {
+        type: "string",
+        description: "Speech only, one or two short sentences, at most 280 characters; empty unless talking.",
+      },
       tone: {
         type: "string",
         enum: ["none", "neutral", "warm", "playful", "apologetic", "annoyed", "angry", "sad", "nervous", "teasing", "formal"],
       },
       share_fact_id: { type: "string" },
-      wait_minutes: { type: "integer", minimum: 0, maximum: 60 },
-      intent: { type: "string", maxLength: 120, description: "One short sentence." },
+      wait_minutes: { type: "integer", description: "Whole minutes from 0 to 60; 0 unless waiting." },
+      intent: { type: "string", description: "One short sentence, at most 120 characters." },
       appraisal: {
         type: "object",
         additionalProperties: false,
@@ -81,8 +86,7 @@ export function fixedOutputSchema(promptTemplateVersion: string): Readonly<Recor
       },
       desired_but_unavailable: {
         type: "string",
-        maxLength: 80,
-        description: "A few words, or the empty string when nothing is unavailable.",
+        description: "A few words, at most 80 characters, or the empty string when nothing is unavailable.",
       },
     },
   });
