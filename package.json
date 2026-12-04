@@ -1,0 +1,25 @@
+{
+  "name": "character-observation-game",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "tests/*"
+  ],
+  "scripts": {
+    "check:engine-deps": "node scripts/check-engine-dependencies.mjs",
+    "generate:contracts": "npm run generate --workspace @cog/contracts",
+    "test": "npm run check:engine-deps && vitest run --pool=threads --maxWorkers=1",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
