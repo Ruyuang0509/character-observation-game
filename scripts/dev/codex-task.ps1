@@ -18,6 +18,12 @@ $ErrorActionPreference = "Continue"
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)  # prompt is piped to codex as UTF-8
 $repo = (git rev-parse --show-toplevel).Trim()
 Set-Location $repo
+# The wrapper commits everything Codex leaves behind, so it must start from a clean tree:
+# otherwise unrelated local edits would be committed and pushed under the Codex label.
+if (-not [string]::IsNullOrWhiteSpace((git status --porcelain))) {
+  Write-Error "Working tree is not clean; commit or set aside local changes before a Codex run."
+  exit 2
+}
 $runDir = Join-Path $repo ".codex-run\$Task"
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 $statusPath = Join-Path $runDir "status.json"
