@@ -18,7 +18,11 @@ import {
   resolveSceneFloorPixelColor,
   resolveSceneLampAlpha,
   resolveSceneLighting,
+  sceneCharacterClothingColor,
   sceneContrastRatio,
+  sceneLightnessLstar,
+  sceneNameTagColors,
+  sceneTraceStateHash,
   sceneAnimationRenderPosition,
   sceneLampConditionMultiplier,
   type SceneAnimationKey,
@@ -452,4 +456,73 @@ describe("M4 review: bubble collision avoidance", () => {
       expect(placements.map((placement) => placement.mode)).toEqual(["marker", "bubble"]);
     },
   );
+});
+
+describe("M5 mockup flaw corrections", () => {
+  it("keeps the daytime focused kitchen comfortable and brighter than dimmed rooms", () => {
+    const projection = projectionWith({ simTick: 600, weather: "clear" });
+    const samples = [
+      ["loc_room_xiaoqing", { x: 0, y: 2 }],
+      ["loc_room_azhe", { x: 5, y: 2 }],
+      ["loc_room_wenwen", { x: 10, y: 2 }],
+      ["loc_bathroom", { x: 18, y: 2 }],
+      ["loc_hall", { x: 0, y: 5 }],
+      ["loc_genkan", { x: 0, y: 8 }],
+      ["loc_kitchen", { x: 7, y: 9 }],
+      ["loc_living", { x: 13, y: 9 }],
+    ] as const;
+    const lightness = new Map(samples.map(([locationId, position]) => [
+      locationId,
+      sceneLightnessLstar(resolveSceneFloorPixelColor(
+        ART,
+        BUILT_IN_WORLD_CONFIG,
+        projection,
+        "loc_kitchen",
+        position,
+      )),
+    ]));
+    const kitchen = lightness.get("loc_kitchen") ?? 0;
+    expect(kitchen).toBeGreaterThanOrEqual(50);
+    expect(kitchen).toBeLessThanOrEqual(65);
+    expect(kitchen).toBeGreaterThan(Math.max(
+      ...[...lightness.entries()]
+        .filter(([locationId]) => locationId !== "loc_kitchen")
+        .map(([, value]) => value),
+    ));
+  });
+
+  it("keeps Xiaoqing's authored clothing colour fixed across all lighting states", () => {
+    const states = [
+      [600, "clear"], [600, "rain"], [1080, "clear"], [1080, "storm"],
+      [1200, "clear"], [1200, "rain"], [1420, "cloudy"], [1420, "storm"],
+    ] as const;
+    expect(states.map(([tick, weather]) => {
+      resolveSceneLighting(ART, tick, weather);
+      return sceneCharacterClothingColor(ART, "chr_xiaoqing");
+    })).toEqual(states.map(() => ART.palette.xiaoqing));
+  });
+
+  it("uses a high-contrast name treatment and authored bathroom decoration", () => {
+    const nameTag = sceneNameTagColors(ART);
+    expect(sceneContrastRatio(nameTag.foreground, nameTag.outline)).toBeGreaterThanOrEqual(4.5);
+    expect(ART.decor
+      .filter((entry) => entry.location_id === "loc_bathroom")
+      .map((entry) => entry.kind))
+      .toEqual(["bath_mat", "towel"]);
+    expect(ART.decor
+      .filter((entry) => entry.location_id === "loc_bathroom")
+      .every((entry) => entry.tile.x >= 18)).toBe(true);
+  });
+
+  it("hashes identical trace projections identically without hidden state", () => {
+    const projection = projectionWith({ simTick: 1080, weather: "rain" });
+    expect(sceneTraceStateHash(ART, projection, []))
+      .toBe(sceneTraceStateHash(ART, structuredClone(projection), []));
+    expect(sceneTraceStateHash(ART, projection, []))
+      .not.toBe(sceneTraceStateHash(
+        ART,
+        projectionWith({ simTick: 1080, weather: "clear" }),
+        [],
+      ));
+  });
 });

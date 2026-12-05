@@ -263,6 +263,42 @@ describe("PrefixPlayer", () => {
     expect(player.snapshot().renderedPositions["chr_xiaoqing"]).toEqual({ x: 3, y: 1 });
   });
 
+  it("在半格時程的整數步進邊界暫停時不會超前 committed event 前綴", () => {
+    const player = new PrefixPlayer({ chr_xiaoqing: { x: 13, y: 6 } }, 10);
+    const path = [
+      { x: 13, y: 6 }, { x: 14, y: 6 }, { x: 15, y: 6 },
+      { x: 16, y: 6 }, { x: 17, y: 6 }, { x: 18, y: 6 },
+    ];
+    player.enqueue([
+      event(1, { tick: 10, endTick: 13, path }),
+      {
+        ...event(2, { tick: 10 }),
+        type: "environment_event",
+        payload: {
+          kind: "movement_timing",
+          path,
+          end_tick: 13,
+          ticks_per_tile: 0.5,
+        },
+      },
+      { ...event(3, { tick: 11 }), type: "environment_event", payload: { kind: "clock" } },
+      { ...event(4, { tick: 12 }), type: "environment_event", payload: { kind: "clock" } },
+    ]);
+
+    player.playNext();
+    player.playNext();
+    player.playNext();
+    expect(player.snapshot().renderedPositions["chr_xiaoqing"]).toEqual({ x: 15, y: 6 });
+    player.pause();
+
+    expect(player.playNext()).toBeNull();
+    expect(player.snapshot()).toMatchObject({
+      displayTick: 11,
+      displayed: [{ seq: 1 }, { seq: 2 }, { seq: 3 }],
+      renderedPositions: { chr_xiaoqing: { x: 14, y: 6 } },
+    });
+  });
+
   it("收到帶 end_tick 的 path_rerouted 後改用新路徑與新時程", () => {
     const player = new PrefixPlayer({ chr_xiaoqing: { x: 0, y: 0 } }, 10);
     const rerouted: CommittedEvent = {

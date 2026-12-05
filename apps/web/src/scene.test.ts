@@ -6,6 +6,7 @@ import { BUILT_IN_WORLD_CONFIG, createBuiltInSample } from "@cog/engine";
 import { projectDisplayState } from "./player.js";
 import {
   SCENE_CHARACTER_VISUAL_EXTENTS,
+  SCENE_DYNAMIC_GRAPHICS_LIMIT,
   SCENE_LAYER_ORDER,
   STATIC_CACHE_LAYERS,
   STATIC_CACHE_TEXTURE_COUNT,
@@ -20,6 +21,7 @@ import {
   resolveSceneLightingRenderTargets,
   sceneBubblePosition,
   sceneCharacterStagePosition,
+  sceneDynamicGraphicsCount,
   sceneEventReferenceAttributes,
   sceneNonFocusMultiplier,
 } from "./scene-art.js";
@@ -63,6 +65,13 @@ describe("M4 scene composition", () => {
       "decor",
     ]);
     expect(STATIC_CACHE_TEXTURE_COUNT).toBe(1);
+  });
+
+  it("keeps the merged dynamic Graphics count within the authored budget", () => {
+    const characterCount = createBuiltInSample().world.characters.length;
+    const count = sceneDynamicGraphicsCount(ART, BUILT_IN_WORLD_CONFIG, characterCount);
+    expect(count).toBe(30);
+    expect(count).toBeLessThanOrEqual(SCENE_DYNAMIC_GRAPHICS_LIMIT);
   });
 
   it("starts a paused first frame with authored translucent lighting values", () => {
