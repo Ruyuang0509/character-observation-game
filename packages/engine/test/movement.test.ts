@@ -106,8 +106,8 @@ function movementState(actors: readonly TestActor[]): EngineState {
     },
     pendingDecisions: actors.map((actor) => ({
       actor_id: actor.id,
-      reason: "idle" as const,
-      source_event_id: null,
+      reason: "perceived_event" as const,
+      source_event_id: "evt_900005",
       not_before_tick: base.world.sim_tick + 100,
     })),
     runtime: {

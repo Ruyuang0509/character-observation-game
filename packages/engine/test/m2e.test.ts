@@ -33,7 +33,12 @@ function issued(
     decisionId,
     turnId: 1,
     leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-    ...(trigger === undefined ? {} : { trigger }),
+    trigger: trigger ?? {
+      actor_id: "chr_xiaoqing",
+      reason: "perceived_event",
+      source_event_id: "evt_900004",
+      not_before_tick: state.world.sim_tick,
+    },
   });
 }
 
@@ -376,7 +381,8 @@ describe("M2-E fixed-seed engine liveness", () => {
     expect(state.world.sim_tick).toBe(initialTick + 600);
     expect(rejected).toBe(0);
     expect(state.events.length).toBeGreaterThan(100);
-    expect(state.events.some((event) => event.type === "utterance")).toBe(true);
+    expect(state.events.some((event) => event.type === "utterance")).toBe(false);
+    expect(state.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
     expect(state.events.some((event) =>
       event.type === "action_started" && event.payload["action_type"] === "move_to"),
     ).toBe(true);

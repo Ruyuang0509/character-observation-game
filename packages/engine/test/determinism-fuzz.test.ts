@@ -34,6 +34,12 @@ function deterministicRun(): string[] {
       decisionId: "dec_deterministic" + index,
       turnId: index + 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
+      trigger: {
+        actor_id: "chr_xiaoqing",
+        reason: "perceived_event",
+        source_event_id: "evt_900002",
+        not_before_tick: state.world.sim_tick,
+      },
     });
     const input: ActionProposal = {
       schema_version: "cog.v1",
@@ -557,6 +563,12 @@ function issueForFuzz(
     decisionId: "dec_fuzz" + String(turn).padStart(10, "0"),
     turnId: turn,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
+    trigger: {
+      actor_id: actorId,
+      reason: "perceived_event",
+      source_event_id: "evt_900003",
+      not_before_tick: state.world.sim_tick,
+    },
   });
   return { state: issued.newState, context: issued.context };
 }

@@ -95,9 +95,10 @@ export function createEngineState(options: CreateStateOptions): EngineState {
         { definition, ownerId: options.itemOwners?.[definition.item_id] ?? null },
       ])),
       factTexts,
-      // Absence means the character has never had a model decision and is
-      // therefore outside the drama cooldown.
+      // Retained for old snapshots and reporting. Routine selection no longer
+      // uses a model-decision cooldown.
       lastModelDecisionTick: {},
+      entertainmentTolerance: {},
       awaitingReply: {},
     },
   };

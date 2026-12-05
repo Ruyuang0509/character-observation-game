@@ -9,6 +9,7 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
+import { actionStartedText } from "./activity-text.js";
 import {
   addPending,
   beginBatch,
@@ -131,7 +132,7 @@ function changeRelationship(
   reasonCode: string,
   causeEventId: string,
   decisionId: string,
-  proposalId: string,
+  proposalId: string | null,
 ): void {
   const current = draft.world.relationships.find((relationship) =>
     relationship.from_id === fromId && relationship.to_id === toId);
@@ -239,6 +240,8 @@ function startTalk(
   draft: MutableEngineState,
   validated: ValidatedAction,
   started: CommittedEvent,
+  source: "model" | "fallback",
+  proposalId: string | null,
 ): void {
   const { output } = validated.proposal;
   const actorId = validated.actor.character_id;
@@ -264,7 +267,7 @@ function startTalk(
         targetId,
         [started.event_id],
         validated.proposal.decision_id,
-        validated.proposal.proposal_id,
+        proposalId,
       );
     }
   }
@@ -294,9 +297,9 @@ function startTalk(
       tone: output.tone,
       shared_fact_id: output.share_fact_id === "none" ? null : output.share_fact_id,
     },
-    source: "model",
+    source,
     decisionId: validated.proposal.decision_id,
-    proposalId: validated.proposal.proposal_id,
+    proposalId,
     causeEventIds: [started.event_id],
     perceivedBy,
     logText: profileName(draft, actorId) + "對" +
@@ -325,7 +328,7 @@ function startTalk(
         payload: { fact_id: output.share_fact_id, via: "told", from_id: actorId },
         source: "rule",
         decisionId: validated.proposal.decision_id,
-        proposalId: validated.proposal.proposal_id,
+        proposalId,
         causeEventIds: [utterance.event_id],
         perceivedBy: [targetId],
         logText: profileName(draft, targetId) + "從" + profileName(draft, actorId) + "口中知道了一件事。",
@@ -350,16 +353,22 @@ function startTalk(
         "rr_tone_" + output.tone,
         utterance.event_id,
         validated.proposal.decision_id,
-        validated.proposal.proposal_id,
+        proposalId,
       );
     }
   }
+}
+
+export interface ApplyOptions {
+  readonly source?: "model" | "fallback";
+  readonly proposalId?: string | null;
 }
 
 export function apply(
   state: EngineState,
   proposal: unknown,
   rng: SeededRng,
+  options: ApplyOptions = {},
 ): ApplyResult {
   const validation = validateProposal(state, proposal);
   if (!validation.ok) {
@@ -368,6 +377,10 @@ export function apply(
   const validated = validation.value;
   const output = validated.proposal.output;
   const actorId = validated.actor.character_id;
+  const source = options.source ?? "model";
+  const committedProposalId = options.proposalId === undefined
+    ? validated.proposal.proposal_id
+    : options.proposalId;
   const oldEventCount = state.events.length;
   const draft = beginBatch(state);
 
@@ -377,7 +390,7 @@ export function apply(
       actorId,
       [],
       validated.proposal.decision_id,
-      validated.proposal.proposal_id,
+      committedProposalId,
       false,
       false,
     );
@@ -410,11 +423,14 @@ export function apply(
       reserved_object_ids: validated.reservedObjectIds,
       ...(validated.affordance === undefined ? {} : { animation_key: validated.affordance.animation_key }),
     },
-    source: "model",
+    source,
     decisionId: validated.proposal.decision_id,
-    proposalId: validated.proposal.proposal_id,
+    proposalId: committedProposalId,
+    causeEventIds: validated.decision.trigger.source_event_id === null
+      ? []
+      : [validated.decision.trigger.source_event_id],
     perceivedBy,
-    logText: profileName(draft, actorId) + "開始" + output.action_type + "。",
+    logText: actionStartedText(draft, actorId, output),
   });
   if (validated.path.length > 1) {
     emit(draft, {
@@ -430,7 +446,7 @@ export function apply(
       },
       source: "rule",
       decisionId: validated.proposal.decision_id,
-      proposalId: validated.proposal.proposal_id,
+      proposalId: committedProposalId,
       causeEventIds: [started.event_id],
       perceivedBy,
       logText: "",
@@ -463,9 +479,9 @@ export function apply(
     : draft.runtime.items[output.item_id]?.ownerId ?? null;
   const inFlight: InFlightAction = {
     output,
-    proposalId: validated.proposal.proposal_id,
+    proposalId: committedProposalId,
     decisionId: validated.proposal.decision_id,
-    source: "model",
+    source,
     destination: validated.destination,
     targetLocationId: validated.targetLocationId,
     reservedObjectIds: validated.reservedObjectIds,
@@ -493,7 +509,9 @@ export function apply(
   // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
   clearAwaitingReply(draft, actorId);
 
-  if (output.action_type === "talk_to") startTalk(draft, validated, started);
+  if (output.action_type === "talk_to") {
+    startTalk(draft, validated, started, source, committedProposalId);
+  }
   const appraisal = appraisalDelta(output.appraisal.feeling);
   if (appraisal !== null && output.appraisal.target_id !== "none") {
     changeRelationship(
@@ -504,7 +522,7 @@ export function apply(
       "rr_appraisal_" + output.appraisal.feeling,
       started.event_id,
       validated.proposal.decision_id,
-      validated.proposal.proposal_id,
+      committedProposalId,
     );
   }
   emitPerceivedTriggers(draft, started);

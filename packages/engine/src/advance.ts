@@ -7,13 +7,21 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
+import { isDramaticPendingDecision } from "./decision-reasons.js";
+import {
+  ACTION_COMPLETED_PAYLOAD_VERSION,
+  decayEntertainmentTolerance,
+  ensureEntertainmentTolerance,
+  entertainmentKindForAffordance,
+  recordEntertainmentCompletion,
+  type EntertainmentKind,
+} from "./entertainment.js";
 import {
   isOccupiedByOther,
   isReservedByOther,
   isStaticWalkable,
   nearestAvailableDestination,
   occupiedTilesAtCommit,
-  pathToObjectSeat,
   positionKey,
   reconcileReservations,
   samePosition,
@@ -36,6 +44,7 @@ import {
   type MutableEngineState,
 } from "./mutations.js";
 import { SeededRng } from "./rng.js";
+import { selectRoutine, type SelectedRoutine } from "./routine-selector.js";
 import { pathIndexAtTick } from "./timing.js";
 import {
   characterById,
@@ -479,6 +488,8 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   const output = action.output;
   const perceivedBy = charactersInLocation(draft, character.location_id);
   let extraCause: string[] = [];
+  let entertainmentKind: EntertainmentKind | null = null;
+  let actualFunReduction = 0;
   if (output.action_type === "move_to") {
     replaceCharacter(draft, actorId, (entry) => ({
       ...entry,
@@ -496,7 +507,21 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   } else if (output.action_type === "interact_with") {
     const object = draft.worldConfig.scene.objects.find((entry) => entry.object_id === output.target_id);
     const affordance = object?.affordances.find((entry) => entry.affordance_id === output.affordance_id);
-    if (affordance !== undefined) replaceCharacter(draft, actorId, (entry) => applyNeedEffects(entry, affordance.effects));
+    if (affordance !== undefined) {
+      const funBefore = characterById(draft, actorId)?.needs.fun ?? character.needs.fun;
+      replaceCharacter(draft, actorId, (entry) => applyNeedEffects(entry, affordance.effects));
+      const funAfter = characterById(draft, actorId)?.needs.fun ?? funBefore;
+      entertainmentKind = entertainmentKindForAffordance(affordance);
+      actualFunReduction = Math.max(0, funBefore - funAfter);
+      if (entertainmentKind !== null) {
+        recordEntertainmentCompletion(
+          draft,
+          actorId,
+          entertainmentKind,
+          actualFunReduction,
+        );
+      }
+    }
   } else if (output.action_type === "use_item") {
     if (output.item_mode === "consume") {
       const definition = draft.runtime.items[output.item_id]?.definition;
@@ -547,9 +572,16 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
     type: "action_completed",
     actorId,
     payload: {
+      payload_version: ACTION_COMPLETED_PAYLOAD_VERSION,
       action_type: output.action_type,
       target_id: output.target_id,
       ...(output.item_id === "none" ? {} : { item_id: output.item_id, item_mode: output.item_mode }),
+      ...(entertainmentKind === null
+        ? {}
+        : {
+            entertainment_kind: entertainmentKind,
+            actual_fun_reduction: actualFunReduction,
+          }),
     },
     source: action.source,
     decisionId: action.decisionId,
@@ -621,87 +653,38 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   return completion;
 }
 
-function routineOutput(actionType: "move_to" | "interact_with" | "wait", targetId: string, affordanceId = "none"): InFlightAction["output"] {
-  return {
-    action_type: actionType,
-    target_id: targetId,
-    affordance_id: affordanceId,
-    item_id: "none",
-    item_mode: "none",
-    utterance: "",
-    tone: "none",
-    share_fact_id: "none",
-    wait_minutes: actionType === "wait" ? 5 : 0,
-    intent: "",
-    appraisal: { target_id: "none", feeling: "none" },
-    desired_but_unavailable: "",
-  };
+function routineLogText(
+  draft: EngineState,
+  actorId: string,
+  selected: SelectedRoutine,
+): string {
+  const actor = characterById(draft, actorId);
+  const nodTarget = selected.path.length <= 1 || actor === undefined
+    ? undefined
+    : draft.world.characters
+        .filter((character) =>
+          character.character_id !== actorId &&
+          character.status === "active" &&
+          character.location_id === actor.location_id)
+        .sort((left, right) => left.character_id.localeCompare(right.character_id))[0];
+  const activity = profileName(draft, actorId) + "開始" + selected.activityLabel +
+    "，目標是" + selected.targetLabel + "。";
+  return nodTarget === undefined
+    ? activity
+    : activity + "途中向" + profileName(draft, nodTarget.character_id) + "點了點頭。";
 }
 
 function startRoutine(
   draft: MutableEngineState,
   actorId: string,
-  reason: "need_urgent" | "idle",
   rng: SeededRng,
 ): SeededRng {
   const actor = characterById(draft, actorId);
   if (actor === undefined || actor.current_action !== null) return rng;
-  const needs = Object.entries(actor.needs).sort((left, right) =>
-    right[1] - left[1] || left[0].localeCompare(right[0]));
-  const highest = needs[0]?.[0] as keyof CharacterState["needs"] | undefined;
-  const candidates = highest === undefined ? [] : draft.worldConfig.scene.objects.flatMap((object) =>
-    object.affordances
-      .filter((affordance) => {
-        const objectState = draft.world.objects.find((entry) => entry.object_id === object.object_id);
-        const hasRequiredItem = affordance.requires_item_tag === undefined ||
-          actor.inventory.some((itemId) =>
-            (draft.runtime.items[itemId]?.definition.tags as readonly string[] | undefined)
-              ?.includes(affordance.requires_item_tag ?? "") ?? false);
-        return (affordance.effects[highest] ?? 0) < 0 &&
-          (objectState?.occupied_by.length ?? 0) < affordance.capacity &&
-          hasRequiredItem;
-      })
-      .map((affordance) => ({
-        object,
-        affordance,
-        utility: -(affordance.effects[highest] ?? 0) * actor.needs[highest],
-      })));
-  candidates.sort((left, right) =>
-    right.utility - left.utility ||
-    left.object.object_id.localeCompare(right.object.object_id) ||
-    left.affordance.affordance_id.localeCompare(right.affordance.affordance_id));
-  let chosen = candidates[0];
-  let nextRng = rng;
-  if (candidates.length > 1 && candidates[0]?.utility === candidates[1]?.utility) {
-    const draw = rng.integer(0, candidates.filter((entry) => entry.utility === candidates[0]?.utility).length - 1);
-    chosen = candidates[draw.value];
-    nextRng = draw.rng;
-  }
-  let output = routineOutput("wait", "none");
-  let path: Position[] = [{ ...actor.position }];
-  let destination = { ...actor.position };
-  let targetLocationId = actor.location_id;
-  let duration = 5;
-  let reserved: string[] = [];
-  let interruptible = true;
-  if (chosen !== undefined) {
-    const route = pathToObjectSeat(draft, actor.position, chosen.object.object_id);
-    if (route !== null) {
-      path = route;
-      destination = route[route.length - 1] ?? actor.position;
-      targetLocationId = chosen.object.location_id;
-      if (chosen.object.location_id === actor.location_id) {
-        output = routineOutput("interact_with", chosen.object.object_id, chosen.affordance.affordance_id);
-        duration = Math.max(chosen.affordance.duration_ticks, pathDuration(draft, route));
-        reserved = [chosen.object.object_id];
-        interruptible = chosen.affordance.interruptible ?? true;
-      } else {
-        output = routineOutput("move_to", chosen.object.object_id);
-        duration = Math.max(1, Math.ceil((route.length - 1) * draft.worldConfig.time.ticks_per_tile));
-      }
-    }
-  }
-  for (const objectId of reserved) {
+  const selected = selectRoutine(draft, actorId, rng);
+  if (selected.kind === "protected") return selected.rng;
+
+  for (const objectId of selected.reservedObjectIds) {
     draft.world = {
       ...draft.world,
       objects: draft.world.objects.map((object) =>
@@ -718,28 +701,35 @@ function startRoutine(
     type: "action_started",
     actorId,
     payload: {
-      action_type: output.action_type,
-      target_id: output.target_id,
-      ...(output.affordance_id === "none" ? {} : { affordance_id: output.affordance_id }),
-      ...(output.action_type === "wait" ? { wait_minutes: output.wait_minutes } : {}),
-      end_tick: draft.world.sim_tick + duration,
-      path,
-      reserved_object_ids: reserved,
+      action_type: selected.output.action_type,
+      target_id: selected.output.target_id,
+      ...(selected.output.affordance_id === "none"
+        ? {}
+        : { affordance_id: selected.output.affordance_id }),
+      ...(selected.output.action_type === "wait"
+        ? { wait_minutes: selected.output.wait_minutes }
+        : {}),
+      end_tick: draft.world.sim_tick + selected.duration,
+      path: selected.path,
+      reserved_object_ids: selected.reservedObjectIds,
+      ...(selected.animationKey === undefined
+        ? {}
+        : { animation_key: selected.animationKey }),
     },
     source: "rule",
     perceivedBy: charactersInLocation(draft, actor.location_id),
-    logText: profileName(draft, actorId) + "依照自己的需要開始例行活動。",
+    logText: routineLogText(draft, actorId, selected),
   });
-  if (path.length > 1) {
+  if (selected.path.length > 1) {
     emit(draft, {
       type: "environment_event",
       actorId,
       payload: {
         kind: "movement_timing",
-        position: { ...(path[0] ?? actor.position) },
-        path,
-        destination,
-        end_tick: draft.world.sim_tick + duration,
+        position: { ...(selected.path[0] ?? actor.position) },
+        path: selected.path,
+        destination: selected.destination,
+        end_tick: draft.world.sim_tick + selected.duration,
         ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
       },
       source: "rule",
@@ -749,13 +739,15 @@ function startRoutine(
     });
   }
   const current: CurrentAction = {
-    action_type: output.action_type,
-    target_id: output.target_id,
-    ...(output.affordance_id === "none" ? {} : { affordance_id: output.affordance_id }),
-    path,
+    action_type: selected.output.action_type,
+    target_id: selected.output.target_id,
+    ...(selected.output.affordance_id === "none"
+      ? {}
+      : { affordance_id: selected.output.affordance_id }),
+    path: selected.path,
     started_tick: draft.world.sim_tick,
-    end_tick: draft.world.sim_tick + duration,
-    interruptible,
+    end_tick: draft.world.sim_tick + selected.duration,
+    interruptible: selected.interruptible,
     started_event_id: started.event_id,
   };
   replaceCharacter(draft, actorId, (entry) => ({
@@ -763,23 +755,23 @@ function startRoutine(
     entity_version: entry.entity_version + 1,
     current_action: current,
   }));
-  if (!interruptible) deferActorPendingDecisions(draft, actorId, current.end_tick);
+  if (!selected.interruptible) deferActorPendingDecisions(draft, actorId, current.end_tick);
   draft.runtime = {
     ...draft.runtime,
     inFlight: {
       ...draft.runtime.inFlight,
       [actorId]: {
-        output,
+        output: selected.output,
         proposalId: null,
         decisionId: null,
         source: "rule",
-        destination,
-        targetLocationId,
-        reservedObjectIds: reserved,
+        destination: selected.destination,
+        targetLocationId: selected.targetLocationId,
+        reservedObjectIds: selected.reservedObjectIds,
         itemOwnerAtStart: null,
         pathIndex: 0,
-        originalDestination: { ...destination },
-        reservedTile: { ...destination },
+        originalDestination: { ...selected.destination },
+        reservedTile: { ...selected.destination },
         reservationStartedTick: draft.world.sim_tick,
         occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
         rerouteAttempted: false,
@@ -789,7 +781,7 @@ function startRoutine(
     },
   };
   reconcileReservations(draft);
-  return nextRng;
+  return selected.rng;
 }
 
 function updateNeeds(draft: MutableEngineState): void {
@@ -835,14 +827,15 @@ export function advance(
   if (!Number.isInteger(ticks) || ticks < 0) throw new Error("ticks must be a non-negative integer.");
   if (ticks === 0) return { events: [], newState: deferBusyPendingDecisions(state) };
   const oldEventCount = state.events.length;
-  const draft = beginBatch(deferBusyPendingDecisions(state));
+  const prepared = ensureEntertainmentTolerance(deferBusyPendingDecisions(state));
+  const draft = beginBatch(prepared);
   let currentRng = rng;
   for (let count = 0; count < ticks; count += 1) {
     draft.world = { ...draft.world, sim_tick: draft.world.sim_tick + 1 };
+    decayEntertainmentTolerance(draft, draft.world.sim_tick);
     updateNeeds(draft);
     reconcileReservations(draft);
     const activeAtStart = Object.keys(draft.runtime.inFlight).sort();
-    const completionEventByActor = new Map<string, string>();
     for (const actorId of activeAtStart) {
       if (!progressPath(draft, actorId)) continue;
       const character = characterById(draft, actorId);
@@ -850,15 +843,15 @@ export function advance(
           character?.current_action !== undefined &&
           character.current_action.end_tick <= draft.world.sim_tick &&
           actionHasArrived(draft, actorId)) {
-        const completion = completeAction(draft, actorId);
-        if (completion !== null) completionEventByActor.set(actorId, completion.event_id);
+        completeAction(draft, actorId);
       }
     }
     for (const character of [...draft.world.characters]
       .sort((left, right) => left.character_id.localeCompare(right.character_id))) {
       if (character.current_action !== null || character.status !== "active") continue;
       if (draft.pendingDecisions.some((pending) =>
-        pending.actor_id === character.character_id) ||
+        pending.actor_id === character.character_id &&
+        isDramaticPendingDecision(pending)) ||
           Object.values(draft.runtime.decisions).some((decision) =>
             decision.actorId === character.character_id)) continue;
       const awaiting = draft.runtime.awaitingReply?.[character.character_id];
@@ -877,23 +870,7 @@ export function advance(
         });
         continue;
       }
-      const urgent = Object.values(character.needs).some((value) => value > 85);
-      if (urgent) {
-        currentRng = startRoutine(draft, character.character_id, "need_urgent", currentRng);
-      } else {
-        const elapsed = draft.world.sim_tick -
-          (draft.runtime.lastModelDecisionTick[character.character_id] ?? Number.NEGATIVE_INFINITY);
-        if (elapsed < 30) {
-          currentRng = startRoutine(draft, character.character_id, "idle", currentRng);
-        } else {
-          addPending(draft, {
-            actor_id: character.character_id,
-            reason: "idle",
-            source_event_id: completionEventByActor.get(character.character_id) ?? null,
-            not_before_tick: draft.world.sim_tick,
-          });
-        }
-      }
+      currentRng = startRoutine(draft, character.character_id, currentRng);
     }
     reconcileReservations(draft);
   }

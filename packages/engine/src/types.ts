@@ -68,12 +68,24 @@ export interface ItemRuntime {
   readonly ownerId: string | null;
 }
 
+export interface EntertainmentToleranceEntry {
+  readonly valueFixed: number;
+  readonly excluded: boolean;
+  readonly updatedTick: number;
+}
+
+export type EntertainmentToleranceState = Readonly<Record<
+  string,
+  Readonly<Record<string, EntertainmentToleranceEntry>>
+>>;
+
 export interface EngineRuntime {
   readonly decisions: Readonly<Record<string, DecisionRecord>>;
   readonly inFlight: Readonly<Record<string, InFlightAction>>;
   readonly items: Readonly<Record<string, ItemRuntime>>;
   readonly factTexts: Readonly<Record<string, string>>;
   readonly lastModelDecisionTick: Readonly<Record<string, number>>;
+  readonly entertainmentTolerance?: EntertainmentToleranceState;
   /**
    * Speakers waiting for an answer after a talk_to. Absent in older saves.
    * While waiting they start no routine and get no plan_complete decision,

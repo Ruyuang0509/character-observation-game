@@ -1,6 +1,23 @@
 export { advance } from "./advance.js";
-export { apply } from "./apply.js";
+export { apply, type ApplyOptions } from "./apply.js";
+export {
+  isDramaticDecisionReason,
+  isDramaticPendingDecision,
+  type DramaticDecisionReason,
+} from "./decision-reasons.js";
 export { applyFallback, fallbackOutputFor } from "./fallback.js";
+export {
+  ACTION_COMPLETED_PAYLOAD_VERSION,
+  ENTERTAINMENT_DECAY_PER_TICK,
+  ENTERTAINMENT_EXCLUDE_THRESHOLD,
+  ENTERTAINMENT_GAIN_PER_FUN_POINT,
+  ENTERTAINMENT_RESTORE_THRESHOLD,
+  ENTERTAINMENT_TOLERANCE_SCALE,
+  entertainmentKindForAffordance,
+  entertainmentToleranceFor,
+  rebuildEntertainmentTolerance,
+  type EntertainmentKind,
+} from "./entertainment.js";
 export {
   buildDecisionContext,
   issueDecision,
@@ -47,6 +64,13 @@ export {
   type GridMap,
 } from "./pathfinding.js";
 export { SeededRng } from "./rng.js";
+export {
+  selectRoutine,
+  type ProtectedRoutine,
+  type RoutineSelection,
+  type RoutineSelectionOptions,
+  type SelectedRoutine,
+} from "./routine-selector.js";
 export { pathIndexAtTick } from "./timing.js";
 export {
   BUILT_IN_PROFILES,
@@ -85,6 +109,8 @@ export type {
   EngineError,
   EngineRuntime,
   EngineState,
+  EntertainmentToleranceEntry,
+  EntertainmentToleranceState,
   InFlightAction,
   ItemRuntime,
   RejectedResult,

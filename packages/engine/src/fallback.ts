@@ -1,13 +1,10 @@
 import type { ActionProposal, ModelOutput } from "@cog/contracts";
 
 import { apply } from "./apply.js";
-import {
-  EMPTY_EVENT_CHAIN_HASH,
-  nextEventChainHash,
-  type CanonicalJsonValue,
-} from "./hash.js";
+import { beginBatch, emit, finalizeBatch } from "./mutations.js";
 import { SeededRng } from "./rng.js";
-import { canActorDecideNow, characterById } from "./state.js";
+import { selectRoutine } from "./routine-selector.js";
+import { canActorDecideNow, characterById, profileName } from "./state.js";
 import type { ApplyResult, EngineState } from "./types.js";
 
 function emptyOutput(): ModelOutput {
@@ -27,42 +24,21 @@ function emptyOutput(): ModelOutput {
   };
 }
 
-/** Selects the same kind of need-first routine used by advance, without HTTP-layer rules. */
+/** Selects through the same seeded routine selector used by advance. */
 export function fallbackOutputFor(state: EngineState, actorId: string): ModelOutput {
-  const actor = characterById(state, actorId);
-  if (actor === undefined) return emptyOutput();
-  const need = Object.entries(actor.needs)
-    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))[0]?.[0] as
-      | keyof typeof actor.needs
-      | undefined;
-  if (need === undefined || actor.needs[need] <= 85) return emptyOutput();
-
-  const candidates = state.worldConfig.scene.objects
-    .filter((object) => object.location_id === actor.location_id)
-    .flatMap((object) => object.affordances
-      .filter((affordance) => {
-        const runtime = state.world.objects.find((entry) => entry.object_id === object.object_id);
-        const hasRequiredItem = affordance.requires_item_tag === undefined || actor.inventory.some((itemId) =>
-          (state.runtime.items[itemId]?.definition.tags as readonly string[] | undefined)
-            ?.includes(affordance.requires_item_tag ?? "") ?? false);
-        return (affordance.effects[need] ?? 0) < 0 &&
-          (runtime?.occupied_by.length ?? 0) < affordance.capacity &&
-          hasRequiredItem;
-      })
-      .map((affordance) => ({ object, affordance })));
-  candidates.sort((left, right) =>
-    (left.affordance.effects[need] ?? 0) - (right.affordance.effects[need] ?? 0) ||
-    left.object.object_id.localeCompare(right.object.object_id) ||
-    left.affordance.affordance_id.localeCompare(right.affordance.affordance_id));
-  const chosen = candidates[0];
-  if (chosen === undefined) return emptyOutput();
-  return {
-    ...emptyOutput(),
-    action_type: "interact_with",
-    target_id: chosen.object.object_id,
-    affordance_id: chosen.affordance.affordance_id,
-    wait_minutes: 0,
-  };
+  const decisionId = Object.entries(state.runtime.decisions)
+    .filter(([, decision]) => decision.actorId === actorId)
+    .sort(([left], [right]) => left.localeCompare(right))[0]?.[0];
+  const selected = selectRoutine(
+    state,
+    actorId,
+    new SeededRng(state.world.rng_state),
+    {
+      ...(decisionId === undefined ? {} : { ignoreDecisionId: decisionId }),
+      allowInterruptibleCurrent: true,
+    },
+  );
+  return selected.kind === "protected" ? emptyOutput() : selected.output;
 }
 
 /** Applies a fallback through the normal rules engine, then records fallback provenance. */
@@ -95,7 +71,36 @@ export function applyFallback(
       newState: state,
     };
   }
-  let proposal: ActionProposal = {
+  const selection = selectRoutine(
+    state,
+    decision.actorId,
+    new SeededRng(state.world.rng_state),
+    { ignoreDecisionId: decisionId, allowInterruptibleCurrent: true },
+  );
+  if (selection.kind === "protected") {
+    const draft = beginBatch(state);
+    const event = emit(draft, {
+      type: "decision_fallback",
+      actorId: decision.actorId,
+      payload: {
+        reason: "routine_protected",
+        trigger_reason: decision.trigger.reason,
+      },
+      source: "fallback",
+      decisionId,
+      proposalId: null,
+      causeEventIds: decision.trigger.source_event_id === null
+        ? []
+        : [decision.trigger.source_event_id],
+      perceivedBy: [],
+      logText: profileName(draft, decision.actorId) + "暫時維持原本的安排。",
+    });
+    const { [decisionId]: _resolved, ...decisions } = draft.runtime.decisions;
+    draft.runtime = { ...draft.runtime, decisions };
+    const newState = finalizeBatch(draft, selection.rng.serialize());
+    return { ok: true, events: [event], newState };
+  }
+  const proposal: ActionProposal = {
     schema_version: "cog.v1",
     run_id: state.world.run_id,
     decision_id: decisionId,
@@ -103,7 +108,7 @@ export function applyFallback(
     base_state_version: state.world.state_version,
     context_digest: contextDigest,
     attempt: 1,
-    output: fallbackOutputFor(state, decision.actorId),
+    output: selection.output,
     client_meta: {
       provider: "mock",
       model: "rule-fallback",
@@ -111,41 +116,10 @@ export function applyFallback(
       usage: { input_tokens: 0, output_tokens: 0 },
     },
   };
-  let result = apply(state, proposal, new SeededRng(state.world.rng_state));
-  if (!result.ok && proposal.output.action_type !== "wait") {
-    proposal = { ...proposal, output: emptyOutput() };
-    result = apply(state, proposal, new SeededRng(state.world.rng_state));
-  }
-  if (!result.ok) return result;
-
-  const oldCount = state.events.length;
-  const events = result.newState.events.map((event, index) => index < oldCount
-    ? event
-    : { ...event, source: "fallback" as const, proposal_id: null });
-  let eventChainHead = EMPTY_EVENT_CHAIN_HASH;
-  for (const event of events) {
-    eventChainHead = nextEventChainHash(eventChainHead, event as unknown as CanonicalJsonValue);
-  }
-  const actorId = decision.actorId;
-  const inFlight = result.newState.runtime.inFlight[actorId];
-  const previousLastTick = state.runtime.lastModelDecisionTick[actorId];
-  const lastModelDecisionTick = { ...result.newState.runtime.lastModelDecisionTick };
-  if (previousLastTick === undefined) delete lastModelDecisionTick[actorId];
-  else lastModelDecisionTick[actorId] = previousLastTick;
-  const newState: EngineState = {
-    ...result.newState,
-    events,
-    eventChainHead,
-    runtime: {
-      ...result.newState.runtime,
-      inFlight: inFlight === undefined
-        ? result.newState.runtime.inFlight
-        : {
-            ...result.newState.runtime.inFlight,
-            [actorId]: { ...inFlight, source: "fallback", proposalId: null },
-          },
-      lastModelDecisionTick,
-    },
-  };
-  return { ok: true, events: events.slice(oldCount), newState };
+  return apply(
+    state,
+    proposal,
+    selection.rng,
+    { source: "fallback", proposalId: null },
+  );
 }

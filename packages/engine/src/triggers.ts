@@ -18,7 +18,6 @@ export function computePendingDecisions(
   committedEvents: readonly CommittedEvent[],
 ): PendingDecision[] {
   const pending: PendingDecision[] = [];
-  const completionEventByActor = new Map<string, CommittedEvent>();
   const add = (entry: PendingDecision): void => {
     if (!pending.some((existing) =>
       existing.actor_id === entry.actor_id && existing.reason === entry.reason)) {
@@ -49,9 +48,6 @@ export function computePendingDecisions(
         not_before_tick: event.tick,
       });
     }
-    if (event.type === "action_completed" && event.actor_id !== null) {
-      completionEventByActor.set(event.actor_id, event);
-    }
     if (event.type === "thread_opened" || event.type === "thread_progressed") {
       const threadId = event.payload["thread_id"];
       const thread = state.world.threads.find((entry) => entry.thread_id === threadId);
@@ -75,23 +71,6 @@ export function computePendingDecisions(
           });
         }
       }
-    }
-  }
-  for (const actor of state.world.characters) {
-    if (actor.status !== "active" || actor.current_action !== null) continue;
-    if (state.pendingDecisions.some((entry) => entry.actor_id === actor.character_id) ||
-        pending.some((entry) => entry.actor_id === actor.character_id) ||
-        Object.values(state.runtime.decisions).some((decision) =>
-          decision.actorId === actor.character_id)) continue;
-    const elapsed = state.world.sim_tick -
-      (state.runtime.lastModelDecisionTick[actor.character_id] ?? Number.NEGATIVE_INFINITY);
-    if (elapsed >= 30) {
-      add({
-        actor_id: actor.character_id,
-        reason: "idle",
-        source_event_id: completionEventByActor.get(actor.character_id)?.event_id ?? null,
-        not_before_tick: state.world.sim_tick,
-      });
     }
   }
   return pending.sort((left, right) =>

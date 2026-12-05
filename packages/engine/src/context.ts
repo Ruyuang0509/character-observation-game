@@ -6,6 +6,7 @@ import type {
   Tone,
 } from "@cog/contracts";
 
+import { isDramaticPendingDecision } from "./decision-reasons.js";
 import { canonicalJson, sha256, type CanonicalJsonValue } from "./hash.js";
 import { selectMemories } from "./memory.js";
 import { pathToRange } from "./pathfinding.js";
@@ -27,6 +28,19 @@ export interface DecisionContextOptions {
   readonly leaseExpiresAt: string;
   readonly trigger?: PendingDecision;
   readonly maxModelCalls?: number;
+}
+
+function requiredDramaticTrigger(
+  options: DecisionContextOptions,
+): PendingDecision {
+  const trigger = options.trigger;
+  if (trigger === undefined ||
+      trigger.actor_id !== options.actorId ||
+      trigger.source_event_id === null ||
+      !isDramaticPendingDecision(trigger)) {
+    throw new Error("A dramatic decision trigger with a source event is required.");
+  }
+  return trigger;
 }
 
 function needWords(needs: Needs): string[] {
@@ -199,7 +213,8 @@ export function buildDecisionContext(
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
   }
-  if (options.trigger !== undefined && options.trigger.not_before_tick > state.world.sim_tick) {
+  const trigger = requiredDramaticTrigger(options);
+  if (trigger.not_before_tick > state.world.sim_tick) {
     throw new Error("Decision trigger is not due.");
   }
   const location = state.worldConfig.scene.locations.find((entry) =>
@@ -245,12 +260,6 @@ export function buildDecisionContext(
       speaker_name: event.actor_id === null ? "未知" : profileName(state, event.actor_id),
       text: String(event.payload["text"] ?? ""),
     }));
-  const trigger = options.trigger ?? {
-    actor_id: actor.character_id,
-    reason: "idle",
-    source_event_id: null,
-    not_before_tick: state.world.sim_tick,
-  };
   const contextWithoutDigest = {
     schema_version: "cog.v1",
     kind: "character_action",
@@ -366,9 +375,6 @@ export function issueDecision(
 ): { readonly context: DecisionContext; readonly newState: EngineState } {
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
-  }
-  if (options.trigger !== undefined && options.trigger.not_before_tick > state.world.sim_tick) {
-    throw new Error("Decision trigger is not due.");
   }
   const context = buildDecisionContext(state, options);
   const actor = characterById(state, context.actor_id);

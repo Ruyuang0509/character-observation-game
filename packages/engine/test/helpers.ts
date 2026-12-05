@@ -72,6 +72,12 @@ export function issue(
     decisionId: "dec_" + String(sequence).padStart(10, "0"),
     turnId: sequence,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
+    trigger: {
+      actor_id: actorId,
+      reason: "perceived_event",
+      source_event_id: "evt_900001",
+      not_before_tick: state.world.sim_tick,
+    },
   });
   return { state: issued.newState, context: issued.context };
 }

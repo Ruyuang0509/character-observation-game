@@ -266,6 +266,12 @@ describe("time, routine scheduling, reservations, and read sets", () => {
       decisionId: "dec_readset0001",
       turnId: 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
+      trigger: {
+        actor_id: "chr_xiaoqing",
+        reason: "perceived_event",
+        source_event_id: "evt_900006",
+        not_before_tick: contextual.world.sim_tick,
+      },
     });
 
     expect(context.read_set).toMatchObject({
@@ -279,43 +285,43 @@ describe("time, routine scheduling, reservations, and read sets", () => {
     expect(context.read_set).not.toHaveProperty("chr_wenwen");
   });
 
-  it("schedules every initially idle built-in character within two ticks", () => {
+  it("starts a rules-only routine for every initially free built-in character", () => {
     const base = createBuiltInSample("initial-idle");
     const progressed = advance(base, 2, new SeededRng("initial-idle-advance"));
 
     for (const actor of base.world.characters) {
-      const hasPendingIdle = progressed.newState.pendingDecisions.some((pending) =>
-        pending.actor_id === actor.character_id && pending.reason === "idle");
       const hasRuleRoutine = progressed.events.some((event) =>
         event.type === "action_started" && event.actor_id === actor.character_id && event.source === "rule");
-      expect(hasPendingIdle || hasRuleRoutine).toBe(true);
+      expect(hasRuleRoutine).toBe(true);
     }
+    expect(progressed.newState.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
   });
 
-  it("does not duplicate idle decisions for actors with a pending decision or open lease", () => {
+  it("protects dramatic work and open leases without creating idle decisions", () => {
     const base = createBuiltInSample("idle-dedup");
-    const withPending = {
+    const withPending = withStateHash({
       ...base,
       pendingDecisions: [{
         actor_id: "chr_xiaoqing",
-        reason: "idle" as const,
-        source_event_id: null,
+        reason: "perceived_event" as const,
+        source_event_id: "evt_900007",
         not_before_tick: base.world.sim_tick,
       }],
-    };
+    });
     const leased = issue(withPending, "chr_azhe").state;
     const once = advance(leased, 2, new SeededRng("idle-dedup-once"));
     const twice = advance(once.newState, 2, new SeededRng("idle-dedup-twice"));
 
     expect(twice.newState.pendingDecisions.filter((pending) =>
       pending.actor_id === "chr_xiaoqing")).toHaveLength(1);
-    expect(twice.newState.pendingDecisions.filter((pending) =>
-      pending.actor_id === "chr_azhe")).toHaveLength(0);
-    expect(twice.newState.pendingDecisions.filter((pending) =>
-      pending.actor_id === "chr_wenwen" && pending.reason === "idle")).toHaveLength(1);
+    expect(Object.values(twice.newState.runtime.decisions).some((decision) =>
+      decision.actorId === "chr_azhe")).toBe(true);
+    expect(twice.newState.events.some((event) =>
+      event.type === "action_started" && event.actor_id === "chr_wenwen" && event.source === "rule")).toBe(true);
+    expect(twice.newState.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
   });
 
-  it("starts a rule routine instead of a model decision during the drama cooldown", () => {
+  it("starts a rule routine regardless of the last model-decision tick", () => {
     const base = createBuiltInSample("initial-idle-cooldown");
     const cooling = withStateHash({
       ...base,
@@ -394,7 +400,7 @@ describe("time, routine scheduling, reservations, and read sets", () => {
     });
   });
 
-  it("uses a rule routine for idle completion inside the 30-minute drama cooldown", () => {
+  it("starts a rule routine after a model action completes", () => {
     const decision = issue(kitchenState());
     const committed = apply(
       decision.state,
@@ -416,7 +422,7 @@ describe("time, routine scheduling, reservations, and read sets", () => {
     expect(character(progressed.newState, "chr_xiaoqing").current_action).not.toBeNull();
   });
 
-  it("emits an idle provider decision after the drama cooldown", () => {
+  it("continues with rules past the former 30-minute boundary", () => {
     const decision = issue(kitchenState());
     const committed = apply(
       decision.state,
@@ -436,11 +442,13 @@ describe("time, routine scheduling, reservations, and read sets", () => {
       },
     };
     const progressed = advance(cooled, 1, new SeededRng("idle-provider-advance"));
-    expect(progressed.newState.pendingDecisions).toContainEqual(expect.objectContaining({
+    expect(progressed.newState.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
+    expect(progressed.events).toContainEqual(expect.objectContaining({
+      type: "action_started",
       actor_id: "chr_xiaoqing",
-      reason: "idle",
+      source: "rule",
     }));
-    expect(character(progressed.newState, "chr_xiaoqing").current_action).toBeNull();
+    expect(character(progressed.newState, "chr_xiaoqing").current_action).not.toBeNull();
   });
 
   it("reserves an object and exposes its entity version to staleness helpers", () => {
@@ -493,6 +501,12 @@ describe("provider-agnostic context privacy", () => {
       decisionId: "dec_privacy",
       turnId: 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
+      trigger: {
+        actor_id: "chr_xiaoqing",
+        reason: "perceived_event",
+        source_event_id: "evt_900008",
+        not_before_tick: privateState.world.sim_tick,
+      },
     });
     const serialized = JSON.stringify(context);
     expect(serialized).not.toContain("sec_wenwen_private");
