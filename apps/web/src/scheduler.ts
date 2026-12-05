@@ -334,6 +334,7 @@ export class SimulationScheduler {
   }
 
   private async resolveDecision(pending: PendingDecision): Promise<void> {
+    if (await this.backend.canOpenDecision?.(pending) === false) return;
     let context = await this.withMutation(() =>
       this.callBackend(() => this.backend.openDecision(pending)));
     let repair: RepairInstruction | undefined;

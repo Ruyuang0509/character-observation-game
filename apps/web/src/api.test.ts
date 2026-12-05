@@ -76,4 +76,40 @@ describe("ApiClient usage reporting", () => {
     ]);
     expect(summary.usage.calls).toBe(2);
   });
+
+  it.each([
+    { interruptible: false, expected: false },
+    { interruptible: true, expected: true },
+    { interruptible: null, expected: true },
+  ])("決策前依權威 state 判斷目前動作 interruptible=$interruptible", async ({
+    interruptible,
+    expected,
+  }) => {
+    const currentAction = interruptible === null ? null : {
+      action_type: "interact_with",
+      target_id: "obj_bed_xiaoqing",
+      path: [{ x: 0, y: 0 }],
+      started_tick: 1080,
+      end_tick: 1200,
+      interruptible,
+      started_event_id: "evt_000001",
+    };
+    const fetchMock = vi.fn(async () => Response.json({
+      characters: [{
+        character_id: "chr_xiaoqing",
+        current_action: currentAction,
+      }],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient();
+    client.runId = "run_availability";
+
+    await expect(client.canOpenDecision({
+      actor_id: "chr_xiaoqing",
+      reason: "addressed",
+      source_event_id: "evt_000001",
+      not_before_tick: 1080,
+    })).resolves.toBe(expected);
+    expect(fetchMock).toHaveBeenCalledWith("/v1/runs/run_availability/state");
+  });
 });
