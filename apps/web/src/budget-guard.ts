@@ -35,7 +35,7 @@ export interface BudgetGuardOptions {
 }
 
 export const DEFAULT_BUDGET_LIMITS: BudgetLimits = {
-  maxCalls: 200,
+  maxCalls: 600,
   maxTokens: 2_000_000,
   maxUsd: 0.5,
 };
