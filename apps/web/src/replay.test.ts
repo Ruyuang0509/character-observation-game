@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { CommittedEvent, SaveSnapshot, WorldState } from "@cog/contracts";
 import { createBuiltInSample, stateHash } from "@cog/engine";
 
-import { prepareReplay } from "./replay.js";
+import {
+  ReplayUnavailableError,
+  prepareReplay,
+  reconstructReplayInitialState,
+} from "./replay.js";
 
 function event(
   seq: number,
@@ -29,7 +33,14 @@ function event(
   };
 }
 
-function snapshot(events: CommittedEvent[], state: WorldState): SaveSnapshot {
+function snapshot(
+  events: CommittedEvent[],
+  state: WorldState,
+  options: {
+    readonly worldConfig?: SaveSnapshot["world_config"];
+    readonly profiles?: SaveSnapshot["profiles"];
+  } = {},
+): SaveSnapshot {
   const sample = createBuiltInSample();
   return {
     schema_version: "cog.v1",
@@ -45,8 +56,8 @@ function snapshot(events: CommittedEvent[], state: WorldState): SaveSnapshot {
       log_template_version: "lt_zh_tw.1",
     },
     seed: "5f2c9a7e13b40d68",
-    world_config: sample.worldConfig,
-    profiles: sample.profiles as SaveSnapshot["profiles"],
+    world_config: options.worldConfig ?? sample.worldConfig,
+    profiles: options.profiles ?? sample.profiles as SaveSnapshot["profiles"],
     state,
     memories: [],
     events,
@@ -110,5 +121,48 @@ describe("prepareReplay", () => {
     );
     expect(result.matches).toBe(false);
     expect(result.displayed).toEqual([]);
+  });
+
+  it("從不同 world id 的 apt4.0 存檔資料重建真正初態，不把 final state 當事件零", () => {
+    const sample = createBuiltInSample("custom-world-replay");
+    const worldConfig = structuredClone(sample.worldConfig);
+    worldConfig.world_id = "wld_custom_apartment";
+    const finalState = structuredClone(sample.world);
+    finalState.sim_tick = 1440;
+
+    const initial = reconstructReplayInitialState(snapshot([], finalState, { worldConfig }));
+
+    expect(initial).not.toBe(finalState);
+    expect(initial.sim_tick).toBe(worldConfig.time.start_tick);
+    expect(initial.characters.map((character) => character.position)).toEqual([
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+      { x: 3, y: 0 },
+    ]);
+    expect(initial.characters.map((character) => character.position))
+      .not.toEqual(finalState.characters.map((character) => character.position));
+    expect(initial.items.every((item) =>
+      item.holder.kind === "location" &&
+      item.holder.id === worldConfig.scene.locations[0]?.location_id)).toBe(true);
+    expect(initial.environment.weather).toBe("clear");
+  });
+
+  it("從不同角色名冊重建一般開局，並明確拒絕不支援的引擎版本", () => {
+    const sample = createBuiltInSample("custom-roster-replay");
+    const profiles = [structuredClone(sample.profiles[0]!)] as SaveSnapshot["profiles"];
+    const finalState = structuredClone(sample.world);
+    finalState.characters = [structuredClone(finalState.characters[0]!)] as WorldState["characters"];
+
+    const save = snapshot([], finalState, { profiles });
+    const initial = reconstructReplayInitialState(save);
+    expect(initial.characters).toHaveLength(1);
+    expect(initial.characters[0]?.position).toEqual({ x: 0, y: 0 });
+    expect(initial.characters[0]?.position).not.toEqual(finalState.characters[0]?.position);
+
+    save.versions.engine_version = "9.0.0";
+    expect(() => reconstructReplayInitialState(save))
+      .toThrow(new ReplayUnavailableError(
+        "存檔使用引擎版本 9.0.0，目前只支援 0.1.0。",
+      ));
   });
 });

@@ -61,7 +61,7 @@ M5 如遇永久停滯或同門連敗，回交資料或尋路責任人修正。�
 
 | 新增 §12 驗收 | M6 的具體判準（M7 在整合版重跑） |
 |---|---|
-| **(a) 分段等價** | 從同一局、同一快照與固定種子出發，依相同 tick、次序餵入同一組已錄結果。比 `advance(240)`、240 次單步、不規則分段及中途存檔再同局讀回。到同一 tick 時，完整事件序列、事件鏈頭、`state_hash`、`rng_state`、耐受值與旗標、待處理決策及物件預留逐項相同。換鏡頭、換播放速度再驗。現行 `advance` 每批呼叫一次 `beginBatch` 並升版，須解決分段造成的版本差，不能跳過版本或雜湊比對。匯入另開新局會重編 `run_id` 與鏈頭，另列 #6 的重建測例。[advance 的批次邊界](../../packages/engine/src/advance.ts#L551) · [beginBatch 與事件鏈](../../packages/engine/src/mutations.ts#L30) · [匯入新局](../../apps/server/src/server.ts#L845) · [共識 §4 驗收 (a)](inputs/idle-trigger-consensus.md#L65) |
+| **(a) 分段等價** | 2026-12-05 裁決 (C)：不改契約，`state_version` 照舊是每筆交易加 1 的並行計數器，跨切法比的是世界內容。從同一局、同一快照與固定種子出發，固定決策 ID、結果、提交 tick 與次序；四路沿用錄下的 `proposal_id` 與決策輸出，`base_state_version`、`context_digest` 由各路當下的租約填入。比 `advance(240)`、240 次單步、不規則分段及中途存檔再同局讀回，到同一 tick 時：事件逐筆依序比對，只略過事件頂層的 `state_version`，其他欄位（含 `payload`）全比；`world_hash` 相等（對 `WorldState` 的 `schema_version`、`sim_tick`、`last_event_seq`、`rng_state`、`characters`、`relationships`、`objects`、`items`、`conversations`、`threads`、`knowledge`、`environment` 共 12 欄組成的物件取 canonical JSON 的 SHA-256，只排除頂層 `run_id`、`state_version`、`state_hash`，保留巢狀 `entity_version` 與陣列順序）；`rng_state`、耐受值與排除旗標、待處理決策清單、物件與格位預留及持有人逐項相同。各路仍各自驗完整事件鏈與逐版 `state_hash`，每筆提交仍是「版本 + 1、事件版號等於提交版號」；同一切法的存讀照舊比完整事件、原鏈與原雜湊；交易邊界相同時，完整事件、鏈頭與 `state_hash` 仍須一致。四路都要在換鏡頭、0.5×／1×／4× 播放下於同一 tick 重驗。讀檔目前會清空待處理決策（M6-S 處理），所以待決清單要單獨比，不靠雜湊。匯入另開新局會重編 `run_id` 與鏈頭，另列 #6 的重建測例。[裁決與理由](../p2/state-version-note.md) · [beginBatch 與事件鏈](../../packages/engine/src/mutations.ts#L30) · [匯入新局](../../apps/server/src/server.ts#L845) |
 | **(b) 娛樂耐受跨存讀檔** | 同類耐受嚴格 **>0.50** 才排除，嚴格 **<0.30** 才恢復。以已越線、回落到 **0.40 且仍排除** 的角色存檔，讀回後仍避開該類娛樂。同為 0.40 但從未越線的對照角色仍可選。恰在 0.50／0.30 時旗標維持原值。[共識 §3 第 4 點、§4 驗收 (b)](inputs/idle-trigger-consensus.md#L47) |
 | **(c) 點頭與插話** | 同一個例行動作各跑有／無擦身點頭兩版。點頭只寫在活動描述，新增 `utterance`、對話句數、`addressed` 及待回話均為 0。在途 `talk_to` 的 `STALE_CONTEXT` 結果兩版相同。固定同一對話、其餘讀取版本有效，快照後多 2 或 **恰 3 句可交，第 4 句才過期**。別人開口或點名不會單獨撤掉原回應。保留既有比較式與測試，補驗非對話動作不受句數影響。[packages/engine/src/state.ts](../../packages/engine/src/state.ts#L145) · [interjection.test.ts](../../packages/engine/test/interjection.test.ts#L55) · [共識 §3 第 6 點](inputs/idle-trigger-consensus.md#L50) |
 
@@ -79,7 +79,7 @@ M5 如遇永久停滯或同門連敗，回交資料或尋路責任人修正。�
 **M7 之前的 `cog.v1` 契約修訂（2026-12-05 主持人裁決，三位顧問一致）。** 與 M6 同期、在 M7 驗收前做一次，照 [02](./02-spec-revision.md) 的修訂清單寫說明並同步 `validate.py`：
 1. **拆 `content_version`**：場景、角色、規則各自標版本；舊存檔照原版本載入與回放。M7 逐個 `state_version` 比對舊局的 `state_hash`。
 2. **建局可選帶 `starts`**：指定每名角色的起始房間。房間不存在、指派局外角色、一人兩房、兩人同一間臥室都拒絕。M7 用建局 API 驗；選房介面留到 M9 匯入器再驗。
-3. **`state_version` 改為每 tick 遞增**（M6-E 第一項）：修分段推進的版本分岔，需版本標記區分新舊存檔，過期判斷改看讀取集版本而非全域版號。見 [docs/p2/state-version-note.md](../p2/state-version-note.md)。
+3. ~~`state_version` 改為每 tick 遞增~~：2026-12-05 依裁決 (C) 撤銷，不改契約；M6 出口 (a) 改比世界內容與 `world_hash`。見 [docs/p2/state-version-note.md](../p2/state-version-note.md)。
 
 M9 匯入的另兩題已定：底線只由作者寫，口吻的 GPT 擬稿標「推論」且作者按「採用」才寫入；M9 先做本機讀 OC Studio 匯出 zip，「匯出到觀察屋」按鈕之後再做。[M9 顧問共識](../m9/consensus.md)
 
