@@ -324,6 +324,22 @@ describe("SimulationScheduler 錯誤處理", () => {
     expect(provider.requestCount).toBe(1);
   });
 
+  it("認證停止同時撞到呼叫預算時，解除後仍由預算停止擋住", async () => {
+    const backend = new FakeBackend();
+    const provider = new ScriptedProvider(() => providerError("auth"));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      intervalMs: 60_000,
+      budgetGuard: new BudgetGuard({ limits: { maxCalls: 1 } }),
+    });
+
+    await runOnce(scheduler);
+    expect(scheduler.stopState?.reason).toBe("auth");
+    scheduler.clearStop();
+
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+    scheduler.stop();
+  });
+
   it("限流依 retry-after 等待且不占模型嘗試次數", async () => {
     const waits: number[] = [];
     const backend = new FakeBackend();

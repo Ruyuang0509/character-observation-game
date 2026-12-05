@@ -9,7 +9,8 @@ export const ANTHROPIC_API_ENDPOINT = "https://api.anthropic.com";
 export const ANTHROPIC_VERSION = "2026-10-21";
 
 export interface AnthropicFetchClientOptions {
-  readonly apiKey: string;
+  /** A getter lets browser callers keep the key in a dedicated in-memory vault. */
+  readonly apiKey: string | (() => string);
   readonly endpoint?: string;
   readonly fetch?: typeof globalThis.fetch;
   readonly now?: () => number;
@@ -20,7 +21,7 @@ export interface AnthropicFetchClientOptions {
  * allowlist and never retain the request, response, API key, or thrown cause.
  */
 export class AnthropicFetchClient implements AnthropicMessagesClient {
-  readonly #apiKey: string;
+  readonly #apiKey: () => string;
   readonly #endpoint: string;
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => number;
@@ -33,7 +34,7 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
   };
 
   constructor(options: AnthropicFetchClientOptions) {
-    this.#apiKey = options.apiKey;
+    this.#apiKey = typeof options.apiKey === "function" ? options.apiKey : () => options.apiKey as string;
     this.#endpoint = (options.endpoint ?? ANTHROPIC_API_ENDPOINT).replace(/\/$/, "");
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
@@ -49,7 +50,7 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-api-key": this.#apiKey,
+          "x-api-key": this.#apiKey(),
           "anthropic-version": ANTHROPIC_VERSION,
           "anthropic-dangerous-direct-browser-access": "true",
         },

@@ -52,4 +52,14 @@ describe("BudgetGuard", () => {
     guard.clearStop();
     expect(guard.tryStartCall()).toBe(true);
   });
+
+  it("新遊戲可重設用量，但保留玩家設定的上限", () => {
+    const guard = new BudgetGuard({ limits: { maxCalls: 2 } });
+    expect(guard.tryStartCall()).toBe(true);
+    guard.resetUsage();
+
+    expect(guard.usage).toEqual({ calls: 0, tokens: 0, usd: 0 });
+    expect(guard.limits.maxCalls).toBe(2);
+    expect(guard.stopReason).toBeNull();
+  });
 });

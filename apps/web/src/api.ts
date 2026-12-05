@@ -7,6 +7,7 @@ import type {
   ErrorResponse,
   PendingDecision,
   SaveSnapshot,
+  UsageReport,
   WorldConfig,
   WorldState,
 } from "@cog/contracts";
@@ -34,6 +35,7 @@ export interface RunSummary {
   readonly state_hash: string;
   readonly event_count: number;
   readonly state: WorldState;
+  readonly usage: UsageReport;
 }
 
 export interface CreatedRun {
@@ -210,5 +212,34 @@ export class ApiClient implements SchedulerBackend {
     this.runId = result.run_id;
     await this.claim();
     return result;
+  }
+
+  async reportUsage(
+    usage: Omit<UsageReport, "schema_version">,
+    target?: { readonly runId: string; readonly lockEpoch: number | null },
+  ): Promise<void> {
+    const runId = target === undefined ? this.runId : target.runId;
+    const lockEpoch = target === undefined ? this.lockEpoch : target.lockEpoch;
+    if (runId === null) throw new Error("尚未選擇遊戲局。");
+    const body: UsageReport = {
+      schema_version: "cog.v1",
+      calls: usage.calls,
+      input_tokens: usage.input_tokens,
+      output_tokens: usage.output_tokens,
+      ...(usage.cache_read_input_tokens === undefined
+        ? {}
+        : { cache_read_input_tokens: usage.cache_read_input_tokens }),
+      ...(usage.cache_write_input_tokens === undefined
+        ? {}
+        : { cache_write_input_tokens: usage.cache_write_input_tokens }),
+    };
+    await jsonResponse<void>(fetch(`/v1/runs/${runId}/usage`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(lockEpoch === null ? {} : { "X-Run-Lock-Epoch": String(lockEpoch) }),
+      },
+      body: JSON.stringify(body),
+    }));
   }
 }

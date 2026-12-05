@@ -109,6 +109,17 @@ export class BudgetGuard {
     this.evaluate();
   }
 
+  resetUsage(usage: Partial<BudgetUsage> = {}): void {
+    this.#usage = {
+      calls: nonNegative(usage.calls ?? 0, "calls"),
+      tokens: nonNegative(usage.tokens ?? 0, "tokens"),
+      usd: nonNegative(usage.usd ?? 0, "usd"),
+    };
+    this.#stopReason = null;
+    this.#warned.clear();
+    this.evaluate();
+  }
+
   clearStop(): void {
     this.#stopReason = null;
     this.evaluate();

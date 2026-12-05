@@ -1,4 +1,11 @@
 import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG } from "@cog/engine";
+import {
+  AnthropicFetchClient,
+  AnthropicProvider,
+  UsageMeter,
+  estimateCost,
+  type UsageTotals,
+} from "@cog/provider-anthropic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
@@ -6,18 +13,41 @@ import type {
   CommittedEvent,
   Position,
   SaveSnapshot,
+  UsageReport,
   WorldState,
 } from "@cog/contracts";
 
+import { ActiveProvider } from "./active-provider.js";
 import { assertAnimationsAvailable } from "./animation-registry.js";
 import { ApiClient, HttpError } from "./api.js";
+import {
+  BudgetGuard,
+  DEFAULT_BUDGET_LIMITS,
+  type BudgetLimits,
+  type BudgetUsage,
+} from "./budget-guard.js";
+import { createKeyVault, type KeyVault } from "./key-vault.js";
 import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PrefixPlayer } from "./player.js";
 import { prepareReplay } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
-import { SimulationScheduler, type SimulationSpeed } from "./scheduler.js";
+import {
+  SimulationScheduler,
+  type SchedulerStopState,
+  type SimulationSpeed,
+} from "./scheduler.js";
 
 const RUN_STORAGE = "cog.current-run";
+type ProviderKind = "mock" | "anthropic";
+
+const EMPTY_USAGE_TOTALS: UsageTotals = {
+  inputTokens: 0,
+  cacheCreationInputTokens: 0,
+  cacheReadInputTokens: 0,
+  outputTokens: 0,
+  estimatedUsd: 0,
+  cacheHitRate: 0,
+};
 
 function positionsFrom(state: WorldState): Record<string, Position> {
   return Object.fromEntries(state.characters.map((character) => [
@@ -63,14 +93,6 @@ function downloadSnapshot(snapshot: SaveSnapshot): void {
 }
 
 export function App(): React.JSX.Element {
-  const api = useRef(new ApiClient());
-  const provider = useRef(new MockProvider());
-  const player = useRef(new PrefixPlayer());
-  const scheduler = useRef<SimulationScheduler | null>(null);
-  const versionStates = useRef(new Map<number, WorldState>());
-  const initialState = useRef<WorldState | null>(null);
-  const replayResult = useRef<boolean | null>(null);
-
   const [world, setWorld] = useState<WorldState | null>(null);
   const [displayedEvents, setDisplayedEvents] = useState<CommittedEvent[]>([]);
   const [renderedPositions, setRenderedPositions] = useState<Record<string, Position>>({});
@@ -84,15 +106,119 @@ export function App(): React.JSX.Element {
   const [lastExport, setLastExport] = useState<SaveSnapshot | null>(null);
   const [replaying, setReplaying] = useState(false);
   const [replayMatches, setReplayMatches] = useState<boolean | null>(null);
+  const [providerKind, setProviderKind] = useState<ProviderKind>("mock");
+  const [hasApiKey, setHasApiKey] = useState(false);
+  const [keyRevision, setKeyRevision] = useState(0);
+  const [schedulerStop, setSchedulerStop] = useState<SchedulerStopState | null>(null);
+  const [maxCalls, setMaxCalls] = useState(DEFAULT_BUDGET_LIMITS.maxCalls);
+  const [maxTokens, setMaxTokens] = useState(DEFAULT_BUDGET_LIMITS.maxTokens);
+  const [maxUsd, setMaxUsd] = useState(DEFAULT_BUDGET_LIMITS.maxUsd);
+  const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
+  const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
+
+  const api = useRef(new ApiClient());
+  const mockProvider = useRef(new MockProvider());
+  const keyVault = useRef<KeyVault | null>(null);
+  const usageMeter = useRef(new UsageMeter());
+  const anthropicProvider = useRef<AnthropicProvider | null>(null);
+  const provider = useRef<ActiveProvider | null>(null);
+  const budgetGuard = useRef<BudgetGuard | null>(null);
+  const keyRevisionRef = useRef(0);
+  const stopKeyRevision = useRef(0);
+  const usageReportTail = useRef(Promise.resolve());
+  const player = useRef(new PrefixPlayer());
+  const scheduler = useRef<SimulationScheduler | null>(null);
+  const versionStates = useRef(new Map<number, WorldState>());
+  const initialState = useRef<WorldState | null>(null);
+  const replayResult = useRef<boolean | null>(null);
+
+  if (keyVault.current === null) keyVault.current = createKeyVault();
+  if (budgetGuard.current === null) {
+    budgetGuard.current = new BudgetGuard({
+      onWarning: (warning) => {
+        const labels = { calls: "呼叫次數", tokens: "token 數", usd: "美元金額" } as const;
+        setStatus(`本局${labels[warning.dimension]}已使用八成。`);
+      },
+    });
+  }
+  if (anthropicProvider.current === null) {
+    const vault = keyVault.current;
+    anthropicProvider.current = new AnthropicProvider({
+      client: new AnthropicFetchClient({ apiKey: () => vault.withKey((key) => key) }),
+      onUsage: (entry) => {
+        usageMeter.current.add(entry);
+        setUsageTotals(usageMeter.current.totals);
+      },
+    });
+  }
+  if (provider.current === null) provider.current = new ActiveProvider(mockProvider.current);
+  const activeProvider = provider.current;
+  const activeBudgetGuard = budgetGuard.current;
 
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
   const worldConfig = BUILT_IN_WORLD_CONFIG;
+
+  const queueUsageReport = useCallback(() => {
+    const runId = api.current.runId;
+    if (runId === null) return;
+    const lockEpoch = api.current.lockEpoch;
+    const totals = usageMeter.current.totals;
+    const report = {
+      calls: budgetGuard.current?.usage.calls ?? 0,
+      input_tokens: totals.inputTokens,
+      output_tokens: totals.outputTokens,
+      cache_read_input_tokens: totals.cacheReadInputTokens,
+      cache_write_input_tokens: totals.cacheCreationInputTokens,
+    };
+    usageReportTail.current = usageReportTail.current
+      .catch(() => undefined)
+      .then(async () => { await api.current.reportUsage(report, { runId, lockEpoch }); })
+      .catch(() => undefined);
+  }, []);
+
+  const restoreRunUsage = useCallback((report: UsageReport) => {
+    const restoredTokens = {
+      inputTokens: report.input_tokens,
+      outputTokens: report.output_tokens,
+      cacheReadInputTokens: report.cache_read_input_tokens ?? 0,
+      cacheCreationInputTokens: report.cache_write_input_tokens ?? 0,
+    };
+    const restoredUsd = estimateCost("claude-haiku-5-5", restoredTokens);
+    const meter = new UsageMeter();
+    meter.add({
+      model: "restored-usage",
+      importance: "routine",
+      latencyMs: 0,
+      actorId: "restored-usage",
+      ...restoredTokens,
+      estimatedUsd: restoredUsd,
+    });
+    usageMeter.current = meter;
+    setUsageTotals(meter.totals);
+    scheduler.current?.resetBudgetUsage({
+      calls: report.calls,
+      tokens: report.input_tokens
+        + report.output_tokens
+        + (report.cache_read_input_tokens ?? 0)
+        + (report.cache_write_input_tokens ?? 0),
+      usd: restoredUsd,
+    });
+  }, []);
+
+  const resetRunUsage = useCallback(() => {
+    usageMeter.current = new UsageMeter();
+    setUsageTotals(EMPTY_USAGE_TOTALS);
+    scheduler.current?.resetBudgetUsage();
+    if (scheduler.current?.stopState?.reason.startsWith("budget_") === true) {
+      scheduler.current.clearStop();
+    }
+  }, []);
 
   const syncDebug = useCallback(() => {
     if (!import.meta.env.DEV) return;
     const replayComparisons = window.__cog?.replayComparisons ?? [];
     window.__cog = {
-      get providerRequestCount() { return provider.current.requestCount; },
+      get providerRequestCount() { return mockProvider.current.requestCount; },
       get schedulerErrorResponseCount() { return scheduler.current?.errorResponseCount ?? 0; },
       replayHashMatches: replayMatches,
       replayComparisons,
@@ -150,7 +276,7 @@ export function App(): React.JSX.Element {
   }, [captureState]);
 
   useEffect(() => {
-    const instance = new SimulationScheduler(api.current, provider.current, {
+    const instance = new SimulationScheduler(api.current, activeProvider, {
       onAdvance: async (events) => { await queueEvents(events); },
       onCommit: async (result) => { await queueEvents(result.events); },
       onPauseChange: (isPaused) => {
@@ -163,12 +289,25 @@ export function App(): React.JSX.Element {
         setStatus("另一個分頁已接手");
       },
       onError: (message) => { setStatus(message); },
-    });
+      onStopChange: (stop) => {
+        setSchedulerStop(stop);
+        if (stop !== null) {
+          if (stop.reason === "auth" || stop.reason === "quota") {
+            stopKeyRevision.current = keyRevisionRef.current;
+          }
+          setStatus(stop.message);
+        }
+      },
+      onBudgetChange: (usage) => {
+        setBudgetUsage(usage);
+        queueUsageReport();
+      },
+    }, { budgetGuard: activeBudgetGuard });
     scheduler.current = instance;
     return () => {
       instance.stop();
     };
-  }, [queueEvents]);
+  }, [activeBudgetGuard, activeProvider, queueEvents, queueUsageReport]);
 
   const finishReplay = useCallback(() => {
     player.current.pause();
@@ -196,9 +335,16 @@ export function App(): React.JSX.Element {
   }, [finishReplay, paused, replaying, speed, syncDebug]);
 
   useEffect(() => {
-    provider.current.mode = mode;
+    mockProvider.current.mode = mode;
     syncDebug();
   }, [mode, syncDebug]);
+
+  useEffect(() => {
+    activeProvider.select(providerKind === "anthropic"
+      ? anthropicProvider.current as AnthropicProvider
+      : mockProvider.current);
+    scheduler.current?.pause();
+  }, [activeProvider, providerKind]);
 
   useEffect(() => {
     scheduler.current?.setSpeed(speed);
@@ -226,6 +372,7 @@ export function App(): React.JSX.Element {
     void (async () => {
       try {
         const summary = await api.current.attach(stored);
+        restoreRunUsage(summary.usage);
         const events = await api.current.events();
         initialState.current = summary.state;
         setWorld(summary.state);
@@ -246,7 +393,7 @@ export function App(): React.JSX.Element {
         }
       }
     })();
-  }, [syncDebug]);
+  }, [restoreRunUsage, syncDebug]);
 
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
@@ -255,6 +402,7 @@ export function App(): React.JSX.Element {
       assertAnimationsAvailable(worldConfig);
       scheduler.current?.pause();
       const created = await api.current.createRun(worldConfig, profiles);
+      resetRunUsage();
       localStorage.setItem(RUN_STORAGE, created.run_id);
       initialState.current = created.state;
       versionStates.current.clear();
@@ -277,7 +425,7 @@ export function App(): React.JSX.Element {
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "載入範例失敗。");
     }
-  }, [profiles, syncDebug, worldConfig]);
+  }, [profiles, resetRunUsage, syncDebug, worldConfig]);
 
   const save = useCallback(async () => {
     if (api.current.runId === null) return;
@@ -361,6 +509,7 @@ export function App(): React.JSX.Element {
     try {
       const snapshot = JSON.parse(await file.text()) as SaveSnapshot;
       const imported = await api.current.importSave(snapshot);
+      resetRunUsage();
       localStorage.setItem(RUN_STORAGE, imported.run_id);
       initialState.current = snapshot.state;
       player.current.reset(positionsFrom(snapshot.state), snapshot.state.sim_tick);
@@ -372,7 +521,7 @@ export function App(): React.JSX.Element {
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "匯入失敗。");
     }
-  }, []);
+  }, [resetRunUsage]);
 
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.character_id, profile])),
@@ -394,6 +543,40 @@ export function App(): React.JSX.Element {
       : undefined;
   }, [displayedEvents]);
 
+  const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
+    const value = Number.isFinite(rawValue) ? Math.max(0, rawValue) : 0;
+    const normalized = dimension === "maxUsd" ? value : Math.floor(value);
+    if (dimension === "maxCalls") setMaxCalls(normalized);
+    if (dimension === "maxTokens") setMaxTokens(normalized);
+    if (dimension === "maxUsd") setMaxUsd(normalized);
+    scheduler.current?.updateBudgetLimits({ [dimension]: normalized });
+  };
+
+  const stopCanBeCleared = schedulerStop === null
+    || (schedulerStop.reason === "auth" || schedulerStop.reason === "quota"
+      ? providerKind === "mock" || (hasApiKey && keyRevision > stopKeyRevision.current)
+      : schedulerStop.reason === "budget_calls"
+        ? maxCalls > budgetUsage.calls
+        : schedulerStop.reason === "budget_tokens"
+          ? maxTokens > budgetUsage.tokens
+          : schedulerStop.reason === "budget_usd"
+            ? maxUsd > budgetUsage.usd
+            : true);
+
+  const clearSchedulerStop = (): void => {
+    if (!stopCanBeCleared) {
+      setStatus(schedulerStop?.reason === "auth" || schedulerStop?.reason === "quota"
+        ? "請先更正 Claude API 金鑰，再解除停止。"
+        : "請先提高已用完的預算上限，再解除停止。");
+      return;
+    }
+    scheduler.current?.clearStop();
+    const remainingStop = scheduler.current?.stopState ?? null;
+    setStatus(remainingStop === null
+      ? "已解除停止；按「開始」後繼續。"
+      : remainingStop.message);
+  };
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -401,13 +584,29 @@ export function App(): React.JSX.Element {
           <h1>角色觀察屋</h1>
           <p>看三位室友在雨夜公寓裡自行生活與交談。</p>
         </div>
-        <output className={lockLost ? "status status-error" : "status"} aria-live="polite">{status}</output>
+        <output className={lockLost || schedulerStop !== null ? "status status-error" : "status"} aria-live="polite">{status}</output>
       </header>
 
       <section className="control-bar" aria-label="播放控制">
-        <button type="button" onClick={() => scheduler.current?.start()} disabled={world === null || lockLost || replaying}>開始</button>
+        <button
+          type="button"
+          onClick={() => scheduler.current?.start()}
+          disabled={world === null
+            || lockLost
+            || replaying
+            || schedulerStop !== null
+            || (providerKind === "anthropic" && !hasApiKey)}
+        >開始</button>
         <button type="button" onClick={() => scheduler.current?.pause()} disabled={world === null}>暫停</button>
-        <button type="button" onClick={() => scheduler.current?.step()} disabled={world === null || lockLost || replaying}>單步</button>
+        <button
+          type="button"
+          onClick={() => scheduler.current?.step()}
+          disabled={world === null
+            || lockLost
+            || replaying
+            || schedulerStop !== null
+            || (providerKind === "anthropic" && !hasApiKey)}
+        >單步</button>
         {([0.5, 1, 2, 4] as const).map((value) => (
           <button
             key={value}
@@ -512,18 +711,108 @@ export function App(): React.JSX.Element {
             {replayMatches === false && <p className="mismatch">回放錯誤：狀態雜湊不一致。</p>}
           </section>
 
-          <section>
-            <h2>模擬供應商設定</h2>
+          <section className="settings-panel">
+            <h2>模型與預算</h2>
             <label>
-              模式
-              <select value={mode} onChange={(event) => { setMode(event.target.value as MockMode); }}>
-                <option value="normal">正常</option>
-                <option value="chaotic">亂來</option>
-                <option value="refusal">拒答</option>
-                <option value="timeout">逾時</option>
+              供應商
+              <select
+                value={providerKind}
+                onChange={(event) => {
+                  const next = event.target.value as ProviderKind;
+                  setProviderKind(next);
+                  setStatus(next === "anthropic"
+                    ? "已切換到 Claude；確認金鑰與預算後再開始。"
+                    : "已切換到模擬供應商。");
+                }}
+              >
+                <option value="mock">模擬</option>
+                <option value="anthropic">Claude</option>
               </select>
             </label>
-            <p>本機模擬請求：{provider.current.requestCount}</p>
+
+            {providerKind === "mock" ? (
+              <>
+                <label>
+                  模擬模式
+                  <select value={mode} onChange={(event) => { setMode(event.target.value as MockMode); }}>
+                    <option value="normal">正常</option>
+                    <option value="chaotic">亂來</option>
+                    <option value="refusal">拒答</option>
+                    <option value="timeout">逾時</option>
+                  </select>
+                </label>
+                <p>本機模擬請求：{mockProvider.current.requestCount}</p>
+              </>
+            ) : (
+              <label>
+                Claude API 金鑰
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    keyVault.current?.set(event.currentTarget.value);
+                    setHasApiKey(keyVault.current?.hasKey() === true);
+                    keyRevisionRef.current += 1;
+                    setKeyRevision(keyRevisionRef.current);
+                  }}
+                />
+              </label>
+            )}
+
+            <div className="budget-fields" aria-label="單局預算上限">
+              <label>
+                呼叫次數
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={maxCalls}
+                  onChange={(event) => { updateBudgetLimit("maxCalls", event.currentTarget.valueAsNumber); }}
+                />
+              </label>
+              <label>
+                token 總數
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={maxTokens}
+                  onChange={(event) => { updateBudgetLimit("maxTokens", event.currentTarget.valueAsNumber); }}
+                />
+              </label>
+              <label>
+                美元上限
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={maxUsd}
+                  onChange={(event) => { updateBudgetLimit("maxUsd", event.currentTarget.valueAsNumber); }}
+                />
+              </label>
+            </div>
+
+            <dl className="usage-summary">
+              <div><dt>目前呼叫</dt><dd>{budgetUsage.calls}／{maxCalls}</dd></div>
+              <div><dt>目前 token</dt><dd>{budgetUsage.tokens.toLocaleString("zh-TW")}／{maxTokens.toLocaleString("zh-TW")}</dd></div>
+              <div><dt>目前費用</dt><dd>US${budgetUsage.usd.toFixed(4)}／US${maxUsd.toFixed(2)}</dd></div>
+              <div><dt>快取命中率</dt><dd>{(usageTotals.cacheHitRate * 100).toFixed(1)}%</dd></div>
+            </dl>
+
+            {schedulerStop !== null && (
+              <div className="scheduler-stop" role="alert">
+                <p><strong>{schedulerStop.kind === "stopped" ? "已停止" : "已暫停"}</strong>：{schedulerStop.message}</p>
+                <button type="button" onClick={clearSchedulerStop} disabled={!stopCanBeCleared}>解除停止</button>
+                {!stopCanBeCleared && (
+                  <p>{schedulerStop.reason === "auth" || schedulerStop.reason === "quota"
+                    ? "請先更正金鑰。"
+                    : "請先提高已用完的預算上限。"}</p>
+                )}
+              </div>
+            )}
+
+            <p className="settings-note">建議建立本遊戲專用、有花費上限的金鑰。</p>
           </section>
 
           <section>

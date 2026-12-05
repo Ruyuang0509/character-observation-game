@@ -10,7 +10,12 @@ import type {
 } from "@cog/contracts";
 
 import { HttpError, type SchedulerBackend } from "./api.js";
-import { BudgetGuard, type BudgetDimension } from "./budget-guard.js";
+import {
+  BudgetGuard,
+  type BudgetDimension,
+  type BudgetLimits,
+  type BudgetUsage,
+} from "./budget-guard.js";
 import type {
   ProposalProvider,
   ProviderErrorCategory,
@@ -28,6 +33,7 @@ export interface SchedulerCallbacks {
   readonly onRunLocked?: () => void;
   readonly onPauseChange?: (paused: boolean) => void;
   readonly onStopChange?: (stop: SchedulerStopState | null) => void;
+  readonly onBudgetChange?: (usage: BudgetUsage) => void;
 }
 
 export interface SchedulerOptions {
@@ -66,6 +72,12 @@ function errorBody(error: unknown): ErrorResponse["error"] | null {
 function codeOf(error: unknown): ErrorResponse["error"]["code"] | "NETWORK" {
   if (error instanceof HttpError) return error.code;
   return "NETWORK";
+}
+
+function proposalProviderId(id: string): ActionProposal["client_meta"]["provider"] {
+  return id === "anthropic" || id === "openrouter" || id === "openai" || id === "gemini"
+    ? id
+    : "mock";
 }
 
 const REPAIR_CODES = new Set<ErrorResponse["error"]["code"]>([
@@ -176,9 +188,22 @@ export class SimulationScheduler {
     this.speed = speed;
   }
 
+  updateBudgetLimits(limits: Partial<BudgetLimits>): void {
+    this.budgetGuard.updateLimits(limits);
+    this.syncBudgetStop();
+    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+  }
+
+  resetBudgetUsage(usage: Partial<BudgetUsage> = {}): void {
+    this.budgetGuard.resetUsage(usage);
+    this.syncBudgetStop();
+    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+  }
+
   clearStop(): void {
     this.budgetGuard.clearStop();
     if (this.budgetGuard.stopReason !== null) {
+      this.stopState = null;
       this.syncBudgetStop();
       return;
     }
@@ -353,8 +378,8 @@ export class SimulationScheduler {
         ...(lastProposalId === undefined ? {} : { repair_of: lastProposalId }),
         output,
         client_meta: {
-          provider: "mock",
-          model: "mock-deterministic-1",
+          provider: proposalProviderId(this.provider.id),
+          model: this.provider.id === "anthropic" ? "claude-haiku-5-5" : "mock-deterministic-1",
           latency_ms: Math.round(providerResult.latencyMs),
           usage: { input_tokens: 0, output_tokens: 0 },
         },
@@ -531,6 +556,7 @@ export class SimulationScheduler {
         onUsage: (usage) => {
           this.budgetGuard.recordUsage(usage);
           this.syncBudgetStop();
+          this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
         },
       });
     } finally {
@@ -572,6 +598,7 @@ export class SimulationScheduler {
           this.syncBudgetStop();
           return false;
         }
+        this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
         if (limits !== undefined) {
           const reservedAt = this.now();
           this.providerCallTimes.push(reservedAt);

@@ -12,6 +12,7 @@
   "dependencies": {
     "@cog/contracts": "0.1.0",
     "@cog/engine": "0.1.0",
+    "@cog/provider-anthropic": "0.1.0",
     "@pixi/react": "9.0.0",
     "pixi.js": "8.23.0",
     "react": "19.3.1",
