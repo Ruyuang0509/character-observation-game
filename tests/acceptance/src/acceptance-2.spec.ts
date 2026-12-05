@@ -204,7 +204,7 @@ test("驗收 2：金鑰探針只送往模擬 Anthropic 端點", async ({ page, c
   await page.getByRole("button", { name: "載入範例" }).click();
   await expect(page.getByText("範例已載入，可以開始觀察。")).toBeVisible();
   await page.evaluate(async () => {
-    await window.__cog?.advanceForTest(1_200);
+    await window.__cog?.advanceForTest(240);
     await window.__cog?.flushDecisions();
   });
   await expect.poll(() => acceptedProbeRequests).toBeGreaterThan(0);

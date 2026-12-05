@@ -327,6 +327,22 @@ describe("fetch client errors", () => {
     return { result: await provider.request(await exampleContext()), fetchMock };
   }
 
+  it("calls the default fetch with the global object as this (browsers throw Illegal invocation otherwise)", async () => {
+    const original = globalThis.fetch;
+    const receivers: unknown[] = [];
+    globalThis.fetch = function (this: unknown) {
+      receivers.push(this);
+      return Promise.resolve(jsonResponse(200, message()));
+    } as typeof fetch;
+    try {
+      const client = new AnthropicFetchClient({ apiKey: CANARY_KEY });
+      await client.messages.create({ model: "claude-haiku-5-5" });
+    } finally {
+      globalThis.fetch = original;
+    }
+    expect(receivers).toEqual([globalThis]);
+  });
+
   it("sends the key only in the Anthropic header with the required browser headers", async () => {
     const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
       jsonResponse(200, message()));

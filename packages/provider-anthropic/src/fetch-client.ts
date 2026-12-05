@@ -36,7 +36,10 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
   constructor(options: AnthropicFetchClientOptions) {
     this.#apiKey = typeof options.apiKey === "function" ? options.apiKey : () => options.apiKey as string;
     this.#endpoint = (options.endpoint ?? ANTHROPIC_API_ENDPOINT).replace(/\/$/, "");
-    this.#fetch = options.fetch ?? globalThis.fetch;
+    // Browsers throw "Illegal invocation" when fetch runs with a `this` other
+    // than the global object, so never store it unbound on this instance.
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    this.#fetch = (input, init) => fetchImpl.call(globalThis, input, init);
     this.#now = options.now ?? Date.now;
   }
 
