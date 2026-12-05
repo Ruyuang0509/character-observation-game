@@ -1,6 +1,7 @@
-import type { WorldConfig } from "@cog/contracts";
+import type { CommittedEvent, WorldConfig } from "@cog/contracts";
 
 import bundledSceneArt from "./scene-art.v1.json" with { type: "json" };
+import type { DisplayProjection } from "./player.js";
 
 export type HexColor = `#${string}`;
 export type Facing =
@@ -50,6 +51,14 @@ export interface SceneTrace {
     readonly when: string;
     readonly visual: string;
   }[];
+}
+
+export interface ResolvedLifeTrace {
+  readonly trace_id: string;
+  readonly location_id: string;
+  readonly kind: string;
+  readonly when: string;
+  readonly visual: string;
 }
 
 export interface SceneArtV1 {
@@ -1297,6 +1306,12 @@ function validateSemanticRulesNineThroughEighteen(
   art.traces.forEach((trace, index) => {
     const path = `$.traces[${index}]`;
     if (trace.states.length < 2) addIssue(context, 17, `${path}.states`, "每個 trace 至少需要兩個 state");
+    if (trace.source.kind === "item_holder") {
+      const genericObjectStates = trace.states.filter((state) => state.when === "object:*");
+      if (genericObjectStates.length !== 1) {
+        addIssue(context, 17, `${path}.states`, "item holder 必須恰有一個 object:* 安全狀態");
+      }
+    }
     if (trace.source.kind === "completed_affordance_count") {
       if (trace.source.join !== "action_completed.cause_event_ids_to_action_started.affordance_id") {
         addIssue(context, 17, `${path}.source.join`, "只接受固定的 completed→started join");
@@ -1316,6 +1331,20 @@ function validateSemanticRulesNineThroughEighteen(
   }
 }
 
+function normalizeItemHolderObjectFallbacks(art: SceneArtV1): SceneArtV1 {
+  let changed = false;
+  const traces = art.traces.map((trace) => {
+    if (trace.source.kind !== "item_holder" ||
+        trace.states.some((state) => state.when === "object:*")) return trace;
+    changed = true;
+    return {
+      ...trace,
+      states: [...trace.states, { when: "object:*", visual: "on_object" }],
+    };
+  });
+  return changed ? { ...art, traces } : art;
+}
+
 export function parseSceneArtV1(
   value: unknown,
   worldConfig: WorldConfig,
@@ -1325,7 +1354,7 @@ export function parseSceneArtV1(
   validateStructure(value, context);
   if (context.issues.length > 0) throw new SceneArtValidationError(context.issues);
 
-  const art = value as SceneArtV1;
+  const art = normalizeItemHolderObjectFallbacks(value as SceneArtV1);
   validateSemanticRulesTwoThroughEight(art, worldConfig, context);
   validateSemanticRulesNineThroughEighteen(art, worldConfig, options, context);
   if (context.issues.length > 0) throw new SceneArtValidationError(context.issues);
@@ -1361,3 +1390,102 @@ export function loadSceneArtForWorld(
 }
 
 export const loadSceneArt = loadSceneArtForWorld;
+
+export function countCompletedAffordance(
+  eventPrefix: readonly CommittedEvent[],
+  affordanceId: string,
+  clampMax = Number.MAX_SAFE_INTEGER,
+): number {
+  const starts = new Map(eventPrefix
+    .filter((event) => event.type === "action_started")
+    .map((event) => [event.event_id, event]));
+  const interruptedStarts = new Set<string>();
+  for (const event of eventPrefix) {
+    if (event.type !== "action_interrupted") continue;
+    for (const causeId of event.cause_event_ids) interruptedStarts.add(causeId);
+    const explicitStartId = event.payload["started_event_id"];
+    if (typeof explicitStartId === "string") interruptedStarts.add(explicitStartId);
+  }
+
+  let count = 0;
+  for (const event of eventPrefix) {
+    if (event.type !== "action_completed") continue;
+    const matchingStartId = event.cause_event_ids.find((causeId) => {
+      const started = starts.get(causeId);
+      return started?.payload["affordance_id"] === affordanceId;
+    });
+    if (matchingStartId === undefined || interruptedStarts.has(matchingStartId)) continue;
+    count = Math.min(clampMax, count + 1);
+  }
+  return count;
+}
+
+function timeBandAt(art: SceneArtV1, simTick: number): string {
+  const minute = ((simTick % 1440) + 1440) % 1440;
+  const band = art.lighting.time_bands.find((entry) =>
+    entry.start_minute < entry.end_minute
+      ? minute >= entry.start_minute && minute < entry.end_minute
+      : minute >= entry.start_minute || minute < entry.end_minute);
+  if (band === undefined) {
+    throw new Error("生活痕跡無法解析 sim_tick=" + simTick + " 的時段");
+  }
+  return band.band;
+}
+
+function itemHolderState(trace: SceneTrace, projection: DisplayProjection): string {
+  if (trace.source.kind !== "item_holder") throw new Error("trace source is not an item holder");
+  const itemId = trace.source.item_id;
+  const holder = projection.items.find((item) => item.item_id === itemId)?.holder;
+  if (holder === undefined) return "missing";
+  const exact = holder.kind + ":" + holder.id;
+  if (trace.states.some((state) => state.when === exact)) return exact;
+  const wildcard = holder.kind + ":*";
+  return trace.states.some((state) => state.when === wildcard) ? wildcard : exact;
+}
+
+function traceStateKey(
+  art: SceneArtV1,
+  trace: SceneTrace,
+  projection: DisplayProjection,
+  eventPrefix: readonly CommittedEvent[],
+): string {
+  if (trace.source.kind === "object_occupied_by") {
+    const objectId = trace.source.object_id;
+    const object = projection.objects.find((entry) => entry.object_id === objectId);
+    return (object?.occupied_by.length ?? 0) === 0 ? "empty" : "nonempty";
+  }
+  if (trace.source.kind === "item_holder") return itemHolderState(trace, projection);
+  if (trace.source.kind === "environment_weather") {
+    return projection.environment.weather === "rain" || projection.environment.weather === "storm"
+      ? "rain|storm"
+      : "other";
+  }
+  if (trace.source.kind === "sim_tick_band") return timeBandAt(art, projection.simTick);
+  return String(countCompletedAffordance(
+    eventPrefix,
+    trace.source.affordance_id,
+    trace.source.clamp_max,
+  ));
+}
+
+/** Pure visual reducer: it never mutates or feeds back into authoritative state. */
+export function reduceLifeTraces(
+  art: SceneArtV1,
+  projection: DisplayProjection,
+  eventPrefix: readonly CommittedEvent[],
+): readonly ResolvedLifeTrace[] {
+  return art.traces.map((trace) => {
+    const when = traceStateKey(art, trace, projection, eventPrefix);
+    const state = trace.states.find((candidate) => candidate.when === when);
+    if (state === undefined) {
+      throw new Error("生活痕跡 " + trace.trace_id + " 沒有對應狀態 " + when);
+    }
+    return {
+      trace_id: trace.trace_id,
+      location_id: trace.location_id,
+      kind: trace.kind,
+      when: state.when,
+      visual: state.visual,
+    };
+  });
+}
