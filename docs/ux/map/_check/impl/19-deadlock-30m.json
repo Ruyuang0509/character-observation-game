@@ -1,0 +1,55 @@
+{
+  "runs": [
+    {
+      "seed": "5f2c9a7e13b40d68",
+      "speed": 0.5,
+      "startTick": 1080,
+      "endTick": 1110,
+      "simulatedMinutes": 30,
+      "eventCount": 20,
+      "noPath": {
+        "rejectedProposals": 0,
+        "interruptedActions": 0,
+        "total": 0
+      },
+      "actionInterrupted": 0,
+      "activityStalls": [],
+      "tripleSameDoorFailures": [],
+      "passed": true
+    },
+    {
+      "seed": "5f2c9a7e13b40d68",
+      "speed": 1,
+      "startTick": 1080,
+      "endTick": 1110,
+      "simulatedMinutes": 30,
+      "eventCount": 20,
+      "noPath": {
+        "rejectedProposals": 0,
+        "interruptedActions": 0,
+        "total": 0
+      },
+      "actionInterrupted": 0,
+      "activityStalls": [],
+      "tripleSameDoorFailures": [],
+      "passed": true
+    },
+    {
+      "seed": "5f2c9a7e13b40d68",
+      "speed": 4,
+      "startTick": 1080,
+      "endTick": 1110,
+      "simulatedMinutes": 30,
+      "eventCount": 20,
+      "noPath": {
+        "rejectedProposals": 0,
+        "interruptedActions": 0,
+        "total": 0
+      },
+      "actionInterrupted": 0,
+      "activityStalls": [],
+      "tripleSameDoorFailures": [],
+      "passed": true
+    }
+  ]
+}

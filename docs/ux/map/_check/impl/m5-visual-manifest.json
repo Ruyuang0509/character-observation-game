@@ -1,0 +1,48 @@
+{
+  "generatedAt": "2026-12-05T17:06:19.216Z",
+  "checks": [
+    11,
+    15,
+    17,
+    20,
+    21,
+    22
+  ],
+  "artifacts": [
+    "11-tv-sightlines-1440.png",
+    "11-tv-sightlines-720-stage.png",
+    "15-lighting-day-clear.png",
+    "15-lighting-day-rain.png",
+    "15-lighting-dusk-clear.png",
+    "15-lighting-dusk-rain.png",
+    "15-lighting-night-clear.png",
+    "15-lighting-night-rain.png",
+    "15-lighting-late-night-clear.png",
+    "15-lighting-late-night-rain.png",
+    "17-character-contrast-and-name-tag.png",
+    "20-performance-budget-smoke.png",
+    "21-reduced-motion.png",
+    "22-layout-implementation-1440.png",
+    "22-reference-lighting-controls.png"
+  ],
+  "automated": {
+    "lightingMatrix": 8,
+    "dynamicGraphics": {
+      "count": 30,
+      "limit": 30
+    },
+    "staticCacheTextures": 1,
+    "horizontalOverflowAt1440": false,
+    "referenceLightingLabels": [
+      "白天",
+      "傍晚",
+      "雨夜"
+    ]
+  },
+  "manualRemainders": [
+    "驗收 11 的實際視線判讀仍需人工看圖。",
+    "驗收 20 的中階筆電 30 分鐘、draw calls 與背景分頁需協調者實機量測。",
+    "驗收 21 的資訊完整性需搭配作業系統 reduced-motion 實機確認。",
+    "驗收 22 的最亮元素判讀需人工看圖。"
+  ]
+}
