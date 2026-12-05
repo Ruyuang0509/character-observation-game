@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 角色觀察屋｜第二輪樣稿</title>
+<style>
+:root{color-scheme:dark;--page:#171a1d;--surface:#22262a;--raised:#2b3035;--ink:#f1eee8;--muted:#b8b2a8;--accent:#79b8a8;--info:#8cafe0;--warning:#e4b761;--border:#596168;--focus:#b8e1d6;--space-1:.25rem;--space-2:.5rem;--space-3:.75rem;--space-4:1rem;--space-6:1.5rem;--space-8:2rem;--size-sm:.84rem;--size-md:.96rem;--size-lg:1.2rem;--size-xl:1.9rem;--max:68rem}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei UI","PingFang TC",sans-serif;font-size:var(--size-md);line-height:1.6}a{color:var(--accent)}a:focus-visible{outline:2px solid var(--focus);outline-offset:3px}.page{width:min(calc(100% - 2rem),var(--max));margin:auto;padding:var(--space-8) 0}header{max-width:58rem;padding-bottom:var(--space-6);border-bottom:1px solid var(--border)}h1{margin:0;font-size:var(--size-xl)}header p{margin:var(--space-2) 0 0;color:var(--muted)}.decision{margin:var(--space-6) 0;padding:var(--space-4);border-left:4px solid var(--accent);background:var(--surface)}.decision strong{display:block;font-size:var(--size-lg)}.decision span{color:var(--muted)}.pages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--border);border-left:1px solid var(--border)}.page-link{display:block;min-width:0;padding:var(--space-6);border-right:1px solid var(--border);border-bottom:1px solid var(--border);background:var(--surface);color:var(--ink);text-decoration:none}.page-link:hover{background:var(--raised)}.page-link strong{display:block;margin-bottom:var(--space-1);font-size:var(--size-lg);color:var(--accent)}.page-link span{display:block;color:var(--muted);overflow-wrap:anywhere}.page-link small{display:block;margin-top:var(--space-3);color:var(--info)}section h2{margin:var(--space-8) 0 var(--space-3);font-size:var(--size-lg)}.changes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-3);margin:0;padding:0;list-style:none}.changes li{padding:var(--space-3);border-left:3px solid var(--warning);background:var(--surface)}footer{margin-top:var(--space-8);padding-top:var(--space-4);border-top:1px solid var(--border);color:var(--muted);font-size:var(--size-sm)}@media(max-width:42rem){.pages,.changes{grid-template-columns:1fr}}@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important}}
+</style>
+</head>
+<body><main class="page">
+<header><h1>AI 角色觀察屋｜第二輪樣稿</h1><p>選定方向為「雨夜劇場 × 公寓手記」。所有頁面皆為單檔、離線、繁體中文樣稿；不載入遠端字型、圖片或程式。</p></header>
+<div class="decision"><strong>本輪重點：讓公寓成為真正的主角</strong><span>深灰藍只作框架；最大、最亮且唯一有空間深度的是 16×10 雨夜公寓舞台。</span></div>
+<nav class="pages" aria-label="樣稿頁面">
+<a class="page-link" href="main-observation.html"><strong>主觀察畫面</strong><span>完整向量公寓圖、網頁台詞泡泡、304px 角色摘要、下方事件列／左軌、視角鎖定與開發狀態工具。</span><small>主要檢視頁・建議先開</small></a>
+<a class="page-link" href="character-detail.html"><strong>角色詳情</strong><span>此刻、需求、有方向的關係、記憶、知識矩陣與只在展開後出現的暖紙敘事。</span><small>深灰藍框架＋漸進揭露</small></a>
+<a class="page-link" href="save-replay.html"><strong>存檔與回放</strong><span>存檔分岔、匯入說明、零模型呼叫回放、事件時間軸與雜湊失敗頁內狀態。</span><small>長字串與窄寬換行已處理</small></a>
+<a class="page-link" href="main-observation-alt.html"><strong>方向比較</strong><span>第二套主畫面已退場；此頁簡要記錄選定方向和兩個被否決方案。</span><small>不再維護重複泡泡實作</small></a>
+</nav>
+<section><h2>第二輪改了什麼</h2><ul class="changes"><li>主場景改為單一事件導演照明，加入濕傘、杯盤、畫稿、充電線與未整理床鋪。</li><li>角色放大約 30%，以輪廓辨識；姓名只在指標停留、鍵盤聚焦或選取時出現。</li><li>事件預設是低矮下方事件列，1440 可用同一份內容固定為 208px 左軌；1024 在舞台下方全寬展開。</li><li>視角鎖定固定顯示提示與「回到全知」，不改鏡頭、燈光或角色尺度。</li><li>36 種特殊狀態移入版面外、預設收合的「開發者工具（僅樣稿）」。</li><li>預算 100% 等硬停使用控制帶下方的大型頁內訊息，不以對話框遮住公寓。</li><li>台詞泡泡改為網頁疊層，限制兩行並處理無空格長字串；全文固定在事件手記。</li><li>全站改用同一組設計變數與系統無襯線；暖紙只用於主動展開的事件／敘事詳情。</li></ul></section>
+<footer>尺寸檢視目標：1440×900、1024×900、360×800。視覺裁決以 <a href="../decisions/consensus.md">decisions/consensus.md</a> 為準。</footer>
+</main></body></html>

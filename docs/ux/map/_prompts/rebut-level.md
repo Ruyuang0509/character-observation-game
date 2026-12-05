@@ -1,0 +1,54 @@
+ROLE: 關卡／環境設計師 (level & environment designer). Your lens: layout, sightlines in a top-down view, where drama happens (chokepoints, shared resources that force encounters), room identity (each room readable at a glance by shape, floor, props), routes that make characters cross paths (one bathroom, one fridge, a hallway everyone uses), the front door/genkan as a stage, the window wall as the rain stage. Fit the cast of 3 (up to 4) roommates and the rainy weekend evening opening.
+
+You are in rebuttal round 1. Your own round-0 report is workspace/cog-ux/map/advisor-level-designer.md; the other two are in the same folder; the moderation is workspace/cog-ux/map/moderation-round1.md (read all four). Read-only sandbox: your final message is saved as your rebuttal. Write in Traditional Chinese, identifiers in English. As the level designer you MUST deliver a complete 20x12 ASCII tile map (no outer wall ring; grid edge is the outer wall) implementing C2, with location bounds table, door tiles, and object anchor tiles that satisfy the capacity-neighbour rule in B. Check every room is reachable and every location is a single rectangle with each tile in at most one location; wall tiles belong to no location.
+
+--- FACT SHEET ---
+# Fact sheet: 觀察屋 apartment map redesign
+
+## The problem (playtest, 2026-12-05)
+The owner playtested 觀察屋 (AI character observation game) and reported that the in-game apartment map is far too simple: boring to watch and visually fatiguing. Players watch 2–4 AI characters live in a top-down 2D apartment for 30+ minutes at 0.5×–4× speed; they observe, they do not control.
+
+## What the current map looks like (read from apps/web/src/scene.tsx and examples/07-save-snapshot.json)
+- Grid 16×10, TILE = 50 px → an 800×500 px PixiJS canvas, background 0xd8d1c4.
+- 5 locations, each a plain axis-aligned rectangle filled flat cream 0xf4efe5 with a 2 px brown outline and a 13 px text label in the top-left corner:
+  - loc_kitchen 廚房 (0,0,7×5), loc_living 客廳 (0,5,10×5), loc_room_xiaoqing 小晴的房間 (10,0,6×4), loc_room_azhe 阿哲的房間 (10,4,6×3), loc_room_wenwen 文文的房間 (10,7,6×3).
+  - The block x 7–9, y 0–4 is not covered by any location; it is empty background.
+- Walls do not exist. The only blocked tiles are (7,0) and (7,1). Rooms are not separated by walls or doors; characters can walk across any room boundary anywhere. connects_to is semantic only (used for the model's "exits" in context.ts); pathfinding ignores it.
+- 4 objects total, each drawn as an identical 30×30 brown rounded square with a text label: obj_stove 瓦斯爐 (2,1) aff_cook/cook; obj_fridge 冰箱 (6,1) aff_get_snack/open_fridge; obj_sofa 沙發 (3,7) aff_sit/sit cap 3; obj_tv 電視 (3,9) aff_watch_tv/watch_screen cap 3.
+- The three bedrooms contain zero objects. Nothing to do in them; nothing to see.
+- Characters: flat coloured circles r=15 with a white outline and name text below (小晴 0xc36b7f, 阿哲 0x4e7fa6, 文文 0x6f9b73). Movement is lerp 0.18 per tick toward the target tile. Speech bubble: Pixi rounded rect above the speaker.
+- No lighting, no time of day, no weather rendering, no decor, no life traces, no visible object state. The frame looks identical at minute 1 and minute 60.
+- Items in content: 布丁 itm_pudding (food, sweet, consumable), 雨傘 itm_umbrella (tool). Opening situation: heavy rain on a weekend evening (start_tick 1080 = 18:00), nobody can go out; an unnamed pudding in the fridge. Event deck: env_power_flicker (sets_flag power_off), env_package_arrives (loc_living).
+- Animation registry (apps/web/src/animation-registry.ts): cook, open_fridge, sit, watch_screen, talk_gesture, walk, idle. Content validation rejects any affordance animation_key not in the registry.
+- Characters in the sample: 小晴, 阿哲, 文文 (three roommates; 阿哲 has a crush on 文文; 小晴 and 文文 are not close).
+
+## Contract constraints (docs/contracts/cog-contracts.v1.schema.json, cog.v1)
+- WorldConfig.scene: { scene_id, grid {width 4–128, height 4–128, blocked_tiles[Position]}, locations (1–12), objects (max 40) }. Objects use additionalProperties:false.
+- Location: { location_id loc_*, name ≤40, bounds {x,y,w,h} (one rectangle), connects_to[] }.
+- ObjectDef: { object_id obj_*, name ≤40, location_id, tile Position (ONE tile, no footprint), affordances (max 8) }.
+- Affordance: { affordance_id aff_*, label ≤40, duration_ticks 1–480, capacity 1–8, effects NeedEffects, requires_item_tag?, produces_item_template?, interruptible? (default true), animation_key }.
+- ItemDef: { item_id, name, tags ≤8, consumable, consume_effects? }; max 60 items.
+- EnvironmentEventTemplate: { template_id env_*, label, weight 1–100, cooldown_ticks, location_id?, spawns_item?, sets_flag?, opens_thread_kind? }.
+- ObjectState (server, per run): { object_id, entity_version, occupied_by[], flags {≤8 string/int/bool} } — a possible home for visible per-object state (dirty dishes, lamp on).
+- ItemState holder kind: character | object | location | consumed — items placed on an object/location can be drawn there.
+- There is NO field for walls, doors, object footprints, decorative props, lighting, windows or floor material. Adding fields to WorldConfig is a schema change (additionalProperties:false).
+- Engine: packages/engine/src/pathfinding.ts is 4-neighbour A* over the grid with blocked tiles + other characters' tiles; the open set is sorted every step (fine for a few hundred tiles). state.ts resolves a character's location by which location bounds contain its tile. move_to cost = path tiles × ticks_per_tile (0.5).
+- Actions available to characters: move_to, talk_to (same location, within 2 tiles), interact_with (object affordance), use_item (consume/give/place), wait. Models only choose from legal_actions built from objects/affordances.
+
+## Agreed visual direction (read workspace/cog-ux/decisions/consensus.md and workspace/cog-ux/visual-directions.md)
+「雨夜劇場 × 公寓手記」: stage-first (the scene is the biggest, brightest element); low-light grey-blue frame, cold rain window, warm lamp pools, wood life feel, low-saturation character colours; event-directed lighting: one main focus per event, other rooms dimmed, static lamp pools (no shader / dynamic light in round 1); life traces (wet umbrella at the door, unwashed cups, drawings, charging cable, different messiness per room); characters ~30% bigger, readable by silhouette without labels; stage 16:10 at 1440 (≥896 px wide) and 720 px wide at 1024. Rain animation is deferred and default-off (must pass a 30-minute mid-laptop, background-tab and prefers-reduced-motion test).
+
+## Tech
+React 19 + PixiJS 8 via @pixi/react; geometric/procedural art (no external image assets, no sprite sheets currently). The Pixi ticker must not trigger React state per frame (consensus rule; the current AnimatedCharacter calls setRendered per tick — a known issue).
+
+## Files you may read (all read-only)
+- workspace/character-observation-game/apps/web/src/scene.tsx, animation-registry.ts, app.tsx, styles.css
+- workspace/character-observation-game/packages/engine/src/*.ts
+- workspace/character-observation-game/docs/contracts/cog-contracts.v1.schema.json, docs/contracts/examples/07-save-snapshot.json
+- workspace/character-observation-game/docs/character-observation-game-spec.md (§5.11 actions, §5.12 animation registry rule)
+- workspace/cog-ux/decisions/*.md, workspace/cog-ux/visual-directions.md, workspace/cog-ux/ux-spec.md, workspace/cog-ux/mockups/main-observation.html
+
+## Hard rules
+- NEVER modify anything under workspace/character-observation-game. Read only.
+- Human-facing prose in Traditional Chinese (zh-TW); identifiers stay English.
+- Original design: do not copy the layout or floor plan of house.kekeeya.cc or any existing game.

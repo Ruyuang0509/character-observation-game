@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>觀察屋｜20×12 公寓地圖樣稿</title>
+<style>
+:root{
+  color-scheme:dark;
+  --color-page:#171a1d;--color-surface:#22262a;--color-raised:#2b3035;--color-deep:#1b1f22;
+  --color-ink:#f1eee8;--color-muted:#b8b2a8;--color-accent:#79b8a8;--color-accent-ink:#10201d;
+  --color-info:#8cafe0;--color-warning:#e4b761;--color-border:#596168;--color-focus:#b8e1d6;
+  --color-paper:#e8ddc8;--color-paper-ink:#302a24;--color-xq:#d78391;--color-az:#6ea4d0;--color-ww:#87b98b;--color-scene-overlay:rgba(27,31,34,.9);
+  --scene-wall:#252b30;--scene-wall-edge:#596168;--scene-dim:#000;--scene-dusk-tint:#596d80;--scene-xq:#79828c;--scene-az:#73808c;--scene-ww:#8a8073;
+  --scene-bath:#79858e;--scene-hall:#77838f;--scene-genkan:#707c86;--scene-kitchen:#626f78;--scene-living:#8a8073;
+  --scene-wood-dark:#493a2e;--scene-wood:#6d5949;--scene-fabric:#5e6f6d;--scene-fabric-light:#7d8b84;
+  --scene-metal:#c8d0cf;--scene-dark:#24282a;--scene-water:#8cafe0;--scene-paper:#e8ddc8;--scene-plant:#78966e;
+  --character-edge:#f1eee8;--character-skin:#f0d6bd;--character-xq:#ffd0d8;--character-az:#c7e6ff;--character-ww:#caefc9;
+  --focus-character-edge:#111b21;--focus-character-skin:#3a2c25;--focus-character-clothes:#153247;
+  --font-ui:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei UI","PingFang TC",sans-serif;
+  --space-1:.25rem;--space-2:.5rem;--space-3:.75rem;--space-4:1rem;--space-5:1.25rem;
+  --size-xs:.72rem;--size-sm:.82rem;--size-md:.92rem;--size-lg:1.1rem;--size-xl:1.35rem;--size-stage-label:12px;--size-stage-name:13px;
+  --radius-sm:.2rem;--radius-md:.45rem;--control-h:2.25rem;--summary-w:19rem;--layout-gap:1rem;--page-pad:1rem;
+  --shadow-stage:0 .8rem 2rem rgba(0,0,0,.34);--duration-focus:180ms;--duration-fast:140ms;--ease-standard:ease-out;
+}
+*{box-sizing:border-box}
+html{background:var(--color-page)}
+body{min-width:20rem;margin:0;background:var(--color-page);color:var(--color-ink);font-family:var(--font-ui);font-size:var(--size-md);line-height:1.45}
+button{min-height:var(--control-h);padding:var(--space-1) var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-raised);color:var(--color-ink);font:inherit;cursor:pointer;transition:border-color var(--duration-fast) var(--ease-standard),background-color var(--duration-fast) var(--ease-standard)}
+button:hover{border-color:var(--color-accent)}
+button[aria-pressed="true"]{border-color:var(--color-accent);background:var(--color-accent);color:var(--color-accent-ink);font-weight:600}
+button:focus-visible{outline:2px solid var(--color-focus);outline-offset:2px}
+.app{width:100%;max-width:90rem;margin:0 auto;padding:var(--page-pad)}
+.control-band{display:flex;align-items:center;gap:var(--space-3);min-height:3.35rem;padding:var(--space-2) var(--space-3);border:1px solid var(--color-border);background:var(--color-surface)}
+.identity{display:flex;align-items:baseline;gap:var(--space-3);min-width:13rem}
+.identity h1{margin:0;font-size:var(--size-lg);font-weight:600}
+.identity time,.status{color:var(--color-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.transport,.speed,.light-toggle{display:flex;align-items:center;gap:var(--space-1)}
+.speed button{min-width:2.6rem;padding-inline:var(--space-2)}
+.light-toggle{margin-left:auto;padding-left:var(--space-3);border-left:1px solid var(--color-border)}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) var(--summary-w);gap:var(--layout-gap);margin-top:var(--layout-gap);align-items:start}
+.stage{min-width:0}
+.scene-wrap{position:relative;width:100%;max-width:62.5rem;margin-inline:auto;aspect-ratio:16/10;overflow:hidden;border:1px solid var(--color-border);background:var(--color-deep);box-shadow:var(--shadow-stage)}
+.scene-wrap svg{display:block;width:100%;height:100%}
+.scene-label{position:absolute;z-index:2;top:var(--space-2);left:var(--space-3);padding:var(--space-1) var(--space-2);border-left:3px solid var(--color-warning);background:var(--color-scene-overlay);color:var(--color-ink);font-size:var(--size-xs)}
+.scene-note{display:flex;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) 0;color:var(--color-muted);font-size:var(--size-sm)}
+.scene-note p{margin:0}.scene-note strong{color:var(--color-ink)}
+.summary{border:1px solid var(--color-border);background:var(--color-surface)}
+.summary header{padding:var(--space-3);border-bottom:1px solid var(--color-border)}
+.summary h2,.summary h3,.summary p{margin-top:0}.summary h2{margin-bottom:var(--space-2);font-size:var(--size-lg)}
+.character-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-1)}
+.character-tabs button{padding-inline:var(--space-1)}
+.character-tabs button[aria-selected="true"]{border-color:var(--color-az);background:var(--color-raised)}
+.summary-body{padding:var(--space-4)}
+.summary-title{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-2)}
+.summary-title h3{margin-bottom:0;font-size:var(--size-xl)}.summary-title span{color:var(--color-info);font-size:var(--size-sm)}
+.current-action{margin:var(--space-3) 0;padding-left:var(--space-3);border-left:3px solid var(--color-az)}
+.current-action strong,.current-action small{display:block}.current-action small{color:var(--color-muted)}
+.facts{margin:0}.facts div{display:grid;grid-template-columns:4.6rem minmax(0,1fr);gap:var(--space-2);padding:var(--space-2) 0;border-bottom:1px solid var(--color-border)}
+.facts dt{color:var(--color-muted)}.facts dd{margin:0}
+.event-paper{margin-top:var(--space-4);padding:var(--space-3);background:var(--color-paper);color:var(--color-paper-ink);font-size:var(--size-sm)}
+.event-paper strong{display:block;margin-bottom:var(--space-1)}
+.room-label{fill:var(--color-ink);font-size:var(--size-stage-label);font-weight:600;opacity:.72}
+.wall-slab{fill:var(--scene-wall);stroke:var(--scene-wall-edge);stroke-width:1}
+.wall-shadow-xq{fill:color-mix(in srgb,var(--scene-xq),var(--scene-dim) 48%)}.wall-shadow-az{fill:color-mix(in srgb,var(--scene-az),var(--scene-dim) 48%)}
+.wall-shadow-ww{fill:color-mix(in srgb,var(--scene-ww),var(--scene-dim) 48%)}.wall-shadow-bath{fill:color-mix(in srgb,var(--scene-bath),var(--scene-dim) 48%)}
+.wall-shadow-hall{fill:color-mix(in srgb,var(--scene-hall),var(--scene-dim) 48%)}.wall-shadow-genkan{fill:color-mix(in srgb,var(--scene-genkan),var(--scene-dim) 48%)}
+.wall-shadow-kitchen{fill:color-mix(in srgb,var(--scene-kitchen),var(--scene-dim) 48%)}.wall-shadow-living{fill:color-mix(in srgb,var(--scene-living),var(--scene-dim) 48%)}
+.outer-wall{fill:none;stroke:var(--scene-wall);stroke-width:16;stroke-linecap:square}
+.door-base-hall{fill:var(--scene-hall)}.door-base-genkan{fill:var(--scene-genkan)}.door-base-living{fill:var(--scene-living)}
+.threshold-strip{fill:var(--scene-dim);opacity:.12}
+.door-leaf,.door-swing{fill:none;stroke:var(--scene-dim);stroke-width:3;stroke-linecap:round;opacity:.62}
+.door-swing{stroke-width:1.5;stroke-dasharray:3 3;opacity:.42}
+.floor-xq{fill:var(--scene-xq)}.floor-az{fill:var(--scene-az)}.floor-ww{fill:var(--scene-ww)}.floor-bath{fill:var(--scene-bath)}
+.floor-hall{fill:var(--scene-hall)}.floor-genkan{fill:var(--scene-genkan)}.floor-kitchen{fill:var(--scene-kitchen)}.floor-living{fill:var(--scene-living)}
+.floor-xq,.floor-az,.floor-ww,.floor-bath,.floor-hall,.floor-genkan,.floor-kitchen,.floor-living{transition:fill var(--duration-focus) var(--ease-standard)}
+.floor-line{fill:none;stroke:var(--scene-wall-edge);stroke-width:1;opacity:.32}.wood-line{stroke:var(--scene-wood-dark);stroke-width:2;opacity:.42}
+.furniture{stroke:var(--scene-dark);stroke-width:3}.wood{fill:var(--scene-wood)}.fabric{fill:var(--scene-fabric)}.fabric-light{fill:var(--scene-fabric-light)}.metal{fill:var(--scene-metal)}
+.paper{fill:var(--scene-paper);stroke:var(--scene-wood-dark);stroke-width:1.5}.ink-line{fill:none;stroke:var(--scene-dark);stroke-width:2;stroke-linecap:round}.plant{fill:none;stroke:var(--scene-plant);stroke-width:5;stroke-linecap:round}
+.hall-runner{fill:color-mix(in srgb,var(--scene-hall),var(--color-info) 18%);stroke:color-mix(in srgb,var(--scene-hall),var(--scene-dim) 30%);stroke-width:2}
+.hall-runner-line{fill:none;stroke:var(--color-info);stroke-width:2;opacity:.28}.hall-photo{fill:var(--scene-paper);stroke:var(--scene-wood-dark);stroke-width:3}
+.wet-footprints{fill:var(--color-info);opacity:0}.rain .wet-footprints{opacity:.62}
+.living-rug{fill:color-mix(in srgb,var(--scene-living),var(--scene-paper) 24%);stroke:var(--scene-wood-dark);stroke-width:2}.coffee-table{fill:var(--scene-wood);stroke:var(--scene-dark);stroke-width:3}
+.daylight-wash{fill:var(--color-ink);opacity:0;transition:opacity var(--duration-focus) var(--ease-standard)}.day .daylight-wash{opacity:.13}
+.lamp-pool{fill:var(--color-warning);opacity:0;transition:opacity var(--duration-focus) var(--ease-standard)}
+.ambient-tint{fill:var(--color-page);opacity:.12;transition:fill var(--duration-focus) var(--ease-standard),opacity var(--duration-focus) var(--ease-standard)}
+.dim-room,.dim-door{fill:var(--scene-dim);opacity:.375}
+.rain-pane{fill:var(--color-info);opacity:.5;transition:fill var(--duration-focus) var(--ease-standard),opacity var(--duration-focus) var(--ease-standard)}
+.rain-streaks{fill:none;stroke:var(--color-info);stroke-width:3;opacity:.85;transition:opacity var(--duration-focus) var(--ease-standard)}
+.water-mark{fill:var(--color-info);opacity:.35}.focus-mark{fill:none;stroke:var(--color-warning);stroke-width:4;stroke-dasharray:8 5}
+.character{stroke:var(--character-edge);stroke-width:2}.character-shadow{fill:var(--color-deep);opacity:.7;stroke:none}.skin{fill:var(--character-skin);stroke:var(--character-edge);stroke-width:2}.hair{fill:var(--scene-dark);stroke:var(--character-edge);stroke-width:2}
+.xq-clothes{fill:var(--character-xq)}.az-clothes{fill:var(--character-az)}.ww-clothes{fill:var(--character-ww)}
+.focus-character{stroke:var(--focus-character-edge)}.focus-character .skin{fill:var(--focus-character-skin);stroke:var(--focus-character-edge)}.focus-character .hair{stroke:var(--focus-character-edge)}.focus-character .az-clothes{fill:var(--focus-character-clothes)}
+.name-tag rect{fill:var(--color-surface);stroke:var(--color-az);stroke-width:2}.name-tag text{fill:var(--color-ink);font-size:var(--size-stage-name);font-weight:600}
+.day{--scene-xq:#dbe2e2;--scene-az:#d2dcdf;--scene-ww:#e1ded6;--scene-bath:#d5e0e2;--scene-hall:#d6e0e4;--scene-genkan:#cdd8dc;--scene-kitchen:#edf4f4;--scene-living:#e3ddd4;--scene-wall:#59656b;--character-edge:#17232a;--character-skin:#3b2d27;--character-xq:#53313a;--character-az:#203f57;--character-ww:#244029}
+.dusk{--scene-xq:#a4aeb8;--scene-az:#99a7b3;--scene-ww:#afa89e;--scene-bath:#9caab4;--scene-hall:#a2afb9;--scene-genkan:#96a3ac;--scene-kitchen:#b7c3c8;--scene-living:#b2a79a}
+.rain{--scene-xq:#79828c;--scene-az:#73808c;--scene-ww:#8a8073;--scene-bath:#79858e;--scene-hall:#77838f;--scene-genkan:#707c86;--scene-kitchen:#626f78;--scene-living:#8a8073}
+.day .lamp-pool{opacity:0}.dusk .lamp-main{opacity:.30}.dusk .lamp-hall{opacity:.16}.dusk .lamp-living{opacity:.14}.dusk .lamp-entry{opacity:.13}.rain .lamp-main{opacity:.32}.rain .lamp-hall{opacity:.27}.rain .lamp-living{opacity:.24}.rain .lamp-entry{opacity:.22}
+.day .rain-pane{fill:var(--color-info);opacity:.88}.dusk .rain-pane{fill:var(--color-info);opacity:.58}.rain .rain-pane{fill:var(--color-info);opacity:.82}
+.day .rain-streaks,.dusk .rain-streaks{opacity:0}.rain .rain-streaks{opacity:.85}
+.day .ambient-tint{fill:var(--color-info);opacity:.04}.dusk .ambient-tint{fill:var(--scene-dusk-tint);opacity:.08}.rain .ambient-tint{fill:var(--color-page);opacity:.12}
+@media(max-width:68.75rem){.app{width:64rem;max-width:100%}.workspace{grid-template-columns:45rem 16rem}.status{display:none}.light-toggle{margin-left:0}}
+@media(max-width:47rem){.control-band{align-items:flex-start;flex-wrap:wrap}.identity{width:100%}.workspace{grid-template-columns:minmax(0,1fr)}.light-toggle{padding-left:0;border-left:0}.summary{margin-top:0}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="app">
+  <p id="live" aria-live="polite" hidden></p>
+  <header class="control-band" aria-label="觀察控制">
+    <div class="identity"><h1>雨夜公寓</h1><time datetime="2026-12-05T18:37:00+08:00">週五 18:37</time></div>
+    <div class="transport" aria-label="播放"><button type="button" aria-pressed="true">暫停</button><button type="button">下一事件</button></div>
+    <div class="speed" aria-label="速度"><button type="button">0.5×</button><button type="button" aria-pressed="true">1×</button><button type="button">2×</button><button type="button">4×</button></div>
+    <span class="status">播放中・事件 #124 已提交</span>
+    <div class="light-toggle" role="group" aria-label="樣稿燈光">
+      <button type="button" data-light="day" aria-pressed="false">白天</button>
+      <button type="button" data-light="dusk" aria-pressed="false">傍晚</button>
+      <button type="button" data-light="rain" aria-pressed="true">雨夜</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="stage" aria-labelledby="stage-title">
+      <h2 id="stage-title" hidden>20×12 三房公寓觀察舞台</h2>
+      <div class="scene-wrap">
+        <span class="scene-label">事件 #124｜阿哲在冰箱前看著布丁</span>
+        <svg id="scene" class="rain" data-light="rain" viewBox="0 0 900 562.5" role="img" aria-labelledby="scene-svg-title scene-svg-desc">
+          <title id="scene-svg-title">雨夜劇場風格的 20×12 公寓地圖</title>
+          <desc id="scene-svg-desc">廚房為唯一明亮焦點。阿哲在冰箱前看布丁，小晴從走廊經過，文文站在較暗的客廳。三間臥室各有床與桌，浴室有洗手台，玄關有穿鞋椅、濕傘與水痕，客廳有沙發、電視和南側雨窗。</desc>
+
+          <rect width="900" height="562.5" fill="var(--color-deep)"/>
+          <g transform="matrix(1 0 0 .92 -50 14)">
+          <g aria-label="地板">
+            <rect class="floor-xq" x="50" y="43" width="180" height="180"/>
+            <rect class="floor-az" x="275" y="43" width="180" height="180"/>
+            <rect class="floor-ww" x="500" y="43" width="225" height="180"/>
+            <rect class="floor-bath" x="770" y="43" width="180" height="180"/>
+            <rect class="floor-hall" x="50" y="268" width="900" height="90"/>
+            <rect class="floor-genkan" x="50" y="403" width="180" height="180"/>
+            <rect class="floor-kitchen" x="275" y="403" width="270" height="180"/>
+            <rect class="floor-living" x="590" y="403" width="360" height="180"/>
+            <path class="wood-line" d="M500 88h225M500 133h225M590 448h360M590 493h360M590 538h360"/>
+            <path class="floor-line" d="M770 88h180M770 133h180M815 43v180M860 43v180M905 43v180M275 448h270M275 493h270M275 538h270M320 403v180M365 403v180M410 403v180M455 403v180M500 403v180"/>
+            <rect class="hall-runner" x="70" y="284" width="860" height="58"/>
+            <path class="hall-runner-line" d="M82 296h836M82 330h836M296 284v58M512 284v58M728 284v58"/>
+          </g>
+
+          <g aria-label="門洞、門片與開門弧線">
+            <g aria-label="小晴房門"><rect class="door-base-hall" x="140" y="223" width="45" height="45"/><rect class="threshold-strip" x="140" y="243" width="45" height="5"/><path class="door-leaf" d="M141 246v21"/><path class="door-swing" d="M141 246a21 21 0 0 1 21 21"/></g>
+            <g aria-label="阿哲房門"><rect class="door-base-hall" x="365" y="223" width="45" height="45"/><rect class="threshold-strip" x="365" y="243" width="45" height="5"/><path class="door-leaf" d="M409 246v21"/><path class="door-swing" d="M409 246a21 21 0 0 0-21 21"/></g>
+            <g aria-label="文文房門"><rect class="door-base-hall" x="590" y="223" width="45" height="45"/><rect class="threshold-strip" x="590" y="243" width="45" height="5"/><path class="door-leaf" d="M591 246v21"/><path class="door-swing" d="M591 246a21 21 0 0 1 21 21"/></g>
+            <g aria-label="浴室門"><rect class="door-base-hall" x="815" y="223" width="45" height="45"/><rect class="threshold-strip" x="815" y="243" width="45" height="5"/><path class="door-leaf" d="M859 246v21"/><path class="door-swing" d="M859 246a21 21 0 0 0-21 21"/></g>
+            <g aria-label="玄關門"><rect class="door-base-hall" x="140" y="358" width="45" height="45"/><rect class="threshold-strip" x="140" y="378" width="45" height="5"/><path class="door-leaf" d="M141 381v21"/><path class="door-swing" d="M141 381a21 21 0 0 1 21 21"/></g>
+            <g aria-label="廚房門"><rect class="door-base-hall" x="365" y="358" width="45" height="45"/><rect class="threshold-strip" x="365" y="378" width="45" height="5"/><path class="door-leaf" d="M409 381v21"/><path class="door-swing" d="M409 381a21 21 0 0 0-21 21"/></g>
+            <g aria-label="客廳門"><rect class="door-base-hall" x="725" y="358" width="45" height="45"/><rect class="threshold-strip" x="725" y="378" width="45" height="5"/><path class="door-leaf" d="M726 381v21"/><path class="door-swing" d="M726 381a21 21 0 0 1 21 21"/></g>
+            <g aria-label="玄關至廚房門"><rect class="door-base-genkan" x="230" y="448" width="45" height="45"/><rect class="threshold-strip" x="250" y="448" width="5" height="45"/><path class="door-leaf" d="M252 449h22"/><path class="door-swing" d="M252 449a22 22 0 0 1 22 22"/></g>
+            <g aria-label="廚房至客廳門"><rect class="door-base-living" x="545" y="448" width="45" height="45"/><rect class="threshold-strip" x="565" y="448" width="5" height="45"/><path class="door-leaf" d="M568 492h21"/><path class="door-swing" d="M568 492a21 21 0 0 0 21-21"/></g>
+            <g aria-label="公寓前門"><rect class="door-base-genkan" x="95" y="538" width="45" height="45"/><rect class="threshold-strip" x="95" y="558" width="45" height="5"/><path class="door-leaf" d="M96 561v21"/><path class="door-swing" d="M96 561a21 21 0 0 1 21 21"/></g>
+          </g>
+
+          <g aria-label="內牆與外牆">
+            <g aria-label="臥室直牆">
+              <rect class="wall-shadow-xq" x="230" y="43" width="14" height="180"/><rect class="wall-slab" x="244" y="43" width="17" height="180"/><rect class="wall-shadow-az" x="261" y="43" width="14" height="180"/>
+              <rect class="wall-shadow-az" x="455" y="43" width="14" height="180"/><rect class="wall-slab" x="469" y="43" width="17" height="180"/><rect class="wall-shadow-ww" x="486" y="43" width="14" height="180"/>
+              <rect class="wall-shadow-ww" x="725" y="43" width="14" height="180"/><rect class="wall-slab" x="739" y="43" width="17" height="180"/><rect class="wall-shadow-bath" x="756" y="43" width="14" height="180"/>
+            </g>
+            <g aria-label="走廊北牆">
+              <path class="wall-shadow-xq" d="M50 223h90v14H50zM185 223h45v14h-45z"/><path class="wall-shadow-az" d="M275 223h90v14h-90zM410 223h45v14h-45z"/><path class="wall-shadow-ww" d="M500 223h90v14h-90zM635 223h90v14h-90z"/><path class="wall-shadow-bath" d="M770 223h45v14h-45zM860 223h90v14h-90z"/>
+              <path class="wall-shadow-hall" d="M50 254h90v14H50zM185 254h180v14H185zM410 254h180v14H410zM635 254h180v14H635zM860 254h90v14h-90z"/>
+              <path class="wall-slab" d="M50 237h90v17H50zM185 237h180v17H185zM410 237h180v17H410zM635 237h180v17H635zM860 237h90v17h-90z"/>
+            </g>
+            <g aria-label="走廊南牆">
+              <path class="wall-shadow-hall" d="M50 358h90v14H50zM185 358h180v14H185zM410 358h315v14H410zM770 358h180v14H770z"/>
+              <path class="wall-shadow-genkan" d="M50 389h90v14H50zM185 389h45v14h-45z"/><path class="wall-shadow-kitchen" d="M275 389h90v14h-90zM410 389h135v14H410z"/><path class="wall-shadow-living" d="M590 389h135v14H590zM770 389h180v14H770z"/>
+              <path class="wall-slab" d="M50 372h90v17H50zM185 372h180v17H185zM410 372h315v17H410zM770 372h180v17H770z"/>
+            </g>
+            <g aria-label="下層房間直牆">
+              <path class="wall-shadow-genkan" d="M230 403h14v45h-14zM230 493h14v90h-14z"/><path class="wall-slab" d="M244 403h17v45h-17zM244 493h17v90h-17z"/><path class="wall-shadow-kitchen" d="M261 403h14v45h-14zM261 493h14v90h-14z"/>
+              <path class="wall-shadow-kitchen" d="M545 403h14v45h-14zM545 493h14v90h-14z"/><path class="wall-slab" d="M559 403h17v45h-17zM559 493h17v90h-17z"/><path class="wall-shadow-living" d="M576 403h14v45h-14zM576 493h14v90h-14z"/>
+            </g>
+            <path class="outer-wall" d="M50 43H950M50 43V583M950 43V583M50 583H95M140 583H590"/>
+          </g>
+
+          <g fill="var(--color-ink)" font-family="system-ui,sans-serif">
+            <text class="room-label" x="58" y="215">小晴房</text><text class="room-label" x="283" y="215">阿哲房</text><text class="room-label" x="508" y="215">文文房</text><text class="room-label" x="778" y="215">浴室</text>
+            <text class="room-label" x="58" y="294">走廊</text><text class="room-label" x="58" y="428">玄關</text><text class="room-label" x="283" y="428">廚房</text><text class="room-label" x="598" y="428">客廳</text>
+          </g>
+
+          <g aria-label="十四個互動物件">
+            <g aria-label="小晴的床" class="furniture"><rect x="100" y="48" width="35" height="80" rx="4" fill="var(--color-xq)"/><rect x="104" y="53" width="27" height="19" rx="7" class="paper"/><path d="M104 79q13-9 27 0v43h-27z" fill="var(--scene-xq)"/></g>
+            <g aria-label="小晴的畫桌" class="furniture"><rect class="wood" x="144" y="137" width="37" height="34"/><rect class="paper" x="149" y="141" width="21" height="15"/><path class="ink-line" d="M151 153l8-8 7 6"/><path d="M175 142v21" stroke="var(--color-xq)" stroke-width="4"/></g>
+            <g aria-label="阿哲的床" class="furniture"><rect x="325" y="48" width="35" height="80" rx="4" fill="var(--color-az)"/><rect x="329" y="53" width="27" height="19" rx="7" class="metal"/><path d="M329 79h27v43h-27z" fill="var(--scene-az)"/></g>
+            <g aria-label="阿哲的電腦桌" class="furniture"><rect class="wood" x="369" y="137" width="37" height="34"/><rect x="375" y="140" width="24" height="15" fill="var(--color-info)"/><path class="ink-line" d="M379 162h17M387 155v7"/></g>
+            <g aria-label="文文的床" class="furniture"><rect x="550" y="48" width="35" height="80" rx="4" fill="var(--color-ww)"/><rect x="554" y="53" width="27" height="19" rx="7" class="paper"/><path d="M554 79q14-8 27 3v40h-27z" fill="var(--scene-plant)"/></g>
+            <g aria-label="文文的閱讀桌" class="furniture"><rect class="wood" x="639" y="137" width="37" height="34"/><path class="paper" d="M644 142h13v18h-13zM657 142h13v18h-13z"/><path class="ink-line" d="M647 147h7M660 147h7M647 152h7M660 152h7"/></g>
+            <g aria-label="洗手台" class="furniture"><ellipse class="metal" cx="838" cy="111" rx="18" ry="15"/><ellipse cx="838" cy="111" rx="10" ry="7" fill="var(--color-info)"/><path class="ink-line" d="M838 96v8"/></g>
+            <g aria-label="穿鞋椅" class="furniture"><rect class="wood" x="145" y="454" width="35" height="25" rx="3"/><path class="ink-line" d="M150 479v10M175 479v10"/></g>
+            <g aria-label="冰箱" class="furniture"><rect class="metal" x="282" y="448" width="34" height="42" rx="2"/><path class="ink-line" d="M282 468h34M308 454v10"/><rect x="288" y="454" width="10" height="8" fill="var(--color-warning)"/></g>
+            <g aria-label="瓦斯爐" class="furniture"><rect class="metal" x="325" y="498" width="35" height="34"/><circle cx="336" cy="509" r="7" fill="var(--scene-dark)"/><circle cx="350" cy="509" r="7" fill="var(--scene-dark)"/><path d="M334 510q3-10 7 0M348 510q3-10 7 0" fill="none" stroke="var(--color-warning)" stroke-width="3"/></g>
+            <g aria-label="餐桌" class="furniture"><rect class="wood" x="414" y="497" width="37" height="37" rx="3"/><circle cx="426" cy="509" r="6" class="paper"/><circle cx="440" cy="520" r="6" class="paper"/></g>
+            <g aria-label="客廳地毯"><rect class="living-rug" x="650" y="454" width="190" height="108"/><path d="M665 468h160M665 548h160" stroke="var(--scene-wood-dark)" stroke-width="2" opacity=".45"/></g>
+            <g aria-label="沙發，面向南側電視" class="furniture"><rect class="fabric" x="690" y="472" width="100" height="46" rx="7"/><rect class="fabric-light" x="698" y="479" width="84" height="12" rx="3"/><path d="M723 491v22M757 491v22" stroke="var(--scene-dark)" stroke-width="3"/><rect class="fabric-light" x="690" y="485" width="9" height="30"/><rect class="fabric-light" x="781" y="485" width="9" height="30"/></g>
+            <g aria-label="茶几" class="furniture"><rect class="coffee-table" x="705" y="526" width="70" height="24" rx="3"/><path d="M712 550v8M768 550v8" stroke="var(--scene-dark)" stroke-width="3"/></g>
+            <g aria-label="電視，anchor 16 11，面向北側沙發" class="furniture"><rect x="778" y="546" width="42" height="22" rx="2" fill="var(--scene-dark)"/><rect x="783" y="550" width="32" height="13" fill="var(--color-info)"/><path class="ink-line" d="M799 568v8M786 576h26"/></g>
+            <g aria-label="落地雨窗" class="furniture"><rect class="rain-pane" x="590" y="568" width="360" height="15"/><path d="M635 568v15M680 568v15M725 568v15M770 568v15M815 568v15M860 568v15M905 568v15" stroke="var(--color-border)" stroke-width="3"/></g>
+          </g>
+
+          <g aria-label="生活痕跡與裝飾">
+            <g aria-label="走廊生活痕跡">
+              <g aria-label="北牆上的兩張相片"><rect class="hall-photo" x="468" y="233" width="24" height="19"/><path d="M473 247l6-7 4 4 4-5" fill="none" stroke="var(--color-az)" stroke-width="2"/><rect class="hall-photo" x="504" y="233" width="24" height="19"/><circle cx="516" cy="240" r="3" fill="var(--color-xq)"/><path d="M510 248q6-7 12 0" fill="none" stroke="var(--color-ww)" stroke-width="2"/></g>
+              <g aria-label="玄關門旁的鞋櫃"><rect class="wood" x="86" y="302" width="54" height="28"/><path class="ink-line" d="M86 316h54M112 302v28"/><path d="M94 309h10M120 323h10" stroke="var(--scene-paper)" stroke-width="2"/></g>
+              <g aria-label="洗衣籃"><path d="M862 299h50l-6 34h-38z" fill="var(--scene-paper)" stroke="var(--scene-wood-dark)" stroke-width="3"/><path d="M871 306h32M870 314h34M869 322h36" stroke="var(--scene-wood-dark)" stroke-width="2" opacity=".65"/></g>
+              <g class="wet-footprints" aria-label="雨天從玄關到廚房的濕腳印"><ellipse cx="161" cy="389" rx="5" ry="10"/><ellipse cx="177" cy="372" rx="5" ry="10"/><ellipse cx="198" cy="349" rx="5" ry="10"/><ellipse cx="225" cy="337" rx="5" ry="10"/><ellipse cx="258" cy="345" rx="5" ry="10"/><ellipse cx="290" cy="337" rx="5" ry="10"/><ellipse cx="323" cy="347" rx="5" ry="10"/><ellipse cx="352" cy="365" rx="5" ry="10"/><ellipse cx="387" cy="389" rx="5" ry="10"/></g>
+            </g>
+            <g aria-label="小晴的畫稿"><g transform="rotate(-7 79 70)"><rect class="paper" x="60" y="55" width="38" height="28"/><path class="ink-line" d="M66 75l10-12 7 8 9-11"/></g><rect class="paper" x="187" y="104" width="24" height="18" transform="rotate(8 199 113)"/></g>
+            <g aria-label="阿哲的線材"><path class="ink-line" d="M420 170c-15 5 12 13-2 21s13 8 20 2"/><rect x="292" y="180" width="42" height="11" fill="var(--scene-wood-dark)"/><path d="M298 184h31" stroke="var(--color-muted)" stroke-width="3"/></g>
+            <g aria-label="文文的植物與論文"><path class="plant" d="M697 72q-15-24-24 0M697 72q12-26 23-2M697 72q20-12 25 3"/><path d="M682 73h30l-5 20h-20z" fill="var(--scene-wood)"/><rect class="paper" x="600" y="174" width="35" height="18" transform="rotate(-5 617 183)"/><rect class="paper" x="610" y="180" width="35" height="18" transform="rotate(7 627 189)"/></g>
+            <g aria-label="浴室毛巾與腳墊"><rect x="918" y="54" width="20" height="36" fill="var(--color-paper)"/><rect x="867" y="177" width="56" height="23" rx="4" fill="var(--color-info)" opacity=".25"/></g>
+            <g aria-label="玄關濕傘與水痕"><path d="M184 502q18-25 36 0v28h-36z" fill="var(--color-info)" stroke="var(--scene-dark)" stroke-width="3"/><path d="M202 502v45M196 547q6 8 13 0" fill="none" stroke="var(--color-paper)" stroke-width="3"/><ellipse class="water-mark" cx="109" cy="522" rx="28" ry="8"/><ellipse class="water-mark" cx="132" cy="543" rx="19" ry="6"/><path d="M62 516l25 6M64 529l25 6" stroke="var(--scene-dark)" stroke-width="8" stroke-linecap="round"/></g>
+            <g aria-label="廚房碗盤與布丁"><path class="paper" d="M470 548h43l-5 12h-33z"/><path class="paper" d="M476 542h30l-4 9h-22z"/><path d="M320 470h16v12h-16z" fill="var(--color-warning)" stroke="var(--scene-dark)" stroke-width="2"/><path d="M326 467q2-7 5 0" fill="none" stroke="var(--scene-dark)" stroke-width="2"/></g>
+            <g aria-label="客廳毯子、杯子與遙控器"><rect x="748" y="488" width="30" height="18" rx="3" fill="var(--color-xq)" opacity=".7"/><rect x="751" y="532" width="16" height="6" rx="2" fill="var(--scene-dark)"/><circle cx="718" cy="537" r="7" class="paper"/></g>
+            <path class="rain-streaks" d="M610 570l-7 13M650 569l-8 14M699 569l-7 14M742 570l-6 13M789 569l-8 14M837 570l-7 13M884 569l-8 14M932 570l-7 13"/>
+          </g>
+
+          <g aria-hidden="true">
+            <path class="daylight-wash" d="M620 568h115l-42-142h-48zM760 568h155l-48-142h-60z"/>
+            <ellipse class="lamp-pool lamp-main" cx="365" cy="478" rx="105" ry="78"/>
+            <ellipse class="lamp-pool lamp-hall" cx="500" cy="313" rx="205" ry="36"/>
+            <ellipse class="lamp-pool lamp-living" cx="748" cy="520" rx="120" ry="68"/>
+            <ellipse class="lamp-pool lamp-entry" cx="162" cy="470" rx="65" ry="58"/>
+            <rect class="ambient-tint" x="50" y="43" width="900" height="540"/>
+            <rect class="dim-room" x="50" y="43" width="180" height="180"/><rect class="dim-room" x="275" y="43" width="180" height="180"/><rect class="dim-room" x="500" y="43" width="225" height="180"/><rect class="dim-room" x="770" y="43" width="180" height="180"/><rect class="dim-room" x="50" y="268" width="900" height="90"/><rect class="dim-room" x="50" y="403" width="180" height="180"/><rect class="dim-room" x="590" y="403" width="360" height="180"/>
+            <path class="dim-door" d="M140 223h45v45h-45zM365 223h45v45h-45zM590 223h45v45h-45zM815 223h45v45h-45zM140 358h45v45h-45zM365 358h45v45h-45zM725 358h45v45h-45zM230 448h45v45h-45zM545 448h45v45h-45zM95 538h45v45H95z"/>
+          </g>
+
+          <g aria-label="三位角色">
+            <g class="character" aria-label="小晴正從走廊經過" transform="translate(520 319)">
+              <ellipse class="character-shadow" cx="0" cy="20" rx="20" ry="7"/><circle class="skin" cx="0" cy="-18" r="12"/><path class="hair" d="M-15-18q1-19 15-19 15 0 16 18L8-26 0-16l-7-12-8 10z"/><path class="xq-clothes" d="M-16-3q16-11 32 0l4 31h-40z"/><path d="M-13 4l-16 15M13 4l16 9" fill="none" stroke="var(--scene-dark)" stroke-width="6" stroke-linecap="round"/>
+            </g>
+            <g class="character focus-character" aria-label="阿哲在冰箱前看著布丁，事件焦點" transform="translate(343 478)">
+              <ellipse class="character-shadow" cx="0" cy="22" rx="23" ry="8"/><circle class="focus-mark" cx="0" cy="0" r="29"/><circle class="skin" cx="0" cy="-19" r="12"/><path class="hair" d="M-14-20v-13h28v15l-7-6-8 4-7-5-6 5z"/><path class="az-clothes" d="M-20-3q20-12 40 0l-3 34h-34z"/><path d="M-15 5l-15-11M15 5l-19-12" fill="none" stroke="var(--scene-dark)" stroke-width="7" stroke-linecap="round"/>
+              <g class="name-tag" transform="translate(-30 -70)"><rect width="60" height="24"/><text x="30" y="17" text-anchor="middle">阿哲</text></g>
+            </g>
+            <g class="character" aria-label="文文在客廳望向廚房" transform="translate(668 478)">
+              <ellipse class="character-shadow" cx="0" cy="22" rx="19" ry="7"/><circle class="skin" cx="0" cy="-18" r="12"/><path class="hair" d="M-14-20q1-18 14-18 13 1 15 18L8-8 2-28l-7 20-10-12z"/><path d="M13-22q14 12 9 31" fill="none" stroke="var(--scene-dark)" stroke-width="8" stroke-linecap="round"/><path class="ww-clothes" d="M-16-3q16-10 32 0l4 33h-40z"/><path d="M-12 5l-15-5M12 5l17-13" fill="none" stroke="var(--scene-dark)" stroke-width="6" stroke-linecap="round"/>
+            </g>
+          </g>
+          </g>
+        </svg>
+      </div>
+      <div class="scene-note"><p><strong>場景摘要</strong>　阿哲在唯一的冰箱前看見布丁；小晴從兩格寬走廊經過，文文從客廳望向廚房。焦點外的房間柔和退到背景。</p></div>
+    </section>
+
+    <aside class="summary" aria-labelledby="summary-title">
+      <header><h2 id="summary-title">角色摘要</h2><div class="character-tabs" role="tablist" aria-label="角色"><button type="button" role="tab" aria-selected="false">小晴</button><button type="button" role="tab" aria-selected="true">阿哲</button><button type="button" role="tab" aria-selected="false">文文</button></div></header>
+      <div class="summary-body">
+        <div class="summary-title"><h3>阿哲</h3><span>廚房</span></div>
+        <div class="current-action"><strong>停在冰箱前</strong><small>事件 #124・已提交</small></div>
+        <dl class="facts"><div><dt>看見</dt><dd>沒寫名字的布丁</dd></div><div><dt>附近</dt><dd>小晴正經過走廊</dd></div><div><dt>天氣</dt><dd>傍晚大雨</dd></div><div><dt>焦點</dt><dd>廚房・唯一主焦點</dd></div></dl>
+        <div class="event-paper"><strong>#124・公寓手記</strong>阿哲打開冰箱後停了一下。暖燈只留在廚房，雨窗與其他房間退到背景。</div>
+      </div>
+    </aside>
+  </main>
+</div>
+<script>
+(()=>{
+  const scene=document.querySelector('#scene');
+  const live=document.querySelector('#live');
+  const buttons=[...document.querySelectorAll('[data-light]')];
+  const labels={day:'白天',dusk:'傍晚',rain:'雨夜'};
+  buttons.forEach(button=>button.addEventListener('click',()=>{
+    const mode=button.dataset.light;
+    scene.classList.remove('day','dusk','rain');
+    scene.classList.add(mode);
+    scene.dataset.light=mode;
+    buttons.forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
+    live.hidden=false;
+    live.textContent='燈光已切換為'+labels[mode];
+  }));
+})();
+</script>
+</body>
+</html>
