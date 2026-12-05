@@ -65,6 +65,7 @@ import {
 
 import {
   GameDatabase,
+  type BudgetRequestVariant,
   type BudgetReservationRecord,
   type BudgetStatus,
   type StoredDecision,
@@ -104,6 +105,15 @@ interface BudgetPermitRequest {
   readonly price_table_version: string;
   readonly input_tokens_upper_bound: number;
   readonly max_output_tokens: number;
+  readonly request_variant: BudgetRequestVariant;
+  readonly retry_of_request_id: string | null;
+}
+
+interface BudgetLimitsRequest {
+  readonly schema_version: "cog.v1";
+  readonly max_calls: number;
+  readonly max_usd: number;
+  readonly max_tokens: number;
 }
 
 interface BudgetSettlementRequest {
@@ -126,6 +136,9 @@ const SERVER_MODEL = "claude-haiku-5-5";
 const ROUTINE_MAX_OUTPUT_TOKENS = 400;
 const KEY_MAX_OUTPUT_TOKENS = 1_500;
 const PROVIDER_PROMPT_OVERHEAD_BYTES = 4_096;
+const TRUNCATION_REPAIR =
+  "The previous output was cut off at the token limit and could not be parsed. " +
+  "Return only one complete JSON object matching the response format, keeping every text field short.";
 
 const PRICE_TABLES: Readonly<Record<string, Readonly<Record<string, {
   readonly input: number;
@@ -187,8 +200,12 @@ function validateBudgetPermit(value: unknown): BudgetPermitRequest {
     "price_table_version",
     "input_tokens_upper_bound",
     "max_output_tokens",
+    "request_variant",
+    "retry_of_request_id",
   ]);
   if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  const requestVariant = value["request_variant"] ?? "initial";
+  const retryOfRequestId = value["retry_of_request_id"] ?? null;
   if (value["schema_version"] !== "cog.v1" ||
       typeof value["decision_id"] !== "string" || !/^dec_[0-9a-z]{10,32}$/u.test(value["decision_id"]) ||
       typeof value["model"] !== "string" || value["model"].length < 1 || value["model"].length > 100 ||
@@ -196,11 +213,41 @@ function validateBudgetPermit(value: unknown): BudgetPermitRequest {
       !/^[a-z0-9][a-z0-9._-]{0,79}$/u.test(value["price_table_version"]) ||
       !finiteInteger(value["input_tokens_upper_bound"], 10_000_000) ||
       !finiteInteger(value["max_output_tokens"], 100_000) ||
-      value["max_output_tokens"] === 0) {
+      value["max_output_tokens"] === 0 ||
+      (requestVariant !== "initial" && requestVariant !== "truncation_retry") ||
+      (requestVariant === "initial" && retryOfRequestId !== null) ||
+      (requestVariant === "truncation_retry" &&
+        (typeof retryOfRequestId !== "string" ||
+          !/^[a-z0-9][a-z0-9._:-]{7,99}$/u.test(retryOfRequestId)))) {
     throw new AppError("SCHEMA_INVALID");
   }
   priceForModel(value["model"]);
-  return value as unknown as BudgetPermitRequest;
+  return {
+    schema_version: "cog.v1",
+    decision_id: value["decision_id"],
+    model: value["model"],
+    price_table_version: value["price_table_version"],
+    input_tokens_upper_bound: value["input_tokens_upper_bound"],
+    max_output_tokens: value["max_output_tokens"],
+    request_variant: requestVariant,
+    retry_of_request_id: retryOfRequestId,
+  } as BudgetPermitRequest;
+}
+
+function validateBudgetLimits(value: unknown): BudgetLimitsRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set(["schema_version", "max_calls", "max_usd", "max_tokens"]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  if (value["schema_version"] !== "cog.v1" ||
+      !finiteInteger(value["max_calls"], 10_000_000) ||
+      typeof value["max_usd"] !== "number" ||
+      !Number.isFinite(value["max_usd"]) ||
+      value["max_usd"] < 0 ||
+      value["max_usd"] > 1_000_000 ||
+      !finiteInteger(value["max_tokens"], 1_000_000_000)) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  return value as unknown as BudgetLimitsRequest;
 }
 
 function validateBudgetSettlement(value: unknown): BudgetSettlementRequest {
@@ -260,6 +307,8 @@ function priceForModel(model: string, priceTableVersion = SERVER_PRICE_TABLE_VER
 interface AuthoritativeBudgetRequest {
   readonly model: string;
   readonly priceTableVersion: string;
+  readonly requestVariant: BudgetRequestVariant;
+  readonly retryOfRequestId: string | null;
   readonly inputTokensUpperBound: number;
   readonly maxOutputTokens: number;
   readonly reservedUsdNanos: number;
@@ -267,22 +316,33 @@ interface AuthoritativeBudgetRequest {
   readonly price: ReturnType<typeof priceForModel>;
 }
 
-function authoritativeBudgetRequest(decision: StoredDecision): AuthoritativeBudgetRequest {
+function authoritativeBudgetRequest(
+  decision: StoredDecision,
+  requestVariant: BudgetRequestVariant,
+  retryOfRequestId: string | null,
+): AuthoritativeBudgetRequest {
   const model = SERVER_MODEL;
   const priceTableVersion = SERVER_PRICE_TABLE_VERSION;
   const price = priceForModel(model, priceTableVersion);
-  const maxOutputTokens = decision.reason === "thread_beat"
+  const initialMaxOutputTokens = decision.reason === "thread_beat"
     ? KEY_MAX_OUTPUT_TOKENS
     : ROUTINE_MAX_OUTPUT_TOKENS;
-  const inputTokensUpperBound = utf8Bytes(canonicalJson(
+  const initialInputTokensUpperBound = utf8Bytes(canonicalJson(
     decision.context as unknown as CanonicalJsonValue,
   )).length + PROVIDER_PROMPT_OVERHEAD_BYTES;
+  const maxOutputTokens = requestVariant === "truncation_retry"
+    ? initialMaxOutputTokens * 2
+    : initialMaxOutputTokens;
+  const inputTokensUpperBound = initialInputTokensUpperBound +
+    (requestVariant === "truncation_retry" ? utf8Bytes(TRUNCATION_REPAIR).length : 0);
   const maximumInputPrice = Math.max(price.input, price.cacheRead, price.cacheWrite);
   const reservedUsdNanos = inputTokensUpperBound * maximumInputPrice +
     maxOutputTokens * price.output;
   return {
     model,
     priceTableVersion,
+    requestVariant,
+    retryOfRequestId,
     inputTokensUpperBound,
     maxOutputTokens,
     reservedUsdNanos,
@@ -292,11 +352,15 @@ function authoritativeBudgetRequest(decision: StoredDecision): AuthoritativeBudg
 }
 
 function actualRequestCostNanos(request: BudgetSettlementRequest, reservation: BudgetReservationRecord): number {
-  const fallback = priceForModel(reservation.model, reservation.priceTableVersion);
-  return request.input_tokens * (reservation.inputPriceNanos || fallback.input) +
-    request.output_tokens * (reservation.outputPriceNanos || fallback.output) +
-    request.cache_read_input_tokens * (reservation.cacheReadPriceNanos || fallback.cacheRead) +
-    request.cache_write_input_tokens * (reservation.cacheWritePriceNanos || fallback.cacheWrite);
+  const hasPinnedRates = reservation.inputPriceNanos > 0 &&
+    reservation.outputPriceNanos > 0 &&
+    reservation.cacheReadPriceNanos > 0 &&
+    reservation.cacheWritePriceNanos > 0;
+  const fallback = hasPinnedRates ? null : priceForModel(reservation.model);
+  return request.input_tokens * (reservation.inputPriceNanos || fallback?.input || 0) +
+    request.output_tokens * (reservation.outputPriceNanos || fallback?.output || 0) +
+    request.cache_read_input_tokens * (reservation.cacheReadPriceNanos || fallback?.cacheRead || 0) +
+    request.cache_write_input_tokens * (reservation.cacheWritePriceNanos || fallback?.cacheWrite || 0);
 }
 
 function legacyUsageCostNanos(usage: UsageReport): number {
@@ -361,6 +425,8 @@ function permitResponse(
     authorization: {
       model: authorization.model,
       price_table_version: authorization.priceTableVersion,
+      request_variant: authorization.requestVariant,
+      retry_of_request_id: authorization.retryOfRequestId,
       input_tokens_upper_bound: authorization.inputTokensUpperBound,
       max_output_tokens: authorization.maxOutputTokens,
     },
@@ -386,6 +452,8 @@ function replayedPermitResponse(
     authorization: {
       model: record.model,
       price_table_version: record.priceTableVersion,
+      request_variant: record.requestVariant,
+      retry_of_request_id: record.retryOfRequestId,
       input_tokens_upper_bound: record.inputTokensUpperBound,
       max_output_tokens: record.maxOutputTokens,
     },
@@ -1167,6 +1235,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       maxTokens: maxBudgetTokens,
     },
     legacyUsageCostNanos,
+    (model) => priceForModel(model),
   );
   const clock = options.clock ?? { now: () => new Date() };
   const leaseSeconds = options.leaseSeconds ?? 120;
@@ -1570,7 +1639,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
-      if (decision.attemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
+      const failureAttemptsUsed = database.decisionFailureAttempts(run.runId, decision.decisionId);
+      if (failureAttemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
         // attemptsUsed is the server-side count of failed submissions; proposal.attempt is only a sanity bound.
         throw new AppError("ATTEMPTS_EXHAUSTED", {
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
@@ -1592,7 +1662,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
       }
       const applied = apply(run.state, proposal, new SeededRng(run.state.world.rng_state));
@@ -1606,7 +1676,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
       }
       const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, proposal.proposal_id);
@@ -1769,12 +1839,33 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       requests: database.budgetRequests(run.runId).map((entry) => ({
         request_id: entry.requestId,
         decision_id: entry.decisionId,
+        request_variant: entry.requestVariant,
+        retry_of_request_id: entry.retryOfRequestId,
         state: entry.state,
         reserved_usd: usd(entry.reservedUsdNanos),
         actual_usd: entry.actualUsdNanos === null ? null : usd(entry.actualUsdNanos),
       })),
     };
   });
+
+  app.put<{ Params: { runId: string } }>(
+    "/v1/runs/:runId/budget/limits",
+    async (request) => withRunLock(request.params.runId, () => {
+      const run = writableRun(request, request.params.runId);
+      const body = validateBudgetLimits(request.body);
+      const status = database.updateBudgetLimits(run.runId, {
+        maxCalls: body.max_calls,
+        maxUsdNanos: Math.round(body.max_usd * NANOS_PER_USD),
+        maxTokens: body.max_tokens,
+      });
+      if (status === undefined) throw new AppError("INTERNAL");
+      return {
+        schema_version: "cog.v1",
+        run_id: run.runId,
+        ...budgetResponse(status),
+      };
+    }),
+  );
 
   app.put<{ Params: { runId: string; requestId: string } }>(
     "/v1/runs/:runId/budget/requests/:requestId",
@@ -1797,13 +1888,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       if (!canActorDecideNow(run.state, decision.actorId) ||
-          isDecisionStale(run.state, staleCheckRecord(run.state, decision)) ||
-          decision.attemptsUsed >= decision.maxModelCalls) {
+          isDecisionStale(run.state, staleCheckRecord(run.state, decision))) {
         throw new AppError("DECISION_EXPIRED", {
           details: { run_id: run.runId, decision_id: decision.decisionId },
         });
       }
-      const authorization = authoritativeBudgetRequest(decision);
+      const authorization = authoritativeBudgetRequest(
+        decision,
+        body.request_variant,
+        body.retry_of_request_id,
+      );
       if (body.model !== authorization.model ||
           body.price_table_version !== authorization.priceTableVersion) {
         throw new AppError("VERSION_UNSUPPORTED", {
@@ -1820,6 +1914,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           decision_id: decision.decisionId,
           model: authorization.model,
           price_table_version: authorization.priceTableVersion,
+          request_variant: authorization.requestVariant,
+          retry_of_request_id: authorization.retryOfRequestId,
           input_tokens_upper_bound: authorization.inputTokensUpperBound,
           max_output_tokens: authorization.maxOutputTokens,
         }),
@@ -1833,6 +1929,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         outputPriceNanos: authorization.price.output,
         cacheReadPriceNanos: authorization.price.cacheRead,
         cacheWritePriceNanos: authorization.price.cacheWrite,
+        requestVariant: authorization.requestVariant,
+        retryOfRequestId: authorization.retryOfRequestId,
         createdAt: clock.now().toISOString(),
       }, decision.maxModelCalls, (status) => JSON.stringify(permitResponse(
         request.params.requestId,
@@ -1846,7 +1944,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       if (result.kind === "unavailable") {
-        if (result.reason === "decision_allowance") {
+        if (result.reason === "decision_allowance" || result.reason === "transport_retry") {
           throw new AppError("ATTEMPTS_EXHAUSTED", {
             details: { run_id: run.runId, decision_id: decision.decisionId },
           });
