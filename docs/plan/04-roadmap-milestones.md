@@ -76,6 +76,13 @@ M5 如遇永久停滯或同門連敗，回交資料或尋路責任人修正。�
 
 固定速度以 `G = 30 × 60 × 速度` 計。M8 若採 20 分鐘 1× 加 10 分鐘 4×，同一假設下 `G = 3,600`，約 99 次、每分鐘 3.30 次、US$0.0406。若玩家調到每分鐘 6 次，4× 的名義均速 6.60 已高於限速。實測改用局末與局初的 `sim_tick` 差，並記錄實際 POST 數。若關鍵思考占已送戲劇請求比例為 `q`，P0 參考費用為 `C戲劇 × [(1−q) × 0.00041 + q × 0.00066]` 美元。原型沿用 Haiku 5.5，只有關鍵時刻開思考。共用世界／輸出規則在個人設定之前，512 token 是 Haiku 前綴門檻。M8 對每通的輸入、快取寫／讀、輸出分別乘該版每百萬 token 單價，加總再除以 1,000,000。缺用量就標未知。樣本均價只用來估費，送件預扣仍採該筆最高可能成本。[docs/p0/results.md〈結果〉](../p0/results.md#L5) · [供應商工單 §1、§3–4](../dev/briefs/provider-anthropic.md#L14) · [packages/provider-anthropic/src/usage.ts](../../packages/provider-anthropic/src/usage.ts#L19)
 
+**M7 之前的 `cog.v1` 契約修訂（2026-12-05 主持人裁決，三位顧問一致）。** 與 M6 同期、在 M7 驗收前做一次，照 [02](./02-spec-revision.md) 的修訂清單寫說明並同步 `validate.py`：
+1. **拆 `content_version`**：場景、角色、規則各自標版本；舊存檔照原版本載入與回放。M7 逐個 `state_version` 比對舊局的 `state_hash`。
+2. **建局可選帶 `starts`**：指定每名角色的起始房間。房間不存在、指派局外角色、一人兩房、兩人同一間臥室都拒絕。M7 用建局 API 驗；選房介面留到 M9 匯入器再驗。
+3. **`state_version` 改為每 tick 遞增**（M6-E 第一項）：修分段推進的版本分岔，需版本標記區分新舊存檔，過期判斷改看讀取集版本而非全域版號。見 [docs/p2/state-version-note.md](../p2/state-version-note.md)。
+
+M9 匯入的另兩題已定：底線只由作者寫，口吻的 GPT 擬稿標「推論」且作者按「採用」才寫入；M9 先做本機讀 OC Studio 匯出 zip，「匯出到觀察屋」按鈕之後再做。[M9 顧問共識](../m9/consensus.md)
+
 ## M7　驗收整合候選，決定能否保留 20×12
 
 **依賴與交付。** M5 與 M6 都交件後，Claude 指定同一個候選提交、seed、地圖、引擎、規則與提示模板版本。QA 接管 `tests/acceptance/`，彙整 M2–M6 的套件測試、實裝畫面和盲測原始答卷。Claude 重跑型別、單元、契約與完整 Playwright。QA 對 `87c5eda` 的第一輪核讀為 6 項有直接斷言、#6 與 #8 僅部分覆蓋、#7 與 #10 尚缺評測成果。下表是本次候選**要取得**的證據。此關由 Claude、QA 與觀眾完成，免如願金鑰。[QA〈規格 §12 的十項驗收〉](./05-verification-and-risks.md) · [規格 §12](../character-observation-game-spec.md#L677) · [開發流程 §4](../dev/workflow.md#L41)
