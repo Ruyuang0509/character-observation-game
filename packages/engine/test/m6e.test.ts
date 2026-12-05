@@ -894,6 +894,8 @@ describe("M6-E nod and deterministic stepping", () => {
       expect(path.world.rng_state).toBe(whole.world.rng_state);
       expect(path.runtime.entertainmentTolerance)
         .toEqual(whole.runtime.entertainmentTolerance);
+      expect(path.runtime.planCompleteChains)
+        .toEqual(whole.runtime.planCompleteChains);
       expect(path.pendingDecisions).toEqual(whole.pendingDecisions);
       expect(reservationAndHolderSnapshot(path))
         .toEqual(reservationAndHolderSnapshot(whole));
@@ -928,6 +930,7 @@ describe("M6-E nod and deterministic stepping", () => {
     expect(worldHash(single.world)).toBe(worldHash(whole.world));
     expect(single.world.rng_state).toBe(whole.world.rng_state);
     expect(single.pendingDecisions).toEqual(whole.pendingDecisions);
+    expect(single.runtime.planCompleteChains).toEqual(whole.runtime.planCompleteChains);
     expect(reservationAndHolderSnapshot(single)).toEqual(reservationAndHolderSnapshot(whole));
   });
 });

@@ -99,6 +99,7 @@ export function createEngineState(options: CreateStateOptions): EngineState {
       // uses a model-decision cooldown.
       lastModelDecisionTick: {},
       entertainmentTolerance: {},
+      planCompleteChains: {},
       awaitingReply: {},
     },
   };

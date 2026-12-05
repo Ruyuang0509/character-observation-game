@@ -63,6 +63,18 @@ export {
   pathToRange,
   type GridMap,
 } from "./pathfinding.js";
+export {
+  PLAN_COMPLETE_CHAIN_LIMIT,
+  isReplyDeadlineSource,
+  planCompleteChainFor,
+  planCompletePendingAllowed,
+  planCompleteSlotAvailable,
+  rebuildPlanCompleteChains,
+  replayPlanCompleteChains,
+  runtimeWithCommittedPlanComplete,
+  runtimeWithPlanCompleteReset,
+  type PlanCompleteChainReplay,
+} from "./plan-chain.js";
 export { SeededRng } from "./rng.js";
 export {
   selectRoutine,
@@ -114,6 +126,8 @@ export type {
   EntertainmentToleranceState,
   InFlightAction,
   ItemRuntime,
+  PlanCompleteChainEntry,
+  PlanCompleteChainState,
   RejectedResult,
   RuleViolation,
 } from "./types.js";

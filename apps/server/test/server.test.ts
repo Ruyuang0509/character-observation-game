@@ -1438,7 +1438,7 @@ describe("Milestone 3 HTTP API", () => {
       quietClaim.body.run_lock_epoch,
     );
     const quietExport = await client.json<SaveSnapshot>("/v1/saves/" + quietSave.body.save_id + "/export");
-    expect(quietExport.body.versions.ruleset_version).toBe("rs_m6.1");
+    expect(quietExport.body.versions.ruleset_version).toBe("rs_m6.2");
     const quietImport = await client.post<{ run_id: string }>("/v1/saves/import", quietExport.body);
     expect(quietImport.response.status).toBe(201);
     expect(storedState(app, quietImport.body.run_id).pendingDecisions).toEqual([]);
@@ -1572,6 +1572,161 @@ describe("Milestone 3 HTTP API", () => {
     const planImport = await client.post<{ run_id: string }>("/v1/saves/import", planExport.body);
     expect(planImport.response.status).toBe(201);
     expect(storedState(app, planImport.body.run_id).pendingDecisions).toEqual(planQueue);
+  });
+
+  it("caps plan_complete after two committed model actions across load and portable import", async () => {
+    const { app, client } = await startServer();
+    const actorId = "chr_xiaoqing";
+    const created = await createRun(client, "wld_plan_chain_restore");
+
+    const finishCurrentAction = async (runId: string, epoch: number): Promise<void> => {
+      const startedEventId = storedState(app, runId).world.characters.find((actor) =>
+        actor.character_id === actorId)?.current_action?.started_event_id;
+      expect(startedEventId).toBeDefined();
+      for (let tick = 0; tick < 30; tick += 1) {
+        const progressed = await client.post(
+          "/v1/runs/" + runId + "/advance",
+          { schema_version: "cog.v1", max_ticks: 1 },
+          epoch,
+        );
+        expect(progressed.response.status).toBe(200);
+        const current = storedState(app, runId).world.characters.find((actor) =>
+          actor.character_id === actorId)?.current_action?.started_event_id;
+        if (current !== startedEventId) return;
+      }
+      throw new Error("Model action did not finish within 30 ticks.");
+    };
+
+    const starter = await decision(client, created.runId, created.epoch, actorId);
+    expect((await submit(
+      client,
+      created.runId,
+      created.epoch,
+      starter,
+      proposal(starter, "prp_chainstarter01", { ...waitOutput(1), intent: "開始這段安排" }),
+    )).response.status).toBe(200);
+    await finishCurrentAction(created.runId, created.epoch);
+
+    const firstContinuation = await decision(client, created.runId, created.epoch, actorId);
+    expect(firstContinuation.trigger.reason).toBe("plan_complete");
+    expect((await submit(
+      client,
+      created.runId,
+      created.epoch,
+      firstContinuation,
+      proposal(firstContinuation, "prp_chaincontinue1", { ...waitOutput(1), intent: "再繼續一次" }),
+    )).response.status).toBe(200);
+    await finishCurrentAction(created.runId, created.epoch);
+
+    const beforeSave = storedState(app, created.runId);
+    expect(beforeSave.runtime.planCompleteChains?.[actorId]).toMatchObject({
+      count: 1,
+      deadlineUsed: false,
+    });
+    const expectedPending = beforeSave.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete");
+    expect(expectedPending).toBeDefined();
+
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + created.runId + "/saves",
+      { label: "mid plan chain" },
+      created.epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(exported.body.versions.ruleset_version).toBe("rs_m6.2");
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      created.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const loadedState = storedState(app, created.runId);
+    expect(loadedState.runtime.planCompleteChains?.[actorId]).toEqual(
+      beforeSave.runtime.planCompleteChains?.[actorId],
+    );
+    expect(loadedState.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete")).toEqual(expectedPending);
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    const importedClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    expect(importedClaim.response.status).toBe(200);
+    const importedState = storedState(app, imported.body.run_id);
+    expect(importedState.runtime.planCompleteChains?.[actorId]).toEqual(
+      beforeSave.runtime.planCompleteChains?.[actorId],
+    );
+    expect(importedState.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete")).toEqual(expectedPending);
+
+    const resolveLastContinuation = async (
+      runId: string,
+      epoch: number,
+      proposalId: string,
+    ): Promise<CommittedEvent[]> => {
+      const queued = storedState(app, runId).pendingDecisions.find((pending) =>
+        pending.actor_id === actorId && pending.reason === "plan_complete");
+      if (queued !== undefined && queued.not_before_tick > storedState(app, runId).world.sim_tick) {
+        const madeDue = await client.post(
+          "/v1/runs/" + runId + "/advance",
+          { schema_version: "cog.v1", max_ticks: queued.not_before_tick - storedState(app, runId).world.sim_tick },
+          epoch,
+        );
+        expect(madeDue.response.status).toBe(200);
+      }
+      const baseEventCount = storedState(app, runId).events.length;
+      const context = await decision(client, runId, epoch, actorId);
+      expect(context.trigger).toEqual({
+        reason: expectedPending?.reason,
+        source_event_id: expectedPending?.source_event_id,
+      });
+      expect((await submit(
+        client,
+        runId,
+        epoch,
+        context,
+        proposal(context, proposalId, { ...waitOutput(1), intent: "第二次也是最後一次" }),
+      )).response.status).toBe(200);
+      await finishCurrentAction(runId, epoch);
+      const completed = storedState(app, runId);
+      expect(completed.runtime.planCompleteChains?.[actorId]).toMatchObject({ count: 2 });
+      expect(completed.pendingDecisions.some((pending) =>
+        pending.actor_id === actorId && pending.reason === "plan_complete")).toBe(false);
+      const noThirdLease = await client.post<DecisionContext>(
+        "/v1/runs/" + runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        epoch,
+      );
+      expect(noThirdLease.response.status).toBe(204);
+      return completed.events.slice(baseEventCount);
+    };
+
+    const loadedEvents = await resolveLastContinuation(
+      created.runId,
+      created.epoch,
+      "prp_chainloaded001",
+    );
+    const importedEvents = await resolveLastContinuation(
+      imported.body.run_id,
+      importedClaim.body.run_lock_epoch,
+      "prp_chainimport01",
+    );
+    const normalized = (events: readonly CommittedEvent[]) => events.map((event) => ({
+      event_id: event.event_id,
+      tick: event.tick,
+      type: event.type,
+      actor_id: event.actor_id,
+      payload: event.payload,
+      source: event.source,
+      cause_event_ids: event.cause_event_ids,
+      perceived_by: event.perceived_by,
+      log_text: event.log_text,
+    }));
+    expect(normalized(importedEvents)).toEqual(normalized(loadedEvents));
   });
 
   it("keeps a lost portable claim lost and restores mid-reroute progress under the saved ruleset", async () => {
@@ -1714,7 +1869,7 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(save.response.status).toBe(201);
     const exported = await client.json<SaveSnapshot>("/v1/saves/" + save.body.save_id + "/export");
-    expect(exported.body.versions.ruleset_version).toBe("rs_m6.1");
+    expect(exported.body.versions.ruleset_version).toBe("rs_m6.2");
     const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
     expect(imported.response.status).toBe(201);
     const restored = storedState(app, imported.body.run_id);

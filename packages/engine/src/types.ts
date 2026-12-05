@@ -79,6 +79,17 @@ export type EntertainmentToleranceState = Readonly<Record<
   Readonly<Record<string, EntertainmentToleranceEntry>>
 >>;
 
+export interface PlanCompleteChainEntry {
+  /** Committed model actions whose trigger was plan_complete in this chain. */
+  readonly count: number;
+  /** A reply deadline already supplied this chain's one closing decision. */
+  readonly deadlineUsed: boolean;
+  /** Highest committed source-event sequence that reset this character. */
+  readonly lastResetEventSeq: number;
+}
+
+export type PlanCompleteChainState = Readonly<Record<string, PlanCompleteChainEntry>>;
+
 export interface EngineRuntime {
   readonly decisions: Readonly<Record<string, DecisionRecord>>;
   readonly inFlight: Readonly<Record<string, InFlightAction>>;
@@ -86,6 +97,8 @@ export interface EngineRuntime {
   readonly factTexts: Readonly<Record<string, string>>;
   readonly lastModelDecisionTick: Readonly<Record<string, number>>;
   readonly entertainmentTolerance?: EntertainmentToleranceState;
+  /** Per-character guard against self-perpetuating plan_complete decisions. */
+  readonly planCompleteChains?: PlanCompleteChainState;
   /**
    * Speakers waiting for an answer after a talk_to. Absent in older saves.
    * While waiting they start no routine and get no plan_complete decision,

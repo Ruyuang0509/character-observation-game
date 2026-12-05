@@ -30,6 +30,7 @@ import {
   tileReservationOwner,
 } from "./movement.js";
 import { findPath } from "./pathfinding.js";
+import { planCompleteChainFor, planCompleteSlotAvailable } from "./plan-chain.js";
 import {
   addPending,
   beginBatch,
@@ -492,7 +493,8 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   const action = draft.runtime.inFlight[actorId];
   if (character === undefined || character.current_action === null || action === undefined) return null;
   const output = action.output;
-  const hadIntent = character.short_term_intent !== null;
+  const hadIntent = character.short_term_intent?.set_by_event_id ===
+    character.current_action.started_event_id;
   const perceivedBy = charactersInLocation(draft, character.location_id);
   let extraCause: string[] = [];
   let entertainmentKind: EntertainmentKind | null = null;
@@ -644,18 +646,25 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   clearAction(draft, actorId);
   const spokeToSomeone = output.action_type === "talk_to" &&
     perceivedBy.some((id) => id !== actorId);
-  if (spokeToSomeone) {
+  const continuationAvailable = planCompleteSlotAvailable(draft, actorId);
+  if (spokeToSomeone && continuationAvailable) {
     // Finishing a line is not finishing the plan: the speaker now waits for the
     // answer instead of racing the addressee for the next line (spec 5.2).
     setAwaitingReply(draft, actorId, completion.event_id);
   } else if (hadIntent) {
     replaceCharacter(draft, actorId, (entry) => ({ ...entry, short_term_intent: null }));
-    addPending(draft, {
-      actor_id: actorId,
-      reason: "plan_complete",
-      source_event_id: completion.event_id,
-      not_before_tick: draft.world.sim_tick,
-    });
+    if (continuationAvailable) {
+      addPending(draft, {
+        actor_id: actorId,
+        reason: "plan_complete",
+        source_event_id: completion.event_id,
+        // Pace the final available continuation by one minute. The pending
+        // cause still blocks routines, while a same-tick recursive lease is
+        // avoided after a chain is already under way.
+        not_before_tick: draft.world.sim_tick +
+          (planCompleteChainFor(draft, actorId).count > 0 ? 1 : 0),
+      });
+    }
   }
   return completion;
 }
@@ -1056,18 +1065,25 @@ export function advance(
       const awaiting = draft.runtime.awaitingReply?.[character.character_id];
       if (awaiting !== undefined) {
         if (draft.world.sim_tick < awaiting.untilTick) continue;
-        // Nobody answered: let the speaker decide again (say more, or move on).
+        // Nobody answered. A deadline may consume one remaining slot, but it
+        // never reopens a capped or previously deadline-closed chain.
         clearAwaitingReply(draft, character.character_id);
-        if (character.short_term_intent !== null) {
+        const sourceCompletion = draft.events.find((event) =>
+          event.event_id === awaiting.sourceEventId && event.type === "action_completed");
+        if (character.short_term_intent !== null && sourceCompletion?.cause_event_ids.some(
+          (eventId) => eventId === character.short_term_intent?.set_by_event_id,
+        ) === true) {
           replaceCharacter(draft, character.character_id, (entry) => ({ ...entry, short_term_intent: null }));
         }
-        addPending(draft, {
-          actor_id: character.character_id,
-          reason: "plan_complete",
-          source_event_id: awaiting.sourceEventId,
-          not_before_tick: draft.world.sim_tick,
-        });
-        continue;
+        if (planCompleteSlotAvailable(draft, character.character_id)) {
+          addPending(draft, {
+            actor_id: character.character_id,
+            reason: "plan_complete",
+            source_event_id: awaiting.sourceEventId,
+            not_before_tick: draft.world.sim_tick,
+          });
+          continue;
+        }
       }
       // A waiting co-witness is below reply deadlines and urgent needs in the
       // behaviour tree. It may hold only otherwise-scheduled routine work.

@@ -103,7 +103,11 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   const handled4xxResponses = new Map<string, number>();
   const responseInspections: Array<Promise<void>> = [];
   // decision_id -> the trigger the server recorded when it issued the lease.
-  const leaseTriggers = new Map<string, { reason: string; sourceEventId: string | null }>();
+  const leaseTriggers = new Map<string, {
+    actorId: string;
+    reason: string;
+    sourceEventId: string | null;
+  }>();
   // One entry per proposal POST, i.e. per provider request whose output reached the server.
   const proposalDecisionIds: string[] = [];
 
@@ -139,6 +143,7 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
           if (!isRecord(body) || typeof body["decision_id"] !== "string") return;
           const trigger = isRecord(body["trigger"]) ? body["trigger"] : null;
           leaseTriggers.set(body["decision_id"], {
+            actorId: typeof body["actor_id"] === "string" ? body["actor_id"] : "(unknown)",
             reason: typeof trigger?.["reason"] === "string" ? trigger["reason"] : "(none)",
             sourceEventId: typeof trigger?.["source_event_id"] === "string" ? trigger["source_event_id"] : null,
           });
@@ -231,8 +236,10 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   await Promise.all(responseInspections);
   const committedIds = new Set(events.map((event) => event.event_id));
   const byReason = new Map<string, number>();
+  const planCompleteBySource = new Map<string, number>();
   let dramaticWithCommittedSource = 0;
   let unattributed = 0;
+  const eventsById = new Map(events.map((event) => [event.event_id, event]));
   for (const decisionId of proposalDecisionIds) {
     const trigger = leaseTriggers.get(decisionId);
     if (trigger === undefined) {
@@ -243,9 +250,44 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
     const key = `${trigger.reason}${committedSource ? "" : "（來源未提交）"}`;
     byReason.set(key, (byReason.get(key) ?? 0) + 1);
     if (DRAMATIC_REASONS.has(trigger.reason) && committedSource) dramaticWithCommittedSource += 1;
+    if (trigger.reason === "plan_complete") {
+      const source = trigger.sourceEventId === null ? undefined : eventsById.get(trigger.sourceEventId);
+      const sourceKind = source?.type === "action_completed" && source.payload["action_type"] === "talk_to"
+        ? "候答逾時"
+        : source?.type === "action_completed" && source.payload["plan_completed"] === true
+          ? "完成本次打算"
+          : "無法分類";
+      planCompleteBySource.set(sourceKind, (planCompleteBySource.get(sourceKind) ?? 0) + 1);
+    }
   }
   const reasonCounts = Object.fromEntries([...byReason.entries()].sort(([left], [right]) => left.localeCompare(right)));
   console.info(`[驗收 1] 提案 ${proposalDecisionIds.length} 筆（供應商請求 ${providerCalls} 次），依租約起因：${JSON.stringify(reasonCounts)}，無法對應租約 ${unattributed} 筆`);
+  console.info(`[驗收 1] plan_complete 依來源：${JSON.stringify(Object.fromEntries(
+    [...planCompleteBySource.entries()].sort(([left], [right]) => left.localeCompare(right)),
+  ))}`);
+  const currentPlanChain = new Map<string, number>();
+  const longestPlanChain = new Map<string, number>();
+  const countedDecisions = new Set<string>();
+  for (const decisionId of proposalDecisionIds) {
+    if (countedDecisions.has(decisionId)) continue;
+    countedDecisions.add(decisionId);
+    const trigger = leaseTriggers.get(decisionId);
+    if (trigger === undefined || trigger.actorId === "(unknown)") continue;
+    if (["addressed", "interrupted", "perceived_event", "thread_beat"].includes(trigger.reason)) {
+      currentPlanChain.set(trigger.actorId, 0);
+      continue;
+    }
+    if (trigger.reason !== "plan_complete") continue;
+    const next = (currentPlanChain.get(trigger.actorId) ?? 0) + 1;
+    currentPlanChain.set(trigger.actorId, next);
+    longestPlanChain.set(trigger.actorId, Math.max(longestPlanChain.get(trigger.actorId) ?? 0, next));
+  }
+  console.info(`[驗收 1] 每位角色最長 plan_complete 鏈：${JSON.stringify(Object.fromEntries(
+    [...longestPlanChain.entries()].sort(([left], [right]) => left.localeCompare(right)),
+  ))}`);
+  const advancedGameHours = (progressed.sim_tick - initial.sim_tick) / 60;
+  const requestsPerGameHour = advancedGameHours === 0 ? 0 : providerCalls / advancedGameHours;
+  console.info(`[驗收 1] 每遊戲小時模型請求：${requestsPerGameHour.toFixed(2)}`);
   console.info(`[驗收 1] 有已提交來源事件的戲劇起因請求：${dramaticWithCommittedSource}`);
   expect(dramaticWithCommittedSource).toBeGreaterThanOrEqual(MIN_DRAMATIC_REQUESTS);
 

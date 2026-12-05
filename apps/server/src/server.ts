@@ -51,8 +51,10 @@ import {
   linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
+  planCompletePendingAllowed,
   readyPendingDecisions,
   rebuildEntertainmentTolerance,
+  replayPlanCompleteChains,
   sha256,
   stateHash,
   utf8Bytes,
@@ -61,6 +63,7 @@ import {
   type DecisionRecord,
   type EngineState,
   type InFlightAction,
+  type PlanCompleteChainReplay,
 } from "@cog/engine";
 
 import {
@@ -584,7 +587,10 @@ function normalizedDramaticPending(
   const seen = new Set<string>();
   const pending: PendingDecision[] = [];
   const legal = candidates
-    .filter((candidate) => isDramaticPendingDecision(candidate) && hasCommittedSource(state, candidate))
+    .filter((candidate) =>
+      isDramaticPendingDecision(candidate) &&
+      hasCommittedSource(state, candidate) &&
+      planCompletePendingAllowed(state, candidate))
     .sort((left, right) =>
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
       left.not_before_tick - right.not_before_tick ||
@@ -725,7 +731,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     label,
     versions: {
       engine_version: "0.1.0",
-      ruleset_version: "rs_m6.1",
+      ruleset_version: "rs_m6.2",
       content_version: run.state.worldConfig.content_version,
       prompt_template_version: "pt_char_action.1",
       log_template_version: "lt_zh_tw.1",
@@ -928,6 +934,7 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
 
 function rebuiltReplyWaits(
   snapshot: SaveSnapshot,
+  planReplay: PlanCompleteChainReplay,
 ): { readonly awaitingReply: NonNullable<EngineState["runtime"]["awaitingReply"]>; readonly due: PendingDecision[] } {
   const awaiting: Record<string, { untilTick: number; sourceEventId: string }> = {};
   for (const event of [...snapshot.events].sort((left, right) => left.seq - right.seq)) {
@@ -940,7 +947,8 @@ function rebuiltReplyWaits(
     }
     if (event.type === "action_completed" && event.actor_id !== null &&
         event.payload["action_type"] === "talk_to" &&
-        event.perceived_by.some((actorId) => actorId !== event.actor_id)) {
+        event.perceived_by.some((actorId) => actorId !== event.actor_id) &&
+        planReplay.continuationAllowedEventIds.has(event.event_id)) {
       awaiting[event.actor_id] = { untilTick: event.tick + 8, sourceEventId: event.event_id };
     }
   }
@@ -972,7 +980,11 @@ function eventActionIsInterruptible(snapshot: SaveSnapshot, event: CommittedEven
     ?.interruptible ?? true;
 }
 
-function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): PendingDecision[] {
+function rebuiltPendingFromEvents(
+  snapshot: SaveSnapshot,
+  state: EngineState,
+  planReplay: PlanCompleteChainReplay,
+): PendingDecision[] {
   const queue: PendingDecision[] = [];
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
@@ -1055,12 +1067,15 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
       busy.delete(event.actor_id);
       const spokeToSomeone = event.payload["action_type"] === "talk_to" &&
         event.perceived_by.some((actorId) => actorId !== event.actor_id);
-      if (event.payload["plan_completed"] === true && !spokeToSomeone) {
+      if (event.payload["plan_completed"] === true &&
+          !spokeToSomeone &&
+          planReplay.continuationAllowedEventIds.has(event.event_id)) {
         add({
           actor_id: event.actor_id,
           reason: "plan_complete",
           source_event_id: event.event_id,
-          not_before_tick: event.tick,
+          not_before_tick: event.tick +
+            (planReplay.deferredContinuationEventIds.has(event.event_id) ? 1 : 0),
         });
       }
     }
@@ -1138,6 +1153,7 @@ interface PortableRestoreRules {
 
 function portableRestoreRules(version: string): PortableRestoreRules {
   switch (version) {
+    case "rs_m6.2":
     case "rs_m6.1":
     case "rs_core.1": // Read compatibility for saves written before M6 got its own identifier.
       return { restoreInFlight: restoredInFlight, rebuildPending: rebuiltPendingFromEvents };
@@ -1164,6 +1180,7 @@ function stateFromSnapshot(
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
+  const planReplay = replayPlanCompleteChains(events, snapshot.state.threads);
   const lastModelDecisionTick = Object.fromEntries(snapshot.profiles.flatMap((profile) => {
     const modelTicks = events
       .filter((event) => event.actor_id === profile.character_id && event.source === "model")
@@ -1186,7 +1203,7 @@ function stateFromSnapshot(
     ];
   }));
   const replyWaits = privateState === undefined
-    ? rebuiltReplyWaits(snapshot)
+    ? rebuiltReplyWaits(snapshot, planReplay)
     : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
   const restored: EngineState = {
     worldConfig: snapshot.world_config,
@@ -1204,11 +1221,14 @@ function stateFromSnapshot(
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
       entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
         rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      // Private saves persist the cache, but both same-run load and portable
+      // import deliberately verify it from committed action causes in order.
+      planCompleteChains: planReplay.state,
       awaitingReply: replyWaits.awaitingReply,
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored), ...replyWaits.due]
+    ? [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),

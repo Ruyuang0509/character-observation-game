@@ -8,6 +8,10 @@ import type {
 } from "@cog/contracts";
 
 import { nextEventChainHash, type CanonicalJsonValue } from "./hash.js";
+import {
+  planCompletePendingAllowed,
+  runtimeWithPlanCompleteReset,
+} from "./plan-chain.js";
 import { cloneState, profileName, stateHash } from "./state.js";
 import type { EngineState } from "./types.js";
 
@@ -82,6 +86,8 @@ export function replaceCharacter(
 }
 
 export function addPending(draft: MutableEngineState, pending: PendingDecision): void {
+  draft.runtime = runtimeWithPlanCompleteReset(draft, pending);
+  if (!planCompletePendingAllowed(draft, pending)) return;
   const priorities: Record<PendingDecision["reason"], number> = {
     addressed: 7,
     interrupted: 6,
