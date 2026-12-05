@@ -38,4 +38,42 @@ describe("ApiClient usage reporting", () => {
       cache_write_input_tokens: 10,
     });
   });
+
+  it("接管後才讀取摘要，因此會包含舊分頁在 claim 前送達的最後用量", async () => {
+    let calls = 1;
+    const requestOrder: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requestOrder.push(url);
+      if (url.endsWith("/claim")) {
+        // Simulate the old owner reporting once more immediately before the lock changes hands.
+        calls = 2;
+        return Response.json({ run_lock_epoch: 8 });
+      }
+      return Response.json({
+        schema_version: "cog.v1",
+        run_id: "run_takeover",
+        state_version: 3,
+        sim_tick: 1080,
+        state_hash: `sha256:${"0".repeat(64)}`,
+        event_count: 0,
+        state: {},
+        usage: {
+          schema_version: "cog.v1",
+          calls,
+          input_tokens: 120,
+          output_tokens: 30,
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const summary = await new ApiClient().attach("run_takeover");
+
+    expect(requestOrder).toEqual([
+      "/v1/runs/run_takeover/claim",
+      "/v1/runs/run_takeover",
+    ]);
+    expect(summary.usage.calls).toBe(2);
+  });
 });

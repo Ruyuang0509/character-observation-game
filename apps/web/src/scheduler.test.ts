@@ -12,6 +12,7 @@ import type {
 import { createBuiltInSample, issueDecision } from "@cog/engine";
 
 import { HttpError, type SchedulerBackend } from "./api.js";
+import { ActiveProvider } from "./active-provider.js";
 import { BudgetGuard } from "./budget-guard.js";
 import { MockProvider } from "./mock-provider.js";
 import type {
@@ -602,6 +603,56 @@ describe("SimulationScheduler 錯誤處理", () => {
     for (let index = 0; index < 20; index += 1) await runOnce(scheduler);
     expect(backend.abandons).toHaveLength(7);
     expect(scheduler.stopState?.reason).toBe("circuit_breaker");
+    scheduler.stop();
+  });
+
+  it("用量未能同步時在下一次供應商請求前停止", async () => {
+    const backend = new FakeBackend();
+    const provider = new MockProvider("normal");
+    let syncChecks = 0;
+    const scheduler = new SimulationScheduler(backend, provider, {
+      beforeProviderRequest: () => {
+        syncChecks += 1;
+        return syncChecks === 1;
+      },
+    }, { intervalMs: 60_000 });
+
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+
+    expect(provider.requestCount).toBe(1);
+    expect(scheduler.stopState).toMatchObject({ kind: "stopped", reason: "usage_sync" });
+    scheduler.stop();
+  });
+
+  it("請求途中切換供應商仍使用送出當下的 provider 與 model", async () => {
+    let releaseRequest = (): void => undefined;
+    let markStarted = (): void => undefined;
+    const requestGate = new Promise<void>((resolve) => { releaseRequest = resolve; });
+    const requestStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+    const normal = new MockProvider("normal");
+    const anthropic: ProposalProvider = {
+      id: "anthropic",
+      async request(context, repair) {
+        markStarted();
+        await requestGate;
+        return await normal.request(context, repair);
+      },
+    };
+    const activeProvider = new ActiveProvider(anthropic);
+    const backend = new FakeBackend();
+    const scheduler = new SimulationScheduler(backend, activeProvider, {}, { intervalMs: 60_000 });
+
+    const running = runOnce(scheduler);
+    await requestStarted;
+    activeProvider.select(new MockProvider("normal"));
+    releaseRequest();
+    await running;
+
+    expect(backend.proposals[0]?.client_meta).toMatchObject({
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+    });
     scheduler.stop();
   });
 });

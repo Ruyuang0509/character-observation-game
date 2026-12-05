@@ -34,6 +34,7 @@ export interface SchedulerCallbacks {
   readonly onPauseChange?: (paused: boolean) => void;
   readonly onStopChange?: (stop: SchedulerStopState | null) => void;
   readonly onBudgetChange?: (usage: BudgetUsage) => void;
+  readonly beforeProviderRequest?: () => boolean | Promise<boolean>;
 }
 
 export interface SchedulerOptions {
@@ -48,6 +49,7 @@ export type SchedulerStopReason =
   | "timeout"
   | "refusal"
   | "circuit_breaker"
+  | "usage_sync"
   | `budget_${BudgetDimension}`;
 
 export interface SchedulerStopState {
@@ -59,6 +61,12 @@ export interface SchedulerStopState {
 interface QueuedDecision {
   readonly pending: PendingDecision;
   readonly order: number;
+}
+
+interface ProviderDispatchResult {
+  readonly result: ProviderResult;
+  readonly provider: ActionProposal["client_meta"]["provider"];
+  readonly model: string;
 }
 
 function proposalId(): string {
@@ -78,6 +86,10 @@ function proposalProviderId(id: string): ActionProposal["client_meta"]["provider
   return id === "anthropic" || id === "openrouter" || id === "openai" || id === "gemini"
     ? id
     : "mock";
+}
+
+function proposalModel(id: string): string {
+  return id === "anthropic" ? "claude-haiku-5-5" : "mock-deterministic-1";
 }
 
 const REPAIR_CODES = new Set<ErrorResponse["error"]["code"]>([
@@ -200,6 +212,14 @@ export class SimulationScheduler {
     this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
   }
 
+  stopForUsageSyncFailure(): void {
+    this.setProviderStop(
+      "stopped",
+      "usage_sync",
+      "用量無法同步，已停止供應商請求。請確認連線後手動解除。",
+    );
+  }
+
   clearStop(): void {
     this.budgetGuard.clearStop();
     if (this.budgetGuard.stopReason !== null) {
@@ -312,13 +332,14 @@ export class SimulationScheduler {
         }
         return;
       }
-      const providerResult = await this.requestProviderWithRecovery(context, repair);
-      if (providerResult === null) {
+      const dispatch = await this.requestProviderWithRecovery(context, repair);
+      if (dispatch === null) {
         if (this.stopState?.reason.startsWith("budget_") === true) {
           await this.abandonFresh(pending, "budget", modelCalls);
         }
         return;
       }
+      const providerResult = dispatch.result;
       if (providerResult.kind === "provider_error") {
         if (providerResult.category === "auth" || providerResult.category === "quota") {
           this.setProviderStop(
@@ -378,8 +399,8 @@ export class SimulationScheduler {
         ...(lastProposalId === undefined ? {} : { repair_of: lastProposalId }),
         output,
         client_meta: {
-          provider: proposalProviderId(this.provider.id),
-          model: this.provider.id === "anthropic" ? "claude-haiku-5-5" : "mock-deterministic-1",
+          provider: dispatch.provider,
+          model: dispatch.model,
           latency_ms: Math.round(providerResult.latencyMs),
           usage: { input_tokens: 0, output_tokens: 0 },
         },
@@ -496,15 +517,16 @@ export class SimulationScheduler {
   private async requestProviderWithRecovery(
     context: DecisionContext,
     repair: RepairInstruction | undefined,
-  ): Promise<ProviderResult | null> {
+  ): Promise<ProviderDispatchResult | null> {
     let networkFailures = 0;
     let rateLimitFallbackMs = 5000;
     while (true) {
-      const result = await this.requestProvider(context, repair);
-      if (result === null) return null;
+      const dispatch = await this.requestProvider(context, repair);
+      if (dispatch === null) return null;
+      const result = dispatch.result;
       if (result.kind !== "provider_error") {
         this.resetRateLimitStreak();
-        return result;
+        return dispatch;
       }
       if (result.category === "rate_limited") {
         const waitMs = result.retryAfterMs ?? rateLimitFallbackMs;
@@ -533,19 +555,20 @@ export class SimulationScheduler {
           continue;
         }
       }
-      return result;
+      return dispatch;
     }
   }
 
   private async requestProvider(
     context: DecisionContext,
     repair: RepairInstruction | undefined,
-  ): Promise<ProviderResult | null> {
+  ): Promise<ProviderDispatchResult | null> {
     if (!await this.reserveProviderCall()) return null;
     let initialPermitAvailable = true;
     this.providerCallsInFlight += 1;
     try {
-      return await this.provider.request(context, repair, {
+      const providerId = this.provider.id;
+      const result = await this.provider.request(context, repair, {
         acquireCallPermit: async () => {
           if (initialPermitAvailable) {
             initialPermitAvailable = false;
@@ -559,6 +582,11 @@ export class SimulationScheduler {
           this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
         },
       });
+      return {
+        result,
+        provider: proposalProviderId(providerId),
+        model: proposalModel(providerId),
+      };
     } finally {
       this.providerCallsInFlight -= 1;
     }
@@ -593,6 +621,16 @@ export class SimulationScheduler {
             await this.delay(waitMs);
             continue;
           }
+        }
+        let usageSynchronized = false;
+        try {
+          usageSynchronized = await (this.callbacks.beforeProviderRequest?.() ?? true);
+        } catch {
+          usageSynchronized = false;
+        }
+        if (!usageSynchronized) {
+          this.stopForUsageSyncFailure();
+          return false;
         }
         if (!this.budgetGuard.tryStartCall()) {
           this.syncBudgetStop();

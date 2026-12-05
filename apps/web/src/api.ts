@@ -100,9 +100,8 @@ export class ApiClient implements SchedulerBackend {
 
   async attach(runId: string): Promise<RunSummary> {
     this.runId = runId;
-    const summary = await this.summary();
     await this.claim();
-    return summary;
+    return await this.summary();
   }
 
   async claim(): Promise<number> {

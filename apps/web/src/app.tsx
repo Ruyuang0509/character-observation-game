@@ -36,6 +36,7 @@ import {
   type SchedulerStopState,
   type SimulationSpeed,
 } from "./scheduler.js";
+import { UsageReportQueue } from "./usage-report-queue.js";
 
 const RUN_STORAGE = "cog.current-run";
 type ProviderKind = "mock" | "anthropic";
@@ -125,9 +126,9 @@ export function App(): React.JSX.Element {
   const budgetGuard = useRef<BudgetGuard | null>(null);
   const keyRevisionRef = useRef(0);
   const stopKeyRevision = useRef(0);
-  const usageReportTail = useRef(Promise.resolve());
   const player = useRef(new PrefixPlayer());
   const scheduler = useRef<SimulationScheduler | null>(null);
+  const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const initialState = useRef<WorldState | null>(null);
   const replayResult = useRef<boolean | null>(null);
@@ -154,6 +155,21 @@ export function App(): React.JSX.Element {
   if (provider.current === null) provider.current = new ActiveProvider(mockProvider.current);
   const activeProvider = provider.current;
   const activeBudgetGuard = budgetGuard.current;
+  if (usageReports.current === null) {
+    usageReports.current = new UsageReportQueue({
+      storage: localStorage,
+      send: async (report, target) => { await api.current.reportUsage(report, target); },
+      onSyncFailure: () => {
+        const currentScheduler = scheduler.current;
+        if (currentScheduler === null) {
+          setStatus("用量同步失敗，已停止供應商請求；恢復連線後再繼續。");
+        } else {
+          currentScheduler.stopForUsageSyncFailure();
+        }
+      },
+    });
+  }
+  const activeUsageReports = usageReports.current;
 
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
   const worldConfig = BUILT_IN_WORLD_CONFIG;
@@ -170,11 +186,8 @@ export function App(): React.JSX.Element {
       cache_read_input_tokens: totals.cacheReadInputTokens,
       cache_write_input_tokens: totals.cacheCreationInputTokens,
     };
-    usageReportTail.current = usageReportTail.current
-      .catch(() => undefined)
-      .then(async () => { await api.current.reportUsage(report, { runId, lockEpoch }); })
-      .catch(() => undefined);
-  }, []);
+    activeUsageReports.queue(report, { runId, lockEpoch });
+  }, [activeUsageReports]);
 
   const restoreRunUsage = useCallback((report: UsageReport) => {
     const restoredTokens = {
@@ -206,13 +219,15 @@ export function App(): React.JSX.Element {
   }, []);
 
   const resetRunUsage = useCallback(() => {
+    const runId = api.current.runId;
+    if (runId !== null) activeUsageReports.discard(runId);
     usageMeter.current = new UsageMeter();
     setUsageTotals(EMPTY_USAGE_TOTALS);
     scheduler.current?.resetBudgetUsage();
     if (scheduler.current?.stopState?.reason.startsWith("budget_") === true) {
       scheduler.current.clearStop();
     }
-  }, []);
+  }, [activeUsageReports]);
 
   const syncDebug = useCallback(() => {
     if (!import.meta.env.DEV) return;
@@ -292,7 +307,7 @@ export function App(): React.JSX.Element {
       onStopChange: (stop) => {
         setSchedulerStop(stop);
         if (stop !== null) {
-          if (stop.reason === "auth" || stop.reason === "quota") {
+          if (stop.reason === "auth") {
             stopKeyRevision.current = keyRevisionRef.current;
           }
           setStatus(stop.message);
@@ -302,12 +317,16 @@ export function App(): React.JSX.Element {
         setBudgetUsage(usage);
         queueUsageReport();
       },
+      beforeProviderRequest: async () => {
+        const runId = api.current.runId;
+        return runId === null || await activeUsageReports.flush(runId);
+      },
     }, { budgetGuard: activeBudgetGuard });
     scheduler.current = instance;
     return () => {
       instance.stop();
     };
-  }, [activeBudgetGuard, activeProvider, queueEvents, queueUsageReport]);
+  }, [activeBudgetGuard, activeProvider, activeUsageReports, queueEvents, queueUsageReport]);
 
   const finishReplay = useCallback(() => {
     player.current.pause();
@@ -372,7 +391,11 @@ export function App(): React.JSX.Element {
     void (async () => {
       try {
         const summary = await api.current.attach(stored);
-        restoreRunUsage(summary.usage);
+        const restoredUsage = activeUsageReports.restore(
+          { runId: summary.run_id, lockEpoch: api.current.lockEpoch },
+          summary.usage,
+        );
+        restoreRunUsage(restoredUsage);
         const events = await api.current.events();
         initialState.current = summary.state;
         setWorld(summary.state);
@@ -393,7 +416,7 @@ export function App(): React.JSX.Element {
         }
       }
     })();
-  }, [restoreRunUsage, syncDebug]);
+  }, [activeUsageReports, restoreRunUsage, syncDebug]);
 
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
@@ -553,7 +576,7 @@ export function App(): React.JSX.Element {
   };
 
   const stopCanBeCleared = schedulerStop === null
-    || (schedulerStop.reason === "auth" || schedulerStop.reason === "quota"
+    || (schedulerStop.reason === "auth"
       ? providerKind === "mock" || (hasApiKey && keyRevision > stopKeyRevision.current)
       : schedulerStop.reason === "budget_calls"
         ? maxCalls > budgetUsage.calls
@@ -565,7 +588,7 @@ export function App(): React.JSX.Element {
 
   const clearSchedulerStop = (): void => {
     if (!stopCanBeCleared) {
-      setStatus(schedulerStop?.reason === "auth" || schedulerStop?.reason === "quota"
+      setStatus(schedulerStop?.reason === "auth"
         ? "請先更正 Claude API 金鑰，再解除停止。"
         : "請先提高已用完的預算上限，再解除停止。");
       return;
@@ -805,7 +828,7 @@ export function App(): React.JSX.Element {
                 <p><strong>{schedulerStop.kind === "stopped" ? "已停止" : "已暫停"}</strong>：{schedulerStop.message}</p>
                 <button type="button" onClick={clearSchedulerStop} disabled={!stopCanBeCleared}>解除停止</button>
                 {!stopCanBeCleared && (
-                  <p>{schedulerStop.reason === "auth" || schedulerStop.reason === "quota"
+                  <p>{schedulerStop.reason === "auth"
                     ? "請先更正金鑰。"
                     : "請先提高已用完的預算上限。"}</p>
                 )}
