@@ -1,4 +1,4 @@
-import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG, createBuiltInSample } from "@cog/engine";
+import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 import {
   AnthropicFetchClient,
   AnthropicProvider,
@@ -31,7 +31,7 @@ import {
 import { createKeyVault, type KeyVault } from "./key-vault.js";
 import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PrefixPlayer, type PlayerSnapshot } from "./player.js";
-import { prepareReplay } from "./replay.js";
+import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
 import {
   SimulationScheduler,
@@ -57,24 +57,6 @@ async function allCommittedEvents(client: ApiClient): Promise<CommittedEvent[]> 
     if (page.events.length < 500 || page.next_after_seq <= afterSeq) return events;
     afterSeq = page.next_after_seq;
   }
-}
-
-function replayInitialState(
-  worldConfig: WorldConfig,
-  currentState: WorldState,
-  seed = "5f2c9a7e13b40d68",
-): WorldState {
-  if (worldConfig.world_id !== BUILT_IN_WORLD_CONFIG.world_id ||
-      worldConfig.scene.scene_id !== BUILT_IN_WORLD_CONFIG.scene.scene_id ||
-      worldConfig.content_version !== BUILT_IN_WORLD_CONFIG.content_version) {
-    return currentState;
-  }
-  const initial = createBuiltInSample(seed).world;
-  const initialCharacterIds = initial.characters.map((entry) => entry.character_id).sort();
-  const currentCharacterIds = currentState.characters.map((entry) => entry.character_id).sort();
-  return JSON.stringify(initialCharacterIds) === JSON.stringify(currentCharacterIds)
-    ? initial
-    : currentState;
 }
 
 const EMPTY_USAGE_TOTALS: UsageTotals = {
@@ -176,7 +158,6 @@ export function App(): React.JSX.Element {
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
-  const initialState = useRef<WorldState | null>(null);
   const replayResult = useRef<boolean | null>(null);
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
@@ -468,7 +449,6 @@ export function App(): React.JSX.Element {
         );
         restoreRunUsage(restoredUsage);
         const events = await allCommittedEvents(api.current);
-        initialState.current = replayInitialState(attachedWorldConfig, summary.state);
         setActiveWorldConfig(attachedWorldConfig);
         setWorld(summary.state);
         versionStates.current.set(summary.state.state_version, summary.state);
@@ -498,7 +478,6 @@ export function App(): React.JSX.Element {
       const created = await api.current.createRun(builtInWorldConfig, profiles);
       resetRunUsage();
       localStorage.setItem(RUN_STORAGE, created.run_id);
-      initialState.current = created.state;
       versionStates.current.clear();
       versionStates.current.set(created.state.state_version, created.state);
       player.current.reset(created.state);
@@ -567,7 +546,14 @@ export function App(): React.JSX.Element {
     setReplayMatches(null);
     replayResult.current = null;
     setStatus("正在驗證回放狀態雜湊。");
-    const base = initialState.current ?? lastExport.state;
+    let base: WorldState;
+    try {
+      base = reconstructReplayInitialState(lastExport);
+    } catch (error) {
+      setReplaying(false);
+      setStatus(error instanceof Error ? error.message : "無法從頭回放這份存檔。");
+      return;
+    }
     const prepared = prepareReplay(lastExport, base, versionStates.current);
     replayResult.current = prepared.matches;
     setReplayMatches(prepared.matches);
@@ -601,7 +587,6 @@ export function App(): React.JSX.Element {
       const imported = await api.current.importSave(snapshot);
       resetRunUsage();
       localStorage.setItem(RUN_STORAGE, imported.run_id);
-      initialState.current = replayInitialState(importedWorldConfig, snapshot.state, snapshot.seed);
       player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       setActiveWorldConfig(importedWorldConfig);
       setWorld(snapshot.state);

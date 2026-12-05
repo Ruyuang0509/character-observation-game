@@ -1306,6 +1306,12 @@ function validateSemanticRulesNineThroughEighteen(
   art.traces.forEach((trace, index) => {
     const path = `$.traces[${index}]`;
     if (trace.states.length < 2) addIssue(context, 17, `${path}.states`, "每個 trace 至少需要兩個 state");
+    if (trace.source.kind === "item_holder") {
+      const genericObjectStates = trace.states.filter((state) => state.when === "object:*");
+      if (genericObjectStates.length !== 1) {
+        addIssue(context, 17, `${path}.states`, "item holder 必須恰有一個 object:* 安全狀態");
+      }
+    }
     if (trace.source.kind === "completed_affordance_count") {
       if (trace.source.join !== "action_completed.cause_event_ids_to_action_started.affordance_id") {
         addIssue(context, 17, `${path}.source.join`, "只接受固定的 completed→started join");
@@ -1325,6 +1331,20 @@ function validateSemanticRulesNineThroughEighteen(
   }
 }
 
+function normalizeItemHolderObjectFallbacks(art: SceneArtV1): SceneArtV1 {
+  let changed = false;
+  const traces = art.traces.map((trace) => {
+    if (trace.source.kind !== "item_holder" ||
+        trace.states.some((state) => state.when === "object:*")) return trace;
+    changed = true;
+    return {
+      ...trace,
+      states: [...trace.states, { when: "object:*", visual: "on_object" }],
+    };
+  });
+  return changed ? { ...art, traces } : art;
+}
+
 export function parseSceneArtV1(
   value: unknown,
   worldConfig: WorldConfig,
@@ -1334,7 +1354,7 @@ export function parseSceneArtV1(
   validateStructure(value, context);
   if (context.issues.length > 0) throw new SceneArtValidationError(context.issues);
 
-  const art = value as SceneArtV1;
+  const art = normalizeItemHolderObjectFallbacks(value as SceneArtV1);
   validateSemanticRulesTwoThroughEight(art, worldConfig, context);
   validateSemanticRulesNineThroughEighteen(art, worldConfig, options, context);
   if (context.issues.length > 0) throw new SceneArtValidationError(context.issues);

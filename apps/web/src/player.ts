@@ -72,6 +72,48 @@ function movementPath(event: CommittedEvent): MovementPath | null {
   };
 }
 
+function samePath(left: readonly Position[], right: readonly Position[]): boolean {
+  return left.length === right.length && left.every((point, index) => {
+    const other = right[index];
+    return other !== undefined && point.x === other.x && point.y === other.y;
+  });
+}
+
+function activeMovement(
+  character: WorldState["characters"][number],
+  displayedPrefix: readonly CommittedEvent[],
+): MovementPath | null {
+  const action = character.current_action;
+  if (action?.path === undefined || action.path.length === 0) return null;
+
+  let ticksPerTile: number | undefined;
+  for (let index = displayedPrefix.length - 1; index >= 0; index -= 1) {
+    const event = displayedPrefix[index];
+    if (event === undefined || event.actor_id !== character.character_id) continue;
+    const candidate = movementPath(event);
+    if (candidate === null || candidate.startedTick !== action.started_tick ||
+        candidate.endTick !== action.end_tick || !samePath(candidate.path, action.path)) continue;
+    ticksPerTile = candidate.ticksPerTile;
+    break;
+  }
+
+  return {
+    path: action.path.map((point) => ({ ...point })),
+    startedTick: action.started_tick,
+    endTick: action.end_tick,
+    ...(ticksPerTile === undefined ? {} : { ticksPerTile }),
+  };
+}
+
+function displayTickForCheckpoint(
+  state: WorldState,
+  displayedPrefix: readonly CommittedEvent[],
+): number {
+  if (displayedPrefix.length === 0) return state.sim_tick;
+  return displayedPrefix.reduce((latest, event) => Math.max(latest, event.tick),
+    displayedPrefix[0]?.tick ?? state.sim_tick);
+}
+
 function isWorldState(value: InitialDisplayState): value is WorldState {
   return "sim_tick" in value && "characters" in value && Array.isArray(value.characters);
 }
@@ -285,6 +327,12 @@ export class PrefixPlayer {
     this.committed.clear();
     this.displayedEvents.splice(0, this.displayedEvents.length, ...displayedPrefix);
     this.projection = createMutableProjection(state, state.sim_tick);
+    this.projection.simTick = displayTickForCheckpoint(state, displayedPrefix);
+    for (const character of state.characters) {
+      const movement = activeMovement(character, displayedPrefix);
+      if (movement !== null) this.projection.latestMovement.set(character.character_id, movement);
+    }
+    updateRenderedPositions(this.projection);
     this.nextSeq = state.last_event_seq + 1;
   }
 

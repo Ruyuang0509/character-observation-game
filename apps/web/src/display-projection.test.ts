@@ -193,6 +193,68 @@ describe("display projection", () => {
       environment: { weather: "clear" },
     });
   });
+
+  it("restores an active movement with the same display tick and path as uninterrupted playback", () => {
+    const initial = initialWorld();
+    const path = [
+      { x: 3, y: 3 },
+      { x: 2, y: 3 },
+      { x: 2, y: 4 },
+      { x: 2, y: 5 },
+    ];
+    const started = event(1, "action_started", {
+      action_type: "move_to",
+      target_id: "loc_hall",
+      reserved_object_ids: [],
+      path,
+      end_tick: 1082,
+      ticks_per_tile: 0.5,
+    }, { tick: 1080 });
+    const clock = event(2, "environment_event", {
+      kind: "clock",
+    }, { actorId: null, tick: 1081 });
+    const completed = event(3, "action_completed", {
+      action_type: "move_to",
+      target_id: "loc_hall",
+    }, { causeEventIds: [started.event_id], tick: 1082 });
+
+    const uninterrupted = new PrefixPlayer(initial);
+    uninterrupted.enqueue([started, clock, completed]);
+    expect(uninterrupted.playNext()).toBe(started);
+    expect(uninterrupted.playNext()).toBe(clock);
+
+    const checkpoint = structuredClone(initial);
+    checkpoint.last_event_seq = 2;
+    checkpoint.sim_tick = 1081;
+    checkpoint.characters = checkpoint.characters.map((character) =>
+      character.character_id === "chr_xiaoqing"
+        ? {
+            ...character,
+            location_id: "loc_hall",
+            position: { ...path[2] },
+            current_action: {
+              action_type: "move_to",
+              target_id: "loc_hall",
+              path: path.map((point) => ({ ...point })),
+              started_tick: 1080,
+              end_tick: 1082,
+              interruptible: true,
+              started_event_id: started.event_id,
+            },
+          }
+        : character) as WorldState["characters"];
+
+    const restored = new PrefixPlayer();
+    restored.restoreCheckpoint(checkpoint, [started, clock]);
+    expect(restored.snapshot()).toEqual(uninterrupted.snapshot());
+    expect(restored.snapshot().renderedPositions["chr_xiaoqing"]).toEqual(path[2]);
+
+    restored.enqueue([completed]);
+    expect(uninterrupted.playNext()).toBe(completed);
+    expect(restored.playNext()).toBe(completed);
+    expect(restored.snapshot()).toEqual(uninterrupted.snapshot());
+    expect(restored.snapshot().renderedPositions["chr_xiaoqing"]).toEqual(path[3]);
+  });
 });
 
 describe("map check 12: life-trace state table", () => {
@@ -231,6 +293,7 @@ describe("map check 12: life-trace state table", () => {
     [{ kind: "object", id: "obj_fridge" }, "object:obj_fridge", "inside_fridge_glimpse"],
     [{ kind: "character", id: "chr_wenwen" }, "character:*", "on_character"],
     [{ kind: "object", id: "obj_dining_table" }, "object:obj_dining_table", "on_table"],
+    [{ kind: "object", id: "obj_stove" }, "object:*", "on_object"],
     [{ kind: "location", id: "loc_kitchen" }, "location:*", "on_location"],
     [{ kind: "consumed", id: "chr_xiaoqing" }, "consumed:*", "hidden"],
   ] as const)("resolves every pudding holder state", (holder, when, visual) => {
