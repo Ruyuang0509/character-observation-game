@@ -517,9 +517,22 @@ export class SimulationScheduler {
     repair: RepairInstruction | undefined,
   ): Promise<ProviderResult | null> {
     if (!await this.reserveProviderCall()) return null;
+    let initialPermitAvailable = true;
     this.providerCallsInFlight += 1;
     try {
-      return await this.provider.request(context, repair);
+      return await this.provider.request(context, repair, {
+        acquireCallPermit: async () => {
+          if (initialPermitAvailable) {
+            initialPermitAvailable = false;
+            return true;
+          }
+          return await this.reserveProviderCall();
+        },
+        onUsage: (usage) => {
+          this.budgetGuard.recordUsage(usage);
+          this.syncBudgetStop();
+        },
+      });
     } finally {
       this.providerCallsInFlight -= 1;
     }

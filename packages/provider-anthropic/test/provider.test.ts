@@ -175,8 +175,15 @@ describe("Anthropic request construction", () => {
 
     const fake = fakeClient([message("max_tokens", "{"), message()]);
     const provider = new AnthropicProvider({ client: fake.client, timeoutMs: 100 });
-    await expect(provider.request(context)).resolves.toMatchObject({ kind: "success" });
+    const acquireCallPermit = vi.fn(async () => true);
+    const onUsage = vi.fn();
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      onUsage,
+    })).resolves.toMatchObject({ kind: "success" });
     expect(fake.create).toHaveBeenCalledTimes(2);
+    expect(acquireCallPermit).toHaveBeenCalledTimes(2);
+    expect(onUsage).toHaveBeenCalledTimes(2);
     expect(fake.create.mock.calls[0]?.[0]).toMatchObject({ max_tokens: 400 });
     expect(fake.create.mock.calls[1]?.[0]).toMatchObject({ max_tokens: 800 });
     const firstCall = fake.create.mock.calls[0]?.[0] as typeof routine;
@@ -185,6 +192,25 @@ describe("Anthropic request construction", () => {
     expect(retryCall.messages.slice(0, firstCall.messages.length)).toEqual(firstCall.messages);
     expect(retryCall.messages).toHaveLength(firstCall.messages.length + 1);
     expect(retryCall.messages.at(-1)?.content).toContain("cut off");
+  });
+
+  it("does not send a max-token retry when its per-call permit is refused", async () => {
+    const context = await exampleContext();
+    const fake = fakeClient([message("max_tokens", "{"), message()]);
+    const acquireCallPermit = vi.fn()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    const onUsage = vi.fn();
+    const provider = new AnthropicProvider({ client: fake.client, timeoutMs: 100 });
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      onUsage,
+    })).resolves.toMatchObject({ kind: "bad_output" });
+
+    expect(acquireCallPermit).toHaveBeenCalledTimes(2);
+    expect(fake.create).toHaveBeenCalledOnce();
+    expect(onUsage).toHaveBeenCalledOnce();
   });
 
   it("maps refusal, timeout, and invalid JSON to provider results", async () => {
@@ -262,11 +288,13 @@ describe("usage and fixtures", () => {
     const live = new AnthropicProvider({ client: fake.client, timeoutMs: 100 });
     const store = new MemoryFixtureStore();
     const recorder = new RecordingProvider(live, store);
+    expect(recorder.rateLimits).toEqual(live.rateLimits);
     const first = await recorder.request(context);
     expect(first).toMatchObject({ kind: "success", output: validOutput });
     expect(fake.create).toHaveBeenCalledOnce();
 
     const replay = new ReplayProvider(store, { onMiss: "error" });
+    expect("rateLimits" in replay).toBe(false);
     const second = await replay.request(context);
     expect(second).toMatchObject({ kind: "success", output: validOutput });
     expect(fake.create).toHaveBeenCalledOnce();

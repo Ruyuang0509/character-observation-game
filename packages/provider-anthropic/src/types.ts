@@ -38,6 +38,9 @@ export type ProviderResult =
 
 export interface RequestOptions {
   readonly importance?: Importance;
+  /** Called immediately before each underlying billable provider request. */
+  readonly acquireCallPermit?: () => Promise<boolean>;
+  readonly onUsage?: (entry: UsageEntry) => void;
 }
 
 export interface ProposalProvider {

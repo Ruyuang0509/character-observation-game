@@ -100,6 +100,16 @@ export class AnthropicProvider {
     let currentRequest = request;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (
+        options?.acquireCallPermit !== undefined &&
+        !await options.acquireCallPermit()
+      ) {
+        return {
+          result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
+          usage: usageEntries,
+          fixtureKey,
+        };
+      }
       const timeoutMs = importance === "key" ? this.#keyTimeoutMs : this.#routineTimeoutMs;
       const call = await this.#callOnce(currentRequest, timeoutMs);
       if (call.kind === "timeout") {
@@ -141,6 +151,7 @@ export class AnthropicProvider {
       );
       usageEntries.push(entry);
       this.#onUsage?.(entry);
+      options?.onUsage?.(entry);
 
       if (call.message.stop_reason === "refusal") {
         return {

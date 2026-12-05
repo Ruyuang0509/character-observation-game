@@ -17,6 +17,7 @@ import { MockProvider } from "./mock-provider.js";
 import type {
   ProposalProvider,
   ProviderErrorCategory,
+  ProviderRequestOptions,
   ProviderResult,
   ProviderRateLimits,
   RepairInstruction,
@@ -161,15 +162,20 @@ class ScriptedProvider implements ProposalProvider {
       requestCount: number,
       context: DecisionContext,
       repair?: RepairInstruction,
+      options?: ProviderRequestOptions,
     ) => ProviderResult | Promise<ProviderResult>,
     rateLimits?: ProviderRateLimits,
   ) {
     this.rateLimits = rateLimits;
   }
 
-  async request(context: DecisionContext, repair?: RepairInstruction): Promise<ProviderResult> {
+  async request(
+    context: DecisionContext,
+    repair?: RepairInstruction,
+    options?: ProviderRequestOptions,
+  ): Promise<ProviderResult> {
     this.requestCount += 1;
-    return await this.response(this.requestCount, context, repair);
+    return await this.response(this.requestCount, context, repair, options);
   }
 }
 
@@ -439,6 +445,97 @@ describe("SimulationScheduler 錯誤處理", () => {
     expect(provider.requestCount).toBe(5);
     expect(budgetGuard.usage.calls).toBe(5);
     expect(scheduler.stopState?.reason).toBe("budget_calls");
+    scheduler.stop();
+  });
+
+  it.each([
+    {
+      label: "token",
+      limits: { maxTokens: 120 },
+      usage: { inputTokens: 100, outputTokens: 20 },
+      reason: "budget_tokens",
+    },
+    {
+      label: "美元",
+      limits: { maxUsd: 0.01 },
+      usage: { estimatedUsd: 0.01 },
+      reason: "budget_usd",
+    },
+  ])("$label 用量到達上限後不再送出供應商請求", async ({ limits, usage, reason }) => {
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    const provider = new ScriptedProvider(async (_count, context, repair, options) => {
+      options?.onUsage?.(usage);
+      return await normal.request(context, repair);
+    });
+    const budgetGuard = new BudgetGuard({ limits });
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      budgetGuard,
+      intervalMs: 60_000,
+    });
+
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+
+    expect(provider.requestCount).toBe(1);
+    expect(scheduler.stopState?.reason).toBe(reason);
+    scheduler.stop();
+  });
+
+  it("截斷重試在呼叫預算邊界拿不到第二個許可", async () => {
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    let networkCalls = 0;
+    const provider = new ScriptedProvider(async (_count, context, repair, options) => {
+      const acquireCallPermit = options?.acquireCallPermit;
+      if (acquireCallPermit === undefined) throw new Error("缺少逐次呼叫許可");
+      if (!await acquireCallPermit()) return { kind: "bad_output", latencyMs: 1 };
+      networkCalls += 1;
+      options?.onUsage?.({ inputTokens: 100, outputTokens: 20, estimatedUsd: 0.001 });
+      if (!await acquireCallPermit()) return { kind: "bad_output", latencyMs: 1 };
+      networkCalls += 1;
+      return await normal.request(context, repair);
+    }, { maxConcurrent: 2, maxCallsPerMinute: 6, minIntervalMs: 500 });
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      budgetGuard: new BudgetGuard({ limits: { maxCalls: 1 } }),
+      intervalMs: 60_000,
+    });
+
+    await runOnce(scheduler);
+
+    expect(networkCalls).toBe(1);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+    scheduler.stop();
+  });
+
+  it("截斷重試在每分鐘邊界等到取得第二個許可才送出", async () => {
+    let now = 0;
+    const waits: number[] = [];
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    let networkCalls = 0;
+    const provider = new ScriptedProvider(async (_count, context, repair, options) => {
+      const acquireCallPermit = options?.acquireCallPermit;
+      if (acquireCallPermit === undefined) throw new Error("缺少逐次呼叫許可");
+      if (!await acquireCallPermit()) return { kind: "bad_output", latencyMs: 1 };
+      networkCalls += 1;
+      if (!await acquireCallPermit()) return { kind: "bad_output", latencyMs: 1 };
+      networkCalls += 1;
+      return await normal.request(context, repair);
+    }, { maxConcurrent: 2, maxCallsPerMinute: 1, minIntervalMs: 0 });
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      now: () => now,
+      delay: async (milliseconds) => {
+        waits.push(milliseconds);
+        now += milliseconds;
+      },
+      intervalMs: 60_000,
+    });
+
+    await runOnce(scheduler);
+
+    expect(networkCalls).toBe(2);
+    expect(waits).toEqual([60_000]);
     scheduler.stop();
   });
 

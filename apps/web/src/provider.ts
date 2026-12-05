@@ -1,5 +1,7 @@
 import { modelOutputValidator, type DecisionContext, type ModelOutput } from "@cog/contracts";
 
+import type { ProviderUsage } from "./budget-guard.js";
+
 export interface RepairInstruction {
   readonly kind: "format" | "rules" | "stale";
   readonly details: string[];
@@ -33,11 +35,22 @@ export interface ProviderRateLimits {
   readonly minIntervalMs: number;
 }
 
+export interface ProviderRequestOptions {
+  readonly importance?: "routine" | "key";
+  /** Called immediately before each underlying billable provider request. */
+  readonly acquireCallPermit?: () => Promise<boolean>;
+  readonly onUsage?: (usage: ProviderUsage) => void;
+}
+
 export interface ProposalProvider {
   readonly id: string;
   /** Omit for local/mock providers that must not be throttled. */
   readonly rateLimits?: ProviderRateLimits | undefined;
-  request(context: DecisionContext, repair?: RepairInstruction): Promise<ProviderResult>;
+  request(
+    context: DecisionContext,
+    repair?: RepairInstruction,
+    options?: ProviderRequestOptions,
+  ): Promise<ProviderResult>;
 }
 
 function record(value: unknown): Record<string, unknown> | null {

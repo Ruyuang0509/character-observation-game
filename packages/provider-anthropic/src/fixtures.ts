@@ -4,6 +4,7 @@ import { buildAnthropicRequest, type BuildRequestConfig } from "./request.ts";
 import { requestFixtureKey } from "./provider.ts";
 import type {
   ProposalProvider,
+  ProviderRateLimits,
   ProviderResult,
   RecordableProvider,
   RepairInstruction,
@@ -38,6 +39,7 @@ export class MemoryFixtureStore implements FixtureStore {
 
 export class RecordingProvider implements ProposalProvider {
   readonly id: string;
+  readonly rateLimits: ProviderRateLimits | undefined;
   readonly #inner: RecordableProvider;
   readonly #store: FixtureStore;
 
@@ -45,6 +47,7 @@ export class RecordingProvider implements ProposalProvider {
     this.#inner = inner;
     this.#store = store;
     this.id = `recording:${inner.id}`;
+    this.rateLimits = inner.rateLimits;
   }
 
   async request(
