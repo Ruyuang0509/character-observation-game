@@ -11,3 +11,6 @@ tests/acceptance/test-results/
 tests/acceptance/.playwright.sqlite*
 playwright-report/
 .codex-run/
+
+# Raw Codex run logs (contain local paths and session ids)
+docs/plan/_runs/**/*.log

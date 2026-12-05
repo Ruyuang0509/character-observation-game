@@ -76,7 +76,7 @@ RimWorld 的研究把「此刻先處理哪一類事」、「同類工作中哪�
 
 ## apt4.0 裡的一天
 
-行為層讀 `WorldConfig` 的區域、用途、容量、需求效果與 `blocked_tiles`，用四向可達路徑選目標。地圖工作樹負責內容與前端。M6 的選擇器不讀 `scene-art` 的椅位、門片、燈光或攝影機。地圖候選為 20×12、八區、14 件互動物件，當前 checkout 的 `sample.ts` 仍是 apt3.1。下表是用候選資料走出的設計例（推論）。[sample.ts · 內建地圖](../../packages/engine/src/sample.ts#L6)、[地圖工單〈範圍〉](../p2/map-brief.md#L11)、[地圖共識 §4](../ux/map/consensus.md#L93)、[地圖規格〈門〉與〈物件表〉](../ux/map/map-spec.md#L88)、[pathfinding.ts · 尋路](../../packages/engine/src/pathfinding.ts#L21)
+行為層讀 `WorldConfig` 的區域、用途、容量、需求效果與 `blocked_tiles`，用四向可達路徑選目標。地圖工作樹負責內容與前端。M6 的選擇器不讀 `scene-art` 的椅位、門片、燈光或攝影機。地圖候選為 20×12、八區、14 件互動物件，開發分支自 `703ed01` 起 `sample.ts` 已是 apt4.0。下表是用候選資料走出的設計例（推論）。[sample.ts · 內建地圖](../../packages/engine/src/sample.ts#L6)、[地圖工單〈範圍〉](../p2/map-brief.md#L11)、[地圖共識 §4](../ux/map/consensus.md#L93)、[地圖規格〈門〉與〈物件表〉](../ux/map/map-spec.md#L88)、[pathfinding.ts · 尋路](../../packages/engine/src/pathfinding.ts#L21)
 
 | 區域及物件數 | 規則如何使用 |
 |---|---|

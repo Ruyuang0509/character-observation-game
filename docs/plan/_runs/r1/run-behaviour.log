@@ -1,5 +1,0 @@
-已完成[角色行為系統規劃](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/03-behaviour-system.md>)。建議先試「日常由規則決定，有戲才問模型」，並保留多人同時思考與插話。文件涵蓋 apt4.0 十四件家具的用法、避免重複行為的規則、模型失敗時的備援，以及否決此方案後的替代路徑。
-
-**預算推估**採全屋平均每兩個遊戲小時一場戲、每場兩次決策、四分之一開啟思考。滿速且無額外修復時，現實 30 分鐘在 1× 約 **30 次／US$0.0142**，4× 約 **120 次／US$0.0567**。屋主試玩的實際用量尚未查證。[P0 實測依據](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/p0/results.md>)
-
-**主持人需確認插話的第三句邊界。** 任務單寫「新增三句起失效」，現行程式與測試則允許剛好三句，第四句才判定過期。文件建議依任務單採第三句起失效，並列出新增 2、3、4 句的驗收案例。[任務單](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/_prompts/factsheet.md:29>) [現行判斷](<D:/Softwares/Claude/second brain system/workspace/cog-plan/packages/engine/src/state.ts:167>) [插話測試](<D:/Softwares/Claude/second brain system/workspace/cog-plan/packages/engine/test/interjection.test.ts>)
