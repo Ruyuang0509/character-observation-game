@@ -285,8 +285,26 @@ dd {
 
 .budget-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
   gap: var(--space-3);
+}
+
+/* Number inputs have a wide intrinsic size; let them shrink to their grid
+   cell instead of spilling into the next field and out of the panel. */
+.settings-panel label,
+.budget-fields label {
+  min-width: 0;
+}
+
+.settings-panel input:not([type="file"]),
+.settings-panel select {
+  width: 100%;
+  min-width: 0;
+}
+
+.usage-summary dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .usage-summary {
