@@ -1,0 +1,3 @@
+已修訂[產品計畫](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/01-project-plan.md>)，首個可玩原型由如願在 M8 完成 30 分鐘真模型試玩並簽收，M9 才交 OC Studio 匯入格式草案。新版明定閒置零呼叫、插話在快照後新增第四句才過期，每筆請求送出前預扣，達限即凍結世界時鐘。
+
+依尚未實測的戲劇頻率，三人以 1× 觀看半小時約送出 50 筆請求，按 P0 關思考樣本估計約 US$0.0203；觀看節奏與插話辨識另以同種子的 1×、4× 各驗 30 分鐘。合稿時仍須更新主規格的舊閒置與預算條文，以及 QA 首輪的待決清單。地圖驗收另待主持人裁定，如何在 30 個遊戲分鐘的檢查窗內區分正常熟睡與角色卡住。[跨稿差異與裁決選項](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/01-project-plan.md:108>)
