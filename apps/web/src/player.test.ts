@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import type { CommittedEvent } from "@cog/contracts";
+import type { CommittedEvent, PendingDecision } from "@cog/contracts";
 import {
   SeededRng,
   advance,
   apply,
   createBuiltInSample,
   issueDecision,
+  nextEventChainHash,
   withStateHash,
   type ActionProposal,
+  type CanonicalJsonValue,
   type DecisionContext,
   type EngineState,
   type ModelOutput,
@@ -51,6 +53,57 @@ function event(
 }
 
 let integrationSequence = 0;
+
+function withDramaticTrigger(state: EngineState, actorId: string): {
+  readonly state: EngineState;
+  readonly trigger: PendingDecision;
+} {
+  const stateVersion = state.world.state_version + 1;
+  const seq = state.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: `evt_${String(seq).padStart(6, "0")}`,
+    run_id: state.world.run_id,
+    seq,
+    state_version: stateVersion,
+    tick: state.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "test_dramatic_trigger" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [actorId],
+    log_text: "測試用的戲劇事件發生了。",
+  };
+  const trigger: PendingDecision = {
+    actor_id: actorId,
+    reason: "perceived_event",
+    source_event_id: event.event_id,
+    not_before_tick: state.world.sim_tick,
+  };
+  return {
+    state: withStateHash({
+      ...state,
+      world: {
+        ...state.world,
+        state_version: stateVersion,
+        last_event_seq: seq,
+      },
+      events: [...state.events, event],
+      pendingDecisions: [
+        ...state.pendingDecisions.filter((entry) =>
+          entry.actor_id !== actorId || entry.reason !== trigger.reason),
+        trigger,
+      ],
+      eventChainHead: nextEventChainHash(
+        state.eventChainHead,
+        event as unknown as CanonicalJsonValue,
+      ),
+    }),
+    trigger,
+  };
+}
 
 function engineOutput(
   actionType: "move_to" | "interact_with" | "talk_to",
@@ -98,11 +151,13 @@ function engineProposal(context: DecisionContext, output: ModelOutput): ActionPr
 
 function issueFor(state: EngineState, actorId: string): ReturnType<typeof issueDecision> {
   integrationSequence += 1;
-  return issueDecision(state, {
+  const prepared = withDramaticTrigger(state, actorId);
+  return issueDecision(prepared.state, {
     actorId,
     decisionId: "dec_player" + String(integrationSequence).padStart(6, "0"),
     turnId: integrationSequence,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
+    trigger: prepared.trigger,
   });
 }
 
@@ -279,7 +334,11 @@ describe("PrefixPlayer", () => {
     expect(lowApplied.ok).toBe(true);
     if (!lowApplied.ok) throw new Error("low-id action was rejected");
 
-    const committed: CommittedEvent[] = [...highApplied.events, ...lowApplied.events];
+    const committed: CommittedEvent[] = [
+      ...lowIssued.newState.events.slice(initial.events.length),
+      ...highApplied.events,
+      ...lowApplied.events,
+    ];
     let state = lowApplied.newState;
     for (let tick = 0; tick < 4; tick += 1) {
       const step = advance(state, 1, new SeededRng(state.world.rng_state));
@@ -380,7 +439,7 @@ describe("PrefixPlayer", () => {
       end_tick: talked.newState.world.sim_tick,
     });
 
-    const committed = [...moved.events, ...overlap.events, ...talked.events];
+    const committed = talked.newState.events.slice(initial.events.length);
     const player = new PrefixPlayer(initialPositions(initial), initial.world.sim_tick);
     player.enqueue(committed);
     expect(player.playAvailable()).toHaveLength(committed.length);
