@@ -1,4 +1,3 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { modelOutputValidator, type DecisionContext } from "@cog/contracts";
 import { createHash } from "node:crypto";
 import {
@@ -157,7 +156,7 @@ export async function runEvalBatch(
     return { requestCount: requests.length, estimatedUsd, submitted: false };
   }
 
-  const client = dependencies.client ?? new Anthropic() as unknown as BatchClient;
+  const client = dependencies.client ?? await defaultBatchClient();
   const batch = await client.messages.batches.create({
     requests: requests.map(({ custom_id, params }) => ({ custom_id, params })),
   });
@@ -188,6 +187,11 @@ export async function runEvalBatch(
   await writeFile(join(arguments_.outputDirectory, "summary.md"), summaryMarkdown(rows), "utf8");
   log(`Batch ${status.id} ended; wrote ${rows.length} results.`);
   return { requestCount: requests.length, estimatedUsd, submitted: true };
+}
+
+async function defaultBatchClient(): Promise<BatchClient> {
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
+  return new Anthropic() as unknown as BatchClient;
 }
 
 interface ResultRow {

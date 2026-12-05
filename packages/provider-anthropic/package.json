@@ -17,7 +17,6 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.7.0",
     "@cog/contracts": "0.1.0"
   }
 }

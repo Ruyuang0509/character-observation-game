@@ -7,11 +7,34 @@ export interface RepairInstruction {
   readonly details: readonly string[];
 }
 
+export type ProviderErrorCategory =
+  | "auth"
+  | "quota"
+  | "rate_limited"
+  | "overloaded"
+  | "network";
+
+export interface AnthropicClientError {
+  readonly category: ProviderErrorCategory | null;
+  readonly status: number;
+  readonly retryAfterMs: number | null;
+  readonly providerRequestId: string | null;
+}
+
 export type ProviderResult =
   | { readonly kind: "success"; readonly output: unknown; readonly latencyMs: number }
   | { readonly kind: "refusal"; readonly latencyMs: number }
   | { readonly kind: "timeout"; readonly latencyMs: number }
-  | { readonly kind: "bad_output"; readonly latencyMs: number };
+  | { readonly kind: "bad_output"; readonly latencyMs: number }
+  | {
+    readonly kind: "provider_error";
+    readonly category: ProviderErrorCategory;
+    readonly status: number;
+    readonly retryAfterMs: number | null;
+    readonly providerRequestId: string | null;
+    readonly latencyMs: number;
+    readonly output?: never;
+  };
 
 export interface RequestOptions {
   readonly importance?: Importance;

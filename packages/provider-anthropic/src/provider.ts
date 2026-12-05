@@ -1,6 +1,6 @@
-import Anthropic from "@anthropic-ai/sdk";
 import type { DecisionContext } from "@cog/contracts";
 
+import { AnthropicFetchClient } from "./fetch-client.ts";
 import {
   buildAnthropicRequest,
   determineImportance,
@@ -9,6 +9,7 @@ import {
   type BuiltAnthropicRequest,
 } from "./request.ts";
 import type {
+  AnthropicClientError,
   AnthropicMessageLike,
   AnthropicMessagesClient,
   DetailedProviderResult,
@@ -24,12 +25,17 @@ import { DEFAULT_PRICES, estimateCost } from "./usage.ts";
 export interface AnthropicProviderOptions extends BuildRequestConfig {
   readonly apiKey?: string;
   readonly client?: AnthropicMessagesClient;
+  /** Overrides both importance-specific timeouts; primarily useful for tests. */
   readonly timeoutMs?: number;
+  readonly routineTimeoutMs?: number;
+  readonly keyTimeoutMs?: number;
   readonly prices?: PriceTable;
   readonly onUsage?: (entry: UsageEntry) => void;
 }
 
 const TIMED_OUT = Symbol("timed-out");
+export const DEFAULT_ROUTINE_TIMEOUT_MS = 8000;
+export const DEFAULT_KEY_TIMEOUT_MS = 20_000;
 export const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. Return only one complete JSON object matching the response format, keeping every text field short.";
 
@@ -39,7 +45,8 @@ export class AnthropicProvider {
   readonly #config: Required<Omit<BuildRequestConfig, "keyReasons">> & {
     readonly keyReasons: ReadonlySet<string>;
   };
-  readonly #timeoutMs: number;
+  readonly #routineTimeoutMs: number;
+  readonly #keyTimeoutMs: number;
   readonly #prices: PriceTable;
   readonly #onUsage: ((entry: UsageEntry) => void) | undefined;
 
@@ -47,11 +54,7 @@ export class AnthropicProvider {
     if (options.client === undefined && options.apiKey === undefined) {
       throw new TypeError("apiKey is required when no client is injected");
     }
-    this.#client = options.client ?? new Anthropic({
-      apiKey: options.apiKey,
-      dangerouslyAllowBrowser: true,
-      maxRetries: 0,
-    }) as unknown as AnthropicMessagesClient;
+    this.#client = options.client ?? new AnthropicFetchClient({ apiKey: options.apiKey as string });
     this.#config = {
       routineModel: options.routineModel ?? "claude-haiku-5-5",
       keyModel: options.keyModel ?? "claude-haiku-5-5",
@@ -61,7 +64,12 @@ export class AnthropicProvider {
         ? options.keyReasons
         : new Set(options.keyReasons ?? ["thread_beat"]),
     };
-    this.#timeoutMs = options.timeoutMs ?? 8000;
+    this.#routineTimeoutMs = options.timeoutMs
+      ?? options.routineTimeoutMs
+      ?? DEFAULT_ROUTINE_TIMEOUT_MS;
+    this.#keyTimeoutMs = options.timeoutMs
+      ?? options.keyTimeoutMs
+      ?? DEFAULT_KEY_TIMEOUT_MS;
     this.#prices = options.prices ?? DEFAULT_PRICES;
     this.#onUsage = options.onUsage;
   }
@@ -87,7 +95,8 @@ export class AnthropicProvider {
     let currentRequest = request;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const call = await this.#callOnce(currentRequest);
+      const timeoutMs = importance === "key" ? this.#keyTimeoutMs : this.#routineTimeoutMs;
+      const call = await this.#callOnce(currentRequest, timeoutMs);
       if (call.kind === "timeout") {
         return {
           result: { kind: "timeout", latencyMs: performance.now() - startedAt },
@@ -98,6 +107,20 @@ export class AnthropicProvider {
       if (call.kind === "error") {
         return {
           result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
+          usage: usageEntries,
+          fixtureKey,
+        };
+      }
+      if (call.kind === "provider_error") {
+        return {
+          result: {
+            kind: "provider_error",
+            category: call.error.category,
+            status: call.error.status,
+            retryAfterMs: call.error.retryAfterMs,
+            providerRequestId: call.error.providerRequestId,
+            latencyMs: performance.now() - startedAt,
+          },
           usage: usageEntries,
           fixtureKey,
         };
@@ -150,9 +173,15 @@ export class AnthropicProvider {
     };
   }
 
-  async #callOnce(request: BuiltAnthropicRequest): Promise<
+  async #callOnce(request: BuiltAnthropicRequest, timeoutMs: number): Promise<
     | { readonly kind: "message"; readonly message: AnthropicMessageLike; readonly latencyMs: number }
     | { readonly kind: "timeout" }
+    | {
+      readonly kind: "provider_error";
+      readonly error: AnthropicClientError & {
+        readonly category: NonNullable<AnthropicClientError["category"]>;
+      };
+    }
     | { readonly kind: "error" }
   > {
     const controller = new AbortController();
@@ -161,7 +190,7 @@ export class AnthropicProvider {
       timer = setTimeout(() => {
         controller.abort();
         reject(TIMED_OUT);
-      }, this.#timeoutMs);
+      }, timeoutMs);
     });
     const startedAt = performance.now();
     try {
@@ -174,13 +203,29 @@ export class AnthropicProvider {
       ]);
       return { kind: "message", message, latencyMs: performance.now() - startedAt };
     } catch (error) {
-      return error === TIMED_OUT || controller.signal.aborted
-        ? { kind: "timeout" }
-        : { kind: "error" };
+      if (error === TIMED_OUT || controller.signal.aborted) return { kind: "timeout" };
+      if (isAnthropicClientError(error) && error.category !== null) {
+        return { kind: "provider_error", error: { ...error, category: error.category } };
+      }
+      return { kind: "error" };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
+}
+
+function isAnthropicClientError(value: unknown): value is AnthropicClientError {
+  if (!isRecord(value)) return false;
+  const category = value["category"];
+  return (category === null
+      || category === "auth"
+      || category === "quota"
+      || category === "rate_limited"
+      || category === "overloaded"
+      || category === "network")
+    && typeof value["status"] === "number"
+    && (value["retryAfterMs"] === null || typeof value["retryAfterMs"] === "number")
+    && (value["providerRequestId"] === null || typeof value["providerRequestId"] === "string");
 }
 
 export async function requestFixtureKey(request: BuiltAnthropicRequest): Promise<string> {

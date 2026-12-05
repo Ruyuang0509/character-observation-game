@@ -14,10 +14,19 @@ export {
 } from "./request.ts";
 export {
   AnthropicProvider,
+  DEFAULT_KEY_TIMEOUT_MS,
+  DEFAULT_ROUTINE_TIMEOUT_MS,
   parseMessageOutput,
   requestFixtureKey,
   type AnthropicProviderOptions,
 } from "./provider.ts";
+export {
+  ANTHROPIC_API_ENDPOINT,
+  ANTHROPIC_VERSION,
+  AnthropicFetchClient,
+  parseRetryAfter,
+  type AnthropicFetchClientOptions,
+} from "./fetch-client.ts";
 export {
   MemoryFixtureStore,
   RecordingProvider,
@@ -34,12 +43,14 @@ export {
   type UsageTotals,
 } from "./usage.ts";
 export type {
+  AnthropicClientError,
   AnthropicMessageLike,
   AnthropicMessagesClient,
   DetailedProviderResult,
   Importance,
   ModelPrice,
   PriceTable,
+  ProviderErrorCategory,
   ProposalProvider,
   ProviderResult,
   RecordableProvider,

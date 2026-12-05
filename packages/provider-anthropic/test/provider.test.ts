@@ -5,17 +5,24 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  ANTHROPIC_VERSION,
+  AnthropicFetchClient,
   AnthropicProvider,
+  DEFAULT_KEY_TIMEOUT_MS,
+  DEFAULT_ROUTINE_TIMEOUT_MS,
   MemoryFixtureStore,
   RecordingProvider,
   ReplayProvider,
   UsageMeter,
   buildAnthropicRequest,
   estimateCost,
+  parseRetryAfter,
   type AnthropicMessageLike,
   type AnthropicMessagesClient,
   type UsageEntry,
 } from "../src/index.ts";
+
+const CANARY_KEY = "sk-ant-CANARY-provider-error-test";
 
 const validOutput = {
   action_type: "wait",
@@ -195,11 +202,13 @@ describe("Anthropic request construction", () => {
     await expect(invalid.request(context)).resolves.toMatchObject({ kind: "bad_output" });
 
     const never = new Promise<AnthropicMessageLike>(() => undefined);
+    const timedOutClient = fakeClient([never]);
     const timeout = new AnthropicProvider({
-      client: fakeClient([never]).client,
+      client: timedOutClient.client,
       timeoutMs: 5,
     });
     await expect(timeout.request(context)).resolves.toMatchObject({ kind: "timeout" });
+    expect(timedOutClient.create).toHaveBeenCalledOnce();
   });
 
   it("appends repair details without changing any preceding request content", async () => {
@@ -261,6 +270,162 @@ describe("usage and fixtures", () => {
     const second = await replay.request(context);
     expect(second).toMatchObject({ kind: "success", output: validOutput });
     expect(fake.create).toHaveBeenCalledOnce();
+  });
+});
+
+describe("fetch client errors", () => {
+  function jsonResponse(
+    status: number,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json", ...headers },
+    });
+  }
+
+  async function resultFor(
+    status: number,
+    body: unknown = { error: { type: "api_error", message: "request failed" } },
+    headers: Record<string, string> = {},
+  ) {
+    const fetchMock = vi.fn(async () => jsonResponse(status, body, headers));
+    const client = new AnthropicFetchClient({
+      apiKey: CANARY_KEY,
+      fetch: fetchMock as typeof fetch,
+    });
+    const provider = new AnthropicProvider({ client, timeoutMs: 100 });
+    return { result: await provider.request(await exampleContext()), fetchMock };
+  }
+
+  it("sends the key only in the Anthropic header with the required browser headers", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      jsonResponse(200, message()));
+    const client = new AnthropicFetchClient({
+      apiKey: CANARY_KEY,
+      fetch: fetchMock as typeof fetch,
+    });
+    await client.messages.create({ model: "claude-haiku-5-5" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    expect(init).toMatchObject({
+      method: "POST",
+      headers: {
+        "x-api-key": CANARY_KEY,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+    });
+    expect((init as RequestInit).body).not.toContain(CANARY_KEY);
+  });
+
+  it.each([401, 403])("classifies HTTP %i as auth", async (status) => {
+    const { result } = await resultFor(status, {
+      error: { type: "authentication_error", message: `bad key ${CANARY_KEY}` },
+    }, { "request-id": "req_auth" });
+    expect(result).toMatchObject({
+      kind: "provider_error",
+      category: "auth",
+      status,
+      retryAfterMs: null,
+      providerRequestId: "req_auth",
+    });
+    expect(JSON.stringify(result)).not.toContain(CANARY_KEY);
+  });
+
+  it.each([
+    [402, { error: { type: "billing_error", message: "payment required" } }],
+    [400, { error: { type: "invalid_request_error", message: "spending limit reached" } }],
+    [429, { error: { type: "rate_limit_error", message: "monthly spend limit reached" } }],
+  ])("classifies HTTP %i spend exhaustion as quota", async (status, body) => {
+    const { result } = await resultFor(status, body);
+    expect(result).toMatchObject({ kind: "provider_error", category: "quota", status });
+  });
+
+  it("classifies 429 as rate limited and parses retry-after", async () => {
+    const withHeader = await resultFor(429, undefined, { "retry-after": "2.5" });
+    expect(withHeader.result).toMatchObject({
+      kind: "provider_error",
+      category: "rate_limited",
+      status: 429,
+      retryAfterMs: 2500,
+    });
+    const withoutHeader = await resultFor(429);
+    expect(withoutHeader.result).toMatchObject({
+      kind: "provider_error",
+      category: "rate_limited",
+      retryAfterMs: null,
+    });
+  });
+
+  it.each([500, 529])("classifies HTTP %i as overloaded", async (status) => {
+    const { result } = await resultFor(status);
+    expect(result).toMatchObject({ kind: "provider_error", category: "overloaded", status });
+  });
+
+  it("rebuilds thrown fetch errors as a key-free network error", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error(`network failed while using ${CANARY_KEY}`);
+    });
+    const client = new AnthropicFetchClient({
+      apiKey: CANARY_KEY,
+      fetch: fetchMock as typeof fetch,
+    });
+    let clientFailure: unknown;
+    try {
+      await client.messages.create({ model: "claude-haiku-5-5" });
+    } catch (error) {
+      clientFailure = error;
+    }
+    expect(clientFailure).toEqual({
+      category: "network",
+      status: 0,
+      retryAfterMs: null,
+      providerRequestId: null,
+    });
+    expect(Object.keys(clientFailure as object).sort()).toEqual([
+      "category", "providerRequestId", "retryAfterMs", "status",
+    ]);
+    expect(JSON.stringify(clientFailure)).not.toContain(CANARY_KEY);
+
+    const provider = new AnthropicProvider({ client, timeoutMs: 100 });
+    const result = await provider.request(await exampleContext());
+    expect(result).toMatchObject({ kind: "provider_error", category: "network", status: 0 });
+    expect(JSON.stringify(result)).not.toContain(CANARY_KEY);
+  });
+
+  it("keeps unrelated HTTP 400 responses in the bad-output path", async () => {
+    const { result } = await resultFor(400, {
+      error: { type: "invalid_request_error", message: "schema is invalid" },
+    });
+    expect(result).toMatchObject({ kind: "bad_output" });
+  });
+
+  it("uses 8 seconds for routine decisions and 20 seconds for key decisions", async () => {
+    expect(DEFAULT_ROUTINE_TIMEOUT_MS).toBe(8000);
+    expect(DEFAULT_KEY_TIMEOUT_MS).toBe(20_000);
+    const context = await exampleContext();
+    const fake = fakeClient([message(), message()]);
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const provider = new AnthropicProvider({ client: fake.client });
+      await provider.request(context);
+      await provider.request(context, undefined, { importance: "key" });
+      const delays = timer.mock.calls.map((call) => call[1]);
+      expect(delays).toContain(DEFAULT_ROUTINE_TIMEOUT_MS);
+      expect(delays).toContain(DEFAULT_KEY_TIMEOUT_MS);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  it("parses retry-after HTTP dates without producing negative delays", () => {
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    expect(parseRetryAfter("Fri, 05 Dec 2026 00:00:03 GMT", now)).toBe(3000);
+    expect(parseRetryAfter("Fri, 04 Dec 2026 23:59:59 GMT", now)).toBe(0);
+    expect(parseRetryAfter("not-a-delay", now)).toBeNull();
   });
 });
 
