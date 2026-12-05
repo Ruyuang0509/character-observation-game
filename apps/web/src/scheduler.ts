@@ -112,7 +112,7 @@ export class SimulationScheduler {
   paused = true;
   errorResponseCount = 0;
   readonly activeActors = new Set<string>();
-  readonly budgetGuard: BudgetGuard;
+  budgetGuard: BudgetGuard;
   stopState: SchedulerStopState | null = null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -203,6 +203,20 @@ export class SimulationScheduler {
   updateBudgetLimits(limits: Partial<BudgetLimits>): void {
     this.budgetGuard.updateLimits(limits);
     this.syncBudgetStop();
+    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+  }
+
+  /**
+   * Switches to another provider's budget (the mock provider has its own,
+   * unlimited by default, so mock runs never spend the real-model budget).
+   * A stop caused by the old budget is lifted; the new budget is checked at once.
+   */
+  setBudgetGuard(guard: BudgetGuard): void {
+    if (guard === this.budgetGuard) return;
+    this.budgetGuard = guard;
+    if (this.stopState?.reason.startsWith("budget_") === true) this.stopState = null;
+    this.syncBudgetStop();
+    this.callbacks.onStopChange?.(this.stopState);
     this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
   }
 

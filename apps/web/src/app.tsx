@@ -22,8 +22,8 @@ import { assertAnimationsAvailable } from "./animation-registry.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
   BudgetGuard,
-  DEFAULT_BUDGET_LIMITS,
   type BudgetLimits,
+  type BudgetWarning,
   type BudgetUsage,
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
@@ -93,6 +93,16 @@ function downloadSnapshot(snapshot: SaveSnapshot): void {
   URL.revokeObjectURL(url);
 }
 
+const UNLIMITED_BUDGET = {
+  maxCalls: Number.POSITIVE_INFINITY,
+  maxTokens: Number.POSITIVE_INFINITY,
+  maxUsd: Number.POSITIVE_INFINITY,
+} as const;
+
+function limitText(value: number): string {
+  return Number.isFinite(value) ? value.toLocaleString("zh-TW") : "不限";
+}
+
 export function App(): React.JSX.Element {
   const [world, setWorld] = useState<WorldState | null>(null);
   const [displayedEvents, setDisplayedEvents] = useState<CommittedEvent[]>([]);
@@ -111,9 +121,9 @@ export function App(): React.JSX.Element {
   const [hasApiKey, setHasApiKey] = useState(false);
   const [keyRevision, setKeyRevision] = useState(0);
   const [schedulerStop, setSchedulerStop] = useState<SchedulerStopState | null>(null);
-  const [maxCalls, setMaxCalls] = useState(DEFAULT_BUDGET_LIMITS.maxCalls);
-  const [maxTokens, setMaxTokens] = useState(DEFAULT_BUDGET_LIMITS.maxTokens);
-  const [maxUsd, setMaxUsd] = useState(DEFAULT_BUDGET_LIMITS.maxUsd);
+  const [maxCalls, setMaxCalls] = useState(Number.POSITIVE_INFINITY);
+  const [maxTokens, setMaxTokens] = useState(Number.POSITIVE_INFINITY);
+  const [maxUsd, setMaxUsd] = useState(Number.POSITIVE_INFINITY);
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
 
@@ -124,6 +134,8 @@ export function App(): React.JSX.Element {
   const anthropicProvider = useRef<AnthropicProvider | null>(null);
   const provider = useRef<ActiveProvider | null>(null);
   const budgetGuard = useRef<BudgetGuard | null>(null);
+  const mockBudgetGuard = useRef<BudgetGuard | null>(null);
+  const providerKindRef = useRef<ProviderKind>("mock");
   const keyRevisionRef = useRef(0);
   const stopKeyRevision = useRef(0);
   const player = useRef(new PrefixPlayer());
@@ -134,13 +146,18 @@ export function App(): React.JSX.Element {
   const replayResult = useRef<boolean | null>(null);
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
+  const budgetWarning = (warning: BudgetWarning): void => {
+    const labels = { calls: "呼叫次數", tokens: "token 數", usd: "美元金額" } as const;
+    setStatus(`本局${labels[warning.dimension]}已使用八成。`);
+  };
+  // The real-model budget. Only Claude calls count toward it and only it is
+  // reported to /usage; the mock provider has its own budget, unlimited unless
+  // the player sets one (acceptance 1 runs far past 200 mock calls).
   if (budgetGuard.current === null) {
-    budgetGuard.current = new BudgetGuard({
-      onWarning: (warning) => {
-        const labels = { calls: "呼叫次數", tokens: "token 數", usd: "美元金額" } as const;
-        setStatus(`本局${labels[warning.dimension]}已使用八成。`);
-      },
-    });
+    budgetGuard.current = new BudgetGuard({ onWarning: budgetWarning });
+  }
+  if (mockBudgetGuard.current === null) {
+    mockBudgetGuard.current = new BudgetGuard({ limits: UNLIMITED_BUDGET, onWarning: budgetWarning });
   }
   if (anthropicProvider.current === null) {
     const vault = keyVault.current;
@@ -154,7 +171,7 @@ export function App(): React.JSX.Element {
   }
   if (provider.current === null) provider.current = new ActiveProvider(mockProvider.current);
   const activeProvider = provider.current;
-  const activeBudgetGuard = budgetGuard.current;
+  const activeBudgetGuard = mockBudgetGuard.current;
   if (usageReports.current === null) {
     usageReports.current = new UsageReportQueue({
       storage: localStorage,
@@ -175,6 +192,7 @@ export function App(): React.JSX.Element {
   const worldConfig = BUILT_IN_WORLD_CONFIG;
 
   const queueUsageReport = useCallback(() => {
+    if (providerKindRef.current !== "anthropic") return;
     const runId = api.current.runId;
     if (runId === null) return;
     const lockEpoch = api.current.lockEpoch;
@@ -188,6 +206,14 @@ export function App(): React.JSX.Element {
     };
     activeUsageReports.queue(report, { runId, lockEpoch });
   }, [activeUsageReports]);
+
+  const resetClaudeBudgetUsage = (usage: Partial<BudgetUsage> = {}): void => {
+    if (scheduler.current?.budgetGuard === budgetGuard.current) {
+      scheduler.current?.resetBudgetUsage(usage);
+    } else {
+      budgetGuard.current?.resetUsage(usage);
+    }
+  };
 
   const restoreRunUsage = useCallback((report: UsageReport) => {
     const restoredTokens = {
@@ -208,7 +234,7 @@ export function App(): React.JSX.Element {
     });
     usageMeter.current = meter;
     setUsageTotals(meter.totals);
-    scheduler.current?.resetBudgetUsage({
+    resetClaudeBudgetUsage({
       calls: report.calls,
       tokens: report.input_tokens
         + report.output_tokens
@@ -223,7 +249,9 @@ export function App(): React.JSX.Element {
     if (runId !== null) activeUsageReports.discard(runId);
     usageMeter.current = new UsageMeter();
     setUsageTotals(EMPTY_USAGE_TOTALS);
-    scheduler.current?.resetBudgetUsage();
+    resetClaudeBudgetUsage();
+    mockBudgetGuard.current?.resetUsage();
+    if (scheduler.current?.budgetGuard === mockBudgetGuard.current) scheduler.current?.resetBudgetUsage();
     if (scheduler.current?.stopState?.reason.startsWith("budget_") === true) {
       scheduler.current.clearStop();
     }
@@ -318,6 +346,7 @@ export function App(): React.JSX.Element {
         queueUsageReport();
       },
       beforeProviderRequest: async () => {
+        if (providerKindRef.current !== "anthropic") return true;
         const runId = api.current.runId;
         return runId === null || await activeUsageReports.flush(runId);
       },
@@ -362,6 +391,15 @@ export function App(): React.JSX.Element {
     activeProvider.select(providerKind === "anthropic"
       ? anthropicProvider.current as AnthropicProvider
       : mockProvider.current);
+    providerKindRef.current = providerKind;
+    const guard = providerKind === "anthropic" ? budgetGuard.current : mockBudgetGuard.current;
+    if (guard !== null) {
+      scheduler.current?.setBudgetGuard(guard);
+      setMaxCalls(guard.limits.maxCalls);
+      setMaxTokens(guard.limits.maxTokens);
+      setMaxUsd(guard.limits.maxUsd);
+      setBudgetUsage(guard.usage);
+    }
     scheduler.current?.pause();
   }, [activeProvider, providerKind]);
 
@@ -567,8 +605,9 @@ export function App(): React.JSX.Element {
   }, [displayedEvents]);
 
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
-    const value = Number.isFinite(rawValue) ? Math.max(0, rawValue) : 0;
-    const normalized = dimension === "maxUsd" ? value : Math.floor(value);
+    // An empty field means no limit (the mock provider's default).
+    const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
+    const normalized = dimension === "maxUsd" || !Number.isFinite(value) ? value : Math.floor(value);
     if (dimension === "maxCalls") setMaxCalls(normalized);
     if (dimension === "maxTokens") setMaxTokens(normalized);
     if (dimension === "maxUsd") setMaxUsd(normalized);
@@ -793,7 +832,8 @@ export function App(): React.JSX.Element {
                   type="number"
                   min="0"
                   step="1"
-                  value={maxCalls}
+                  value={Number.isFinite(maxCalls) ? maxCalls : ""}
+                  placeholder="不限"
                   onChange={(event) => { updateBudgetLimit("maxCalls", event.currentTarget.valueAsNumber); }}
                 />
               </label>
@@ -803,7 +843,8 @@ export function App(): React.JSX.Element {
                   type="number"
                   min="0"
                   step="1"
-                  value={maxTokens}
+                  value={Number.isFinite(maxTokens) ? maxTokens : ""}
+                  placeholder="不限"
                   onChange={(event) => { updateBudgetLimit("maxTokens", event.currentTarget.valueAsNumber); }}
                 />
               </label>
@@ -813,16 +854,17 @@ export function App(): React.JSX.Element {
                   type="number"
                   min="0"
                   step="0.01"
-                  value={maxUsd}
+                  value={Number.isFinite(maxUsd) ? maxUsd : ""}
+                  placeholder="不限"
                   onChange={(event) => { updateBudgetLimit("maxUsd", event.currentTarget.valueAsNumber); }}
                 />
               </label>
             </div>
 
             <dl className="usage-summary">
-              <div><dt>目前呼叫</dt><dd>{budgetUsage.calls}／{maxCalls}</dd></div>
-              <div><dt>目前 token</dt><dd>{budgetUsage.tokens.toLocaleString("zh-TW")}／{maxTokens.toLocaleString("zh-TW")}</dd></div>
-              <div><dt>目前費用</dt><dd>US${budgetUsage.usd.toFixed(4)}／US${maxUsd.toFixed(2)}</dd></div>
+              <div><dt>目前呼叫</dt><dd>{budgetUsage.calls}／{limitText(maxCalls)}</dd></div>
+              <div><dt>目前 token</dt><dd>{budgetUsage.tokens.toLocaleString("zh-TW")}／{limitText(maxTokens)}</dd></div>
+              <div><dt>目前費用</dt><dd>US${budgetUsage.usd.toFixed(4)}／{Number.isFinite(maxUsd) ? "US$" + maxUsd.toFixed(2) : "不限"}</dd></div>
               <div><dt>快取命中率</dt><dd>{(usageTotals.cacheHitRate * 100).toFixed(1)}%</dd></div>
             </dl>
 

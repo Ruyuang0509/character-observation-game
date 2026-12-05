@@ -465,6 +465,32 @@ describe("SimulationScheduler 錯誤處理", () => {
     scheduler.stop();
   });
 
+  it("換成另一份預算後解除舊預算的停止，且不再扣舊預算", async () => {
+    const backend = new FakeBackend();
+    const provider = new MockProvider("normal");
+    const claudeBudget = new BudgetGuard({ limits: { maxCalls: 2 } });
+    const mockBudget = new BudgetGuard({
+      limits: { maxCalls: Number.POSITIVE_INFINITY, maxTokens: Number.POSITIVE_INFINITY, maxUsd: Number.POSITIVE_INFINITY },
+    });
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      budgetGuard: claudeBudget,
+      intervalMs: 60_000,
+    });
+    for (let index = 0; index < 3; index += 1) await runOnce(scheduler);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+
+    scheduler.setBudgetGuard(mockBudget);
+    expect(scheduler.stopState).toBeNull();
+    for (let index = 0; index < 4; index += 1) await runOnce(scheduler);
+    expect(provider.requestCount).toBe(6);
+    expect(claudeBudget.usage.calls).toBe(2);
+    expect(mockBudget.usage.calls).toBe(4);
+
+    scheduler.setBudgetGuard(claudeBudget);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+    scheduler.stop();
+  });
+
   it.each([
     {
       label: "token",
