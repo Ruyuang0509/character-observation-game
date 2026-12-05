@@ -1,43 +1,759 @@
 <!doctype html>
 <html lang="zh-Hant-TW">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>雨夜留聲室｜主觀察畫面</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>雨夜劇場 × 公寓手記｜主觀察畫面</title>
 <style>
-:root{color-scheme:dark;--page:#171a1d;--surface:#22262a;--raised:#2b3035;--deep:#1b1f22;--ink:#f1eee8;--muted:#b8b2a8;--accent:#79b8a8;--accent-ink:#10201d;--info:#8cafe0;--warning:#e4b761;--danger:#e07a72;--border:#596168;--focus:#b8e1d6;--secret:#c8a7d9;--fallback:#d7a86e;--xq:#d78391;--az:#6ea4d0;--ww:#87b98b;--s1:.25rem;--s2:.5rem;--s3:.75rem;--s4:1rem;--s5:1.25rem;--s6:1.5rem;--fs-xs:.72rem;--fs-sm:.82rem;--fs-md:.94rem;--fs-lg:1.08rem;--fs-xl:1.35rem;--r-sm:.25rem;--r-md:.5rem;--r-lg:.75rem;--shadow:0 .75rem 2rem rgba(0,0,0,.28);--fast:140ms;--ease:ease-out;--max:87rem;--events:16rem;--chars:18rem;--chars-compact:17.5rem;--control:2.5rem;--scene-base:#343433}
-*{box-sizing:border-box}html{background:var(--page)}body{min-width:20rem;margin:0;background:var(--page);color:var(--ink);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei UI","PingFang TC",sans-serif;font-size:var(--fs-md);line-height:1.5}button,select{font:inherit}button{white-space:nowrap}button,select,a,[tabindex]{outline:none}button:focus-visible,select:focus-visible,a:focus-visible,[tabindex]:focus-visible{box-shadow:0 0 0 2px var(--page),0 0 0 4px var(--focus)}button{min-height:var(--control);border:1px solid var(--border);border-radius:var(--r-sm);background:var(--raised);color:var(--ink);cursor:pointer;transition:border-color var(--fast) var(--ease),background-color var(--fast) var(--ease),color var(--fast) var(--ease)}button:hover{border-color:var(--accent)}button[aria-pressed=true],.primary{border-color:var(--accent);background:var(--accent);color:var(--accent-ink);font-weight:700}.app{width:min(100%,var(--max));min-height:100vh;margin:auto;padding:var(--s4) var(--s5) var(--s5)}.topbar,.transport,.switcher,.sim-footer{border:1px solid var(--border);background:var(--surface)}.topbar{display:flex;align-items:center;gap:var(--s4);min-height:4rem;padding:var(--s3) var(--s4);border-radius:var(--r-lg) var(--r-lg) 0 0}.brand{min-width:14rem}.kicker{color:var(--muted);font-size:var(--fs-xs)}h1{margin:0;font-size:var(--fs-xl);line-height:1.2}.top-meta{display:flex;align-items:center;gap:var(--s4);margin-right:auto;color:var(--muted);font-variant-numeric:tabular-nums}.playing{color:var(--accent);font-weight:700}.top-actions{display:flex;gap:var(--s2)}.top-actions button{padding:var(--s2) var(--s3)}.budget{border-color:var(--warning);color:var(--warning)}.transport{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s3);padding:var(--s3) var(--s4);border-top:0}.transport-group,.speed,.transport-state{display:flex;align-items:center;gap:var(--s2)}.transport-group button{padding:var(--s2) var(--s4)}.speed button{min-width:3rem;padding:var(--s2)}.transport-state{margin-left:auto;color:var(--muted);font-size:var(--fs-sm)}.chip{display:inline-flex;align-items:center;gap:var(--s2);min-height:var(--control);padding:var(--s2) var(--s3);border-left:3px solid var(--info);background:var(--raised);color:var(--ink)}.chip.warn{border-left-color:var(--warning)}.switcher{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:var(--s3);padding:var(--s2) var(--s4);border-top-style:dashed;color:var(--muted)}.prototype-label{display:grid;line-height:1.25}.prototype-label strong{color:var(--ink);font-size:var(--fs-sm)}.prototype-label small{font-size:var(--fs-xs)}.state-buttons{display:flex;gap:var(--s2);overflow-x:auto;padding:var(--s1);scrollbar-color:var(--border) var(--surface)}.state-buttons button{flex:0 0 auto;min-height:2rem;padding:var(--s1) var(--s3);font-size:var(--fs-xs)}.state-picker{display:grid;gap:var(--s1);font-size:var(--fs-xs)}.state-picker select{min-height:2rem;max-width:14rem;padding:var(--s1) var(--s2);border:1px solid var(--border);border-radius:var(--r-sm);background:var(--raised);color:var(--ink)}.state-display{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:var(--s3);min-height:3rem;padding:var(--s2) var(--s4);border-right:1px solid var(--border);border-left:4px solid var(--info);background:var(--deep);color:var(--muted)}.state-display[data-tone=warning]{border-left-color:var(--warning)}.state-display[data-tone=danger]{border-left-color:var(--danger)}.state-display[data-tone=fallback]{border-left-color:var(--fallback)}.state-display[data-blocking=true]{min-height:6rem;border-top:4px solid var(--danger);background:var(--raised)}.state-display strong{color:var(--ink)}.state-symbol{font-size:var(--fs-lg);font-weight:800}.state-action{color:var(--accent)}.workspace{display:grid;grid-template-columns:var(--events) minmax(28rem,1fr) var(--chars);gap:var(--s4);padding:var(--s4) 0}.panel{min-width:0;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);overflow:hidden}.panel-header{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);min-height:3rem;padding:var(--s3) var(--s4);border-bottom:1px solid var(--border)}.panel-header h2{margin:0;font-size:var(--fs-lg);white-space:nowrap}.panel-header small{color:var(--muted)}.event-panel .panel-header{align-items:flex-start;flex-direction:column}.event-panel .tabs{width:100%}.event-panel .tabs button{flex:1}.tabs,.perspectives,.char-tabs{display:flex;gap:var(--s1)}.tabs button,.perspectives button,.char-tabs button{min-height:2.2rem;padding:var(--s1) var(--s2);border-color:transparent;background:transparent;color:var(--muted)}.tabs button[aria-selected=true],.perspectives button[aria-pressed=true],.char-tabs button[aria-selected=true]{border-color:var(--accent);background:var(--raised);color:var(--ink)}.perspective-block{padding:var(--s3) var(--s4);border-bottom:1px solid var(--border)}.perspective-label{display:block;margin-bottom:var(--s2);color:var(--muted);font-size:var(--fs-xs)}.perspectives button{flex:1}.event-list{max-height:39rem;margin:0;padding:0;overflow-y:auto;list-style:none;scrollbar-color:var(--border) var(--surface)}.event-row{padding:var(--s4);border-bottom:1px solid var(--border)}.event-row.current{border-left:4px solid var(--accent);background:var(--raised)}.event-meta{display:flex;justify-content:space-between;gap:var(--s2);color:var(--muted);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}.event-row p{margin:var(--s2) 0}.event-row blockquote{margin:var(--s2) 0;padding-left:var(--s3);border-left:2px solid var(--ww)}.perceived{color:var(--info);font-size:var(--fs-xs)}.source{color:var(--muted);font-size:var(--fs-xs)}.secret-note{margin:var(--s3);padding:var(--s3);border:1px solid var(--secret);border-radius:var(--r-sm);color:var(--secret);font-size:var(--fs-sm)}.scene-panel{align-self:start;background:var(--deep)}.scene-wrap{position:relative;aspect-ratio:16/10;margin:var(--s4);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--scene-base);box-shadow:var(--shadow)}.scene-wrap svg{display:block;width:100%;height:100%}.scene-caption{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s3);padding:0 var(--s4) var(--s4);color:var(--muted);font-size:var(--fs-sm)}.scene-objects{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:var(--s2)}.scene-objects button{min-height:2rem;padding:var(--s1) var(--s2);font-size:var(--fs-xs)}.event-jump{display:none;color:var(--accent)}.character-panel .panel-header{align-items:flex-start;flex-direction:column}.char-tabs{width:100%}.char-tabs button{flex:1}.character-summary{padding:var(--s4)}.character-heading{display:flex;align-items:center;justify-content:space-between;gap:var(--s3)}.character-heading h3{margin:0;font-size:var(--fs-xl)}.location{color:var(--info)}.decision{margin:var(--s3) 0;padding:var(--s3);border-left:4px solid var(--info);background:var(--raised)}.decision strong{display:block}.decision small{color:var(--muted)}.stat-list{margin:0}.stat-list div{display:grid;grid-template-columns:5rem 1fr;gap:var(--s3);padding:var(--s2) 0;border-bottom:1px solid var(--border)}.stat-list dt{color:var(--muted)}.stat-list dd{margin:0}.needs,.relationships{margin-top:var(--s4)}.needs h4,.relationships h4,.usage h4{margin:0 0 var(--s3);font-size:var(--fs-md)}.need-row{display:grid;grid-template-columns:3.5rem 1fr 2rem;align-items:center;gap:var(--s2);margin-bottom:var(--s2);font-size:var(--fs-sm)}.meter{height:.5rem;border:1px solid var(--border);background:var(--page)}.meter span{display:block;height:100%;background:var(--accent)}.m35{width:35%}.m40{width:40%}.m52{width:52%}.meter .m67{width:67%;background:var(--warning)}.relation-row{display:grid;grid-template-columns:1fr auto;gap:var(--s2);padding:var(--s2) 0;border-top:1px solid var(--border);font-size:var(--fs-sm)}.relation-row span:last-child{color:var(--muted)}.knowledge-token{display:inline-flex;align-items:center;gap:var(--s1);margin-top:var(--s3);padding:var(--s2);border:1px solid var(--secret);border-radius:var(--r-sm);color:var(--secret);font-size:var(--fs-xs)}.usage{padding:var(--s4);border-top:1px solid var(--border);background:var(--deep)}.usage-row{display:grid;grid-template-columns:4.5rem 1fr auto;align-items:center;gap:var(--s2);margin:var(--s2) 0;font-size:var(--fs-xs)}progress{width:100%;height:.55rem;accent-color:var(--warning)}.usage small{display:block;margin-top:var(--s2);color:var(--muted)}.sim-footer{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--s3);padding:var(--s3) var(--s4);border-radius:0 0 var(--r-lg) var(--r-lg);font-size:var(--fs-sm)}.sim-footer strong{display:block}.sim-footer span{color:var(--muted)}.sim-footer strong{color:var(--ink)}.sim-footer .model strong{color:var(--info)}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-@media(max-width:70rem){.app{padding:var(--s3)}.brand{min-width:auto}.workspace{grid-template-columns:minmax(28rem,1fr) var(--chars-compact)}.scene-panel{grid-column:1;grid-row:1}.character-panel{grid-column:2;grid-row:1}.event-panel{grid-column:1/-1;grid-row:2}.event-list{display:grid;grid-template-columns:repeat(3,1fr);max-height:16rem}.event-row{border-right:1px solid var(--border)}.secret-note{grid-column:1/-1}.speed button{display:none}.speed select{display:block;min-height:var(--control);padding:var(--s2);border:1px solid var(--border);border-radius:var(--r-sm);background:var(--raised);color:var(--ink)}.top-meta span:first-child{display:none}.event-jump{display:inline-flex}}
-@media(min-width:70.01rem){.speed select{display:none}}
-@media(max-width:52rem){.topbar{align-items:flex-start;flex-wrap:wrap}.top-meta{order:3;width:100%}.top-actions{margin-left:auto}.top-actions .secondary{display:none}.transport-state{width:100%;margin-left:0;overflow-x:auto}.switcher{grid-template-columns:1fr}.state-display{grid-template-columns:auto 1fr}.state-action{grid-column:2}.workspace{grid-template-columns:1fr}.scene-panel,.character-panel,.event-panel{grid-column:1}.scene-panel{grid-row:1}.character-panel{grid-row:2}.event-panel{grid-row:3}.event-list{grid-template-columns:1fr}.scene-wrap{margin:var(--s2)}.sim-footer{grid-template-columns:1fr}}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto;transition-duration:.01ms;animation-duration:.01ms;animation-iteration-count:1}}
+:root{
+  color-scheme:dark;
+  --color-page:#171a1d;--color-surface:#22262a;--color-raised:#2b3035;--color-deep:#1b1f22;
+  --color-ink:#f1eee8;--color-muted:#b8b2a8;--color-accent:#79b8a8;--color-accent-ink:#10201d;
+  --color-info:#8cafe0;--color-warning:#e4b761;--color-danger:#e07a72;--color-border:#596168;
+  --color-focus:#b8e1d6;--color-secret:#c8a7d9;--color-fallback:#d7a86e;
+  --color-paper:#e8ddc8;--color-paper-ink:#302a24;--color-dev:#f0c85b;--color-dev-ink:#201b10;
+  --color-scene-base:#c7b28e;--color-scene-overlay:rgba(27,31,34,.9);--color-bubble:#f4f0e8;--color-bubble-ink:#171a1d;
+  --color-xq:#d78391;--color-az:#6ea4d0;--color-ww:#87b98b;
+  --font-ui:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei UI","PingFang TC",sans-serif;
+  --font-narrative:var(--font-ui);
+  --space-1:.25rem;--space-2:.5rem;--space-3:.75rem;--space-4:1rem;--space-5:1.25rem;
+  --size-xs:.72rem;--size-sm:.82rem;--size-md:.92rem;--size-lg:1.1rem;--size-xl:1.35rem;--size-bubble:clamp(.7rem,1.05vw,.92rem);
+  --radius-sm:.2rem;--radius-md:.45rem;--control-h:2.25rem;--dock-h:9.75rem;--dev-safe-space:4rem;--bubble-tail-offset:-.45rem;
+  --rail-w:13rem;--summary-w:19rem;--summary-rail-w:16rem;--layout-gap:1rem;--page-pad:1rem;
+  --shadow-stage:0 .8rem 2rem rgba(0,0,0,.34);--shadow-bubble:0 .3rem .7rem rgba(0,0,0,.25);--duration-fast:140ms;--ease-standard:ease-out;
+  --z-banner:4;--z-bubble:3;--z-dev:20;--unknown-opacity:.28;
+}
+*{box-sizing:border-box}
+html{background:var(--color-page)}
+body{min-width:20rem;margin:0;padding-bottom:var(--dev-safe-space);background:var(--color-page);color:var(--color-ink);font-family:var(--font-ui);font-size:var(--size-md);line-height:1.45}
+button,select,summary{font:inherit}
+button,select{min-height:var(--control-h);border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-raised);color:var(--color-ink)}
+button{padding:var(--space-1) var(--space-3);cursor:pointer;transition:border-color var(--duration-fast) var(--ease-standard),background-color var(--duration-fast) var(--ease-standard)}
+button:hover{border-color:var(--color-accent)}
+button[aria-pressed="true"],.primary{border-color:var(--color-accent);background:var(--color-accent);color:var(--color-accent-ink);font-weight:700}
+button:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--color-focus);outline-offset:2px}
+[hidden][hidden]{display:none}
+.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.app{width:100%;max-width:90rem;margin:0 auto;padding:var(--page-pad)}
+.control-bar{display:flex;align-items:center;gap:var(--space-3);min-height:3.35rem;padding:var(--space-2) var(--space-3);border:1px solid var(--color-border);background:var(--color-surface)}
+.identity{display:flex;align-items:baseline;gap:var(--space-3);min-width:13rem}
+.identity h1{margin:0;font-family:var(--font-narrative);font-size:var(--size-lg);font-weight:600}
+.identity time{color:var(--color-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.transport,.speed{display:flex;align-items:center;gap:var(--space-1)}
+.transport button,.speed button{white-space:nowrap}
+.speed button{min-width:2.6rem;padding-inline:var(--space-2)}
+.control-status{margin-left:auto;color:var(--color-muted);white-space:nowrap}
+.budget-detail{position:relative}
+.budget-detail summary{min-height:var(--control-h);padding:var(--space-2) var(--space-3);border:1px solid var(--color-warning);border-radius:var(--radius-sm);color:var(--color-warning);cursor:pointer;list-style:none;white-space:nowrap}
+.budget-detail summary::-webkit-details-marker{display:none}
+.budget-detail[data-tone="danger"] summary{border-color:var(--color-danger);color:var(--color-danger)}
+.budget-detail[data-tone="danger"] .budget-popover{border-color:var(--color-danger)}
+.budget-popover{position:absolute;z-index:var(--z-banner);right:0;width:17rem;margin-top:var(--space-2);padding:var(--space-3);border:1px solid var(--color-warning);background:var(--color-surface)}
+.budget-popover p{margin:0 0 var(--space-2)}
+.budget-popover small{color:var(--color-muted)}
+.perspective-banner{display:flex;align-items:center;gap:var(--space-3);margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-left:4px solid var(--color-info);background:var(--color-raised)}
+.perspective-banner strong{margin-right:auto}
+.status-notice{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--space-3);margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-left:4px solid var(--color-info);background:var(--color-deep)}
+.status-notice[data-tone="warning"]{border-left-color:var(--color-warning)}
+.status-notice[data-tone="danger"]{border-left-color:var(--color-danger)}
+.status-notice[data-tone="fallback"]{border-left-color:var(--color-fallback)}
+.status-notice small{color:var(--color-muted)}
+.hard-stop{margin-top:var(--space-2);padding:var(--space-4) var(--space-5);border-top:4px solid var(--color-danger);border-right:1px solid var(--color-danger);border-bottom:1px solid var(--color-danger);border-left:1px solid var(--color-danger);background:var(--color-surface)}
+.hard-stop h2{margin:0 0 var(--space-2);font-size:var(--size-xl)}
+.hard-stop p{max-width:70ch;margin:0 0 var(--space-3);color:var(--color-muted)}
+.hard-actions{display:flex;flex-wrap:wrap;gap:var(--space-2)}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) var(--summary-w);grid-template-areas:"stage summary" "events summary";gap:var(--layout-gap);margin-top:var(--layout-gap);align-items:start}
+.stage{grid-area:stage;min-width:0}
+.scene-wrap{position:relative;width:100%;aspect-ratio:16/10;overflow:hidden;border:1px solid var(--color-border);background:var(--color-scene-base);box-shadow:var(--shadow-stage)}
+.scene-wrap svg{display:block;width:100%;height:100%}
+.scene-label{position:absolute;z-index:var(--z-bubble);top:var(--space-3);left:var(--space-3);padding:var(--space-1) var(--space-2);border-left:3px solid var(--color-warning);background:var(--color-scene-overlay);color:var(--color-ink);font-size:var(--size-xs)}
+.speech-bubble{position:absolute;z-index:var(--z-bubble);max-width:30%;padding:var(--space-2) var(--space-3);border:2px solid var(--speaker);border-radius:var(--radius-sm);background:var(--color-bubble);color:var(--color-bubble-ink);font-size:var(--size-bubble);line-height:1.35;box-shadow:var(--shadow-bubble)}
+.bubble-text{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere;line-break:strict}
+.speech-bubble::after{content:"";position:absolute;width:.7rem;height:.7rem;border-right:2px solid var(--speaker);border-bottom:2px solid var(--speaker);background:var(--color-bubble);transform:rotate(45deg)}
+.bubble-az{--speaker:var(--color-az);top:11%;left:1%;max-width:25%}
+.bubble-az::after{right:var(--bubble-tail-offset);bottom:18%;transform:rotate(-45deg)}
+.bubble-ww{--speaker:var(--color-ww);top:44%;left:64%}
+.bubble-ww::after{left:var(--bubble-tail-offset);bottom:18%;transform:rotate(135deg)}
+.perspective-cue{position:absolute;z-index:var(--z-banner);padding:var(--space-1) var(--space-2);border:1px solid var(--color-info);background:var(--color-deep);color:var(--color-ink);font-size:var(--size-xs)}
+.cue-az{top:23%;left:1%}.cue-ww{top:57%;left:64%}
+.out-of-perspective{transition:opacity var(--duration-fast) var(--ease-standard)}
+.perspective-locked .out-of-perspective{opacity:var(--unknown-opacity)}
+.scene-summary{display:flex;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) 0;color:var(--color-muted);font-size:var(--size-sm)}
+.scene-summary p{margin:0}
+.scene-summary strong{color:var(--color-ink)}
+.scene-actions{display:flex;gap:var(--space-2);flex:0 0 auto}
+.character-summary{grid-area:summary;min-width:0;border:1px solid var(--color-border);background:var(--color-surface)}
+.summary-head{padding:var(--space-3);border-bottom:1px solid var(--color-border)}
+.summary-head h2{margin:0 0 var(--space-2);font-size:var(--size-lg)}
+.character-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-1)}
+.character-tabs button{padding-inline:var(--space-1)}
+.character-tabs button[aria-selected="true"]{border-color:var(--color-az);background:var(--color-raised)}
+.character-body{padding:var(--space-4)}
+.character-title{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-2)}
+.character-title h3{margin:0;font-size:var(--size-xl)}
+.character-title span{color:var(--color-info);font-size:var(--size-sm)}
+.current-action{margin:var(--space-3) 0;padding-left:var(--space-3);border-left:3px solid var(--color-az)}
+.current-action strong{display:block}
+.current-action small{color:var(--color-muted)}
+.facts{margin:0}
+.facts div{display:grid;grid-template-columns:4.6rem minmax(0,1fr);gap:var(--space-2);padding:var(--space-2) 0;border-bottom:1px solid var(--color-border)}
+.facts dt{color:var(--color-muted)}
+.facts dd{min-width:0;margin:0;overflow-wrap:anywhere}
+.unknown-info{transition:opacity var(--duration-fast) var(--ease-standard)}
+.perspective-locked .unknown-info{opacity:.38}
+.locked-copy{color:var(--color-muted)}
+.needs{margin-top:var(--space-4)}
+.needs h4,.relation h4{margin:0 0 var(--space-2);font-size:var(--size-md)}
+.need{display:grid;grid-template-columns:3rem minmax(0,1fr) 2rem;align-items:center;gap:var(--space-2);margin-top:var(--space-2);font-size:var(--size-sm)}
+.meter{height:.45rem;border:1px solid var(--color-border);background:var(--color-page)}
+.meter span{display:block;height:100%;background:var(--color-accent)}
+.meter .m67{width:67%;background:var(--color-warning)}.m35{width:35%}.m40{width:40%}.m52{width:52%}
+.relation{margin-top:var(--space-4)}
+.relation p{margin:0;padding:var(--space-2) 0;border-top:1px solid var(--color-border);font-size:var(--size-sm)}
+.secret-note{margin-top:var(--space-4);padding:var(--space-2);border:1px solid var(--color-secret);color:var(--color-secret);font-size:var(--size-xs)}
+.event-log{grid-area:events;min-width:0;min-height:var(--dock-h);border:1px solid var(--color-border);background:var(--color-surface)}
+.event-head{display:flex;align-items:center;gap:var(--space-3);min-height:2.75rem;padding:var(--space-2) var(--space-3);border-bottom:1px solid var(--color-border)}
+.event-head h2{margin:0;font-size:var(--size-md)}
+.event-head span{margin-right:auto;color:var(--color-muted);font-size:var(--size-xs)}
+.event-head button{min-height:1.95rem;font-size:var(--size-xs)}
+.event-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0;padding:0;list-style:none}
+.event-row{min-width:0;border-right:1px solid var(--color-border)}
+.event-row:nth-child(n+4){display:none}
+.event-detail{min-width:0;height:100%}
+.event-detail summary{padding:var(--space-2) var(--space-3);cursor:pointer;list-style:none}
+.event-detail summary::-webkit-details-marker{display:none}
+.event-detail[open] summary{border-left:4px solid var(--color-accent)}
+.event-meta{display:flex;justify-content:space-between;gap:var(--space-2);color:var(--color-muted);font-size:var(--size-xs);font-variant-numeric:tabular-nums}
+.event-meta>*{min-width:0}.event-meta time{white-space:nowrap}.event-meta span{text-align:right;overflow-wrap:anywhere}
+.event-detail summary p{margin:var(--space-1) 0 0;overflow-wrap:anywhere}
+.event-paper{margin:0 var(--space-3) var(--space-3);padding:var(--space-2);background:var(--color-paper);color:var(--color-paper-ink);font-size:var(--size-sm);overflow-wrap:anywhere}
+.event-paper small{display:block;margin-top:var(--space-1)}
+.rail-mode .workspace{grid-template-columns:var(--rail-w) minmax(56rem,1fr) var(--summary-rail-w);grid-template-areas:"events stage summary"}
+.rail-mode .event-log{height:auto;max-height:calc(100vh - 5.5rem)}
+.rail-mode .event-head{align-items:flex-start;flex-direction:column}
+.rail-mode .event-head span{margin-right:0}
+.rail-mode .event-list{display:block;height:auto;max-height:calc(100vh - 11rem)}
+.rail-mode .event-row{display:block;border-right:0;border-bottom:1px solid var(--color-border)}
+.rail-mode .event-detail summary{padding:var(--space-3)}
+.rail-mode .event-paper{margin-inline:var(--space-2)}
+.rail-mode .summary-head,.rail-mode .character-body{padding-inline:var(--space-3)}
+.rail-mode .scene-summary{padding-bottom:0}
+.dev-tools{position:fixed;z-index:var(--z-dev);bottom:var(--space-3);left:var(--space-3);width:min(26rem,calc(100vw - 2rem))}
+.dev-tools>summary{position:relative;width:max-content;padding:var(--space-2) var(--space-3) var(--space-2) var(--space-4);border:1px solid var(--color-dev);background:var(--color-deep);color:var(--color-ink);font-size:var(--size-xs);font-weight:700;cursor:pointer;list-style:none}
+.dev-tools>summary::before{content:"";position:absolute;inset:0 auto 0 0;width:var(--space-2);background:repeating-linear-gradient(135deg,var(--color-dev) 0,var(--color-dev) var(--space-1),var(--color-dev-ink) var(--space-1),var(--color-dev-ink) var(--space-2))}
+.dev-tools>summary::-webkit-details-marker{display:none}
+.dev-tools[open]>summary{border-bottom-color:var(--color-deep);color:var(--color-dev)}
+.dev-tools[open] .dev-closed-label,.dev-tools:not([open]) .dev-open-label{display:none}
+.dev-panel{max-height:70vh;padding:var(--space-3);overflow:auto;border:2px solid var(--color-dev);background:var(--color-deep)}
+.dev-panel h2{margin:0;font-size:var(--size-lg);color:var(--color-dev)}
+.dev-panel p{margin:var(--space-1) 0 var(--space-3);color:var(--color-muted);font-size:var(--size-xs)}
+.dev-panel-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-3)}
+.dev-panel label{display:grid;gap:var(--space-1)}
+.dev-panel select{width:100%;padding-inline:var(--space-2)}
+.dev-shortcuts{display:flex;flex-wrap:wrap;gap:var(--space-1);margin-top:var(--space-3)}
+.dev-shortcuts button{min-height:2rem;font-size:var(--size-xs)}
+.dev-reset{margin-top:var(--space-3)}
+.character .name-tag{opacity:0;transition:opacity var(--duration-fast) var(--ease-standard)}
+.character:hover .name-tag,.character:focus .name-tag{opacity:1}
+.character:focus{outline:none}
+.character:focus .focus-ring{stroke:var(--color-focus);stroke-width:4}
+@media(max-width:68.75rem){
+  .app{width:64rem;max-width:100%;padding:var(--page-pad)}
+  .workspace,.rail-mode .workspace{grid-template-columns:45rem 16rem;grid-template-areas:"stage summary" "events events"}
+  .event-log,.rail-mode .event-log{height:auto;max-height:none}
+  .event-list,.rail-mode .event-list{display:block;height:auto;max-height:none}
+  .event-row,.rail-mode .event-row{display:block;border-right:0;border-bottom:1px solid var(--color-border)}
+  .event-row:nth-child(n+4),.rail-mode .event-row:nth-child(n+4){display:block}
+  .event-head,.rail-mode .event-head{align-items:center;flex-direction:row}
+  .event-head span,.rail-mode .event-head span{margin-right:auto}
+  #pin-log{display:none}
+  .control-status{display:none}
+  .speed button:not([aria-pressed="true"]){display:none}
+  .scene-summary{align-items:flex-start}
+}
+@media(max-width:88.99rem) and (min-width:68.76rem){#pin-log{display:none}}
+@media(max-width:47rem){
+  :root{--page-pad:.75rem}
+  .app{width:100%}
+  .control-bar{align-items:flex-start;flex-wrap:wrap}
+  .identity{width:100%;min-width:0}
+  .transport{margin-right:auto}
+  .budget-detail{margin-left:auto}
+  .workspace,.rail-mode .workspace{grid-template-columns:minmax(0,1fr);grid-template-areas:"stage" "summary" "events"}
+  .scene-label{display:none}
+  .speech-bubble{max-width:46%;padding:var(--space-1) var(--space-2);font-size:var(--size-xs)}
+  .scene-summary{display:block}
+  .scene-actions{margin-top:var(--space-2)}
+  .event-head{align-items:flex-start;flex-wrap:wrap}
+  .event-head span{width:100%}
+  .status-notice{grid-template-columns:auto 1fr}
+  .status-notice small{grid-column:2}
+  .perspective-banner{align-items:flex-start;flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
 </style>
 </head>
 <body>
-<div class="app">
-<header class="topbar"><div class="brand"><div class="kicker">角色觀察屋</div><h1>雨夜公寓</h1></div><div class="top-meta"><span>週五，雨勢未歇</span><strong>18:37</strong><span class="playing" id="play-status">◆ 播放中</span></div><nav class="top-actions" aria-label="全域操作"><button class="budget" type="button">△ 預算接近上限 82%</button><button class="secondary" type="button">儲存</button><button class="secondary" type="button">設定</button></nav></header>
-<section class="transport" aria-label="時間控制"><div class="transport-group"><button class="primary" id="play-toggle" type="button" aria-pressed="true">暫停</button><button id="next-event" type="button">下一事件</button></div><div class="speed" aria-label="播放速度"><button type="button" data-speed="0.5">0.5×</button><button type="button" data-speed="1" aria-pressed="true">1×</button><button type="button" data-speed="2">2×</button><button type="button" data-speed="4">4×</button><label class="visually-hidden" for="speed-select">播放速度</label><select id="speed-select"><option>0.5×</option><option selected>1×</option><option>2×</option><option>4×</option></select></div><div class="transport-state"><span class="chip warn">▽ 緩衝偏低：正在準備後續事件</span><span class="chip">⋯ 小晴準備決定 4.2 秒</span></div></section>
-<section class="switcher" aria-labelledby="switch-title"><div class="prototype-label"><strong id="switch-title">原型工具｜樣稿切換</strong><small>僅供檢視狀態，非正式遊戲介面</small></div><div class="state-buttons" role="group" aria-label="常用特殊狀態樣稿"><button type="button" data-state="thinking" aria-pressed="true">角色思考中</button><button type="button" data-state="buffer_low">播放緩衝</button><button type="button" data-state="lease_expired">租約過期重判</button><button type="button" data-state="proposal_rejected">提案被拒</button><button type="button" data-state="replay">回放模式</button><button type="button" data-state="foreground">背景後返回</button><button type="button" data-state="budget_warn">預算接近上限</button></div><label class="state-picker" for="state-picker">完整狀態矩陣<select id="state-picker"><option value="">選擇其他狀態…</option><optgroup label="播放與決策"><option value="empty">尚未建立或載入局</option><option value="paused">手動暫停</option><option value="thinking">角色思考中</option><option value="buffer_ok">緩衝充足</option><option value="buffer_low">緩衝偏低</option><option value="barrier">緩衝耗盡／決策屏障</option><option value="paused_commit">暫停後呼叫完成</option><option value="canceling">玩家取消生成</option></optgroup><optgroup label="模型與提交"><option value="timeout">單次模型逾時</option><option value="lease_expired">決策租約過期</option><option value="attempts_exhausted">反覆失敗／嘗試耗盡</option><option value="proposal_rejected">提案被拒</option><option value="stale">現場已改變</option><option value="malformed">格式損壞／截斷</option><option value="refusal">模型拒答</option><option value="network_retry">斷線重試</option><option value="replayed">同一提案重送已成功</option><option value="id_conflict">提案資料衝突</option><option value="server_error">後端內部錯誤</option><option value="offline_pause">連續三個決策斷線</option><option value="rate_limit">供應商限流</option></optgroup><optgroup label="硬停與備援"><option value="auth">認證失敗</option><option value="provider_quota">供應商額度用盡</option><option value="budget_warn">本局預算 80%</option><option value="budget_stop">本局預算 100%</option><option value="fallback">規則備援</option><option value="breaker">備援率熔斷</option></optgroup><optgroup label="回放、分頁與檔案"><option value="replay">回放模式</option><option value="replay_hash">回放雜湊不一致</option><option value="background">分頁進背景</option><option value="foreground">回到前景</option><option value="locked">另一分頁接手</option><option value="restored">重新整理後恢復</option><option value="import_hash">匯入雜湊鏈失敗</option><option value="version">存檔版本不支援</option><option value="missing_animation">內容包缺動畫</option></optgroup></select></label></section>
-<div class="state-display" id="state-display" data-tone="info" aria-live="polite"><span class="state-symbol" aria-hidden="true">⋯</span><span><strong>小晴正在準備下一個決定</strong>　已等待 4.2 秒，現有事件會繼續播放。</span><span class="state-action">可取消生成</span></div>
-<main class="workspace">
-<aside class="panel event-panel" id="event-log" tabindex="-1" aria-labelledby="event-title"><div class="panel-header"><h2 id="event-title">觀察簿</h2><div class="tabs" role="tablist" aria-label="觀察內容"><button type="button" role="tab" aria-selected="true">事件</button><button type="button" role="tab" aria-selected="false">故事線</button><button type="button" role="tab" aria-selected="false" id="knowledge-tab">知識</button></div></div><div class="perspective-block"><span class="perspective-label">視角篩選｜誰能知道這些事</span><div class="perspectives" role="group" aria-label="角色視角"><button type="button" aria-pressed="true">全知</button><button type="button">小晴</button><button type="button">阿哲</button><button type="button">文文</button></div></div><ol class="event-list">
-<li class="event-row current" data-event-id="evt_000124"><div class="event-meta"><span>18:36</span><span>事件 #124｜角色行動</span></div><p>阿哲走到冰箱前，注意到那個沒寫名字的布丁。</p><div class="perceived">看見：阿哲　聽見：無</div><div class="source">來源：模型決定｜已提交</div></li>
-<li class="event-row" data-event-id="evt_000123"><div class="event-meta"><span>18:35</span><span>事件 #123｜台詞</span></div><blockquote>文文：「今天雨真的很大欸。」</blockquote><div class="perceived">聽見：文文、阿哲</div><div class="source">來源：模型決定｜已提交</div></li>
-<li class="event-row" data-event-id="evt_000122"><div class="event-meta"><span>18:33</span><span>事件 #122｜日常</span></div><p>小晴在房裡收起繪圖板，揉了揉肩膀。</p><div class="perceived">看見：小晴</div><div class="source">來源：規則｜已提交</div></li>
-<li class="event-row" data-event-id="evt_000121"><div class="event-meta"><span>18:31</span><span>事件 #121｜環境</span></div><p>窗外雨聲變密，客廳燈光微微閃了一下。</p><div class="perceived">看見／聽見：小晴、阿哲、文文</div><div class="source">來源：系統事件｜已提交</div></li></ol><div class="secret-note">⌾ 秘密知識代幣：阿哲喜歡文文｜知道者：只有阿哲｜僅玩家可見</div></aside>
-<section class="panel scene-panel" aria-labelledby="scene-title"><div class="panel-header"><h2 id="scene-title">三房公寓</h2><small>16 × 10｜週五雨夜</small></div><div class="scene-wrap">
-<svg viewBox="0 0 800 500" role="img" aria-labelledby="apt-title apt-desc"><title id="apt-title">三房公寓俯視場景</title><desc id="apt-desc">阿哲在廚房冰箱旁，文文在客廳沙發旁，小晴在自己的房間準備下一個決定。</desc><defs><pattern id="wood" width="24" height="24" patternUnits="userSpaceOnUse"><rect width="24" height="24" fill="#5e5042"/><path d="M0 8H24M0 16H24" stroke="#766655"/></pattern><pattern id="tile" width="28" height="28" patternUnits="userSpaceOnUse"><rect width="28" height="28" fill="#4d5655"/><path d="M28 0H0V28" fill="none" stroke="#66706d"/></pattern><pattern id="rain" width="26" height="20" patternUnits="userSpaceOnUse"><rect width="26" height="20" fill="#243747"/><path d="M5 2l-3 8M18 8l-3 8M26 1l-2 5" stroke="#8cafe0" stroke-width="2" opacity=".65"/></pattern></defs>
-<rect width="800" height="500" fill="#25292c"/><rect x="16" y="16" width="330" height="222" rx="5" fill="url(#tile)" stroke="#171a1d" stroke-width="8"/><rect x="16" y="246" width="480" height="238" rx="5" fill="url(#wood)" stroke="#171a1d" stroke-width="8"/><rect x="504" y="16" width="280" height="174" rx="5" fill="#5e514e" stroke="#171a1d" stroke-width="8"/><rect x="504" y="198" width="280" height="136" rx="5" fill="#4d545c" stroke="#171a1d" stroke-width="8"/><rect x="504" y="342" width="280" height="142" rx="5" fill="#4f5b50" stroke="#171a1d" stroke-width="8"/><rect x="346" y="16" width="150" height="222" fill="#263039" stroke="#171a1d" stroke-width="8"/><rect x="358" y="27" width="126" height="76" rx="4" fill="url(#rain)" stroke="#8cafe0" stroke-width="3"/><text x="421" y="127" text-anchor="middle" fill="#b8b2a8" font-size="15">玄關／雨窗</text><g aria-hidden="true"><path d="M358 103h126l-42 116h-42z" fill="#8cafe0" opacity=".08"/><ellipse cx="177" cy="141" rx="142" ry="78" fill="#f1c778" opacity=".12"/><ellipse cx="247" cy="363" rx="205" ry="105" fill="#f1c778" opacity=".16"/><ellipse cx="646" cy="111" rx="116" ry="65" fill="#f1c778" opacity=".17"/><ellipse cx="641" cy="410" rx="112" ry="57" fill="#f1c778" opacity=".1"/></g>
-<g fill="#f1eee8" font-size="16" font-weight="600"><text x="34" y="47">廚房</text><text x="34" y="279">客廳</text><text x="523" y="47">小晴的房間</text><text x="523" y="229">阿哲的房間</text><text x="523" y="373">文文的房間</text></g>
-<g stroke="#171a1d" stroke-width="3"><rect x="42" y="67" width="108" height="48" rx="4" fill="#7d7666"/><circle cx="72" cy="91" r="11" fill="#383b3d"/><circle cx="118" cy="91" r="11" fill="#383b3d"/><text x="96" y="139" text-anchor="middle" fill="#f1eee8" stroke="none" font-size="13">瓦斯爐</text><rect x="272" y="56" width="54" height="88" rx="4" fill="#a9aca6"/><path d="M272 98h54M285 72v13" stroke="#596168" stroke-width="2"/><text x="299" y="163" text-anchor="middle" fill="#f1eee8" stroke="none" font-size="13">冰箱</text><rect x="104" y="337" width="212" height="70" rx="10" fill="#876f5d"/><rect x="119" y="350" width="82" height="40" rx="8" fill="#aa8e73"/><rect x="217" y="350" width="82" height="40" rx="8" fill="#aa8e73"/><rect x="100" y="446" width="220" height="22" rx="3" fill="#363b3e"/><text x="210" y="462" text-anchor="middle" fill="#f1eee8" stroke="none" font-size="12">電視</text><rect x="552" y="77" width="92" height="72" rx="6" fill="#b69d8a"/><rect x="552" y="256" width="125" height="48" rx="6" fill="#707883"/><rect x="552" y="398" width="135" height="50" rx="6" fill="#829083"/></g>
-<g tabindex="0" aria-label="阿哲在冰箱旁"><ellipse cx="251" cy="116" rx="18" ry="9" fill="#121416" opacity=".5"/><circle cx="251" cy="82" r="14" fill="#322d2a" stroke="#f4f0e8" stroke-width="3"/><path d="M234 99q17-13 34 0v34h-34z" fill="#6ea4d0" stroke="#121416" stroke-width="3"/><rect x="220" y="136" width="62" height="24" rx="4" fill="#171a1d" stroke="#6ea4d0" stroke-width="2"/><text x="251" y="153" text-anchor="middle" fill="#f1eee8" font-size="14" font-weight="600">阿哲</text></g>
-<g tabindex="0" aria-label="文文在客廳沙發旁"><ellipse cx="352" cy="369" rx="18" ry="9" fill="#121416" opacity=".5"/><circle cx="352" cy="335" r="14" fill="#3a302b" stroke="#f4f0e8" stroke-width="3"/><path d="M335 352q17-13 34 0v34h-34z" fill="#87b98b" stroke="#121416" stroke-width="3"/><rect x="321" y="389" width="62" height="24" rx="4" fill="#171a1d" stroke="#87b98b" stroke-width="2"/><text x="352" y="406" text-anchor="middle" fill="#f1eee8" font-size="14" font-weight="600">文文</text></g>
-<g tabindex="0" aria-label="小晴在自己的房間思考"><ellipse cx="704" cy="128" rx="18" ry="9" fill="#121416" opacity=".5"/><circle cx="704" cy="94" r="14" fill="#292326" stroke="#f4f0e8" stroke-width="3"/><path d="M687 111q17-13 34 0v34h-34z" fill="#d78391" stroke="#121416" stroke-width="3"/><rect x="673" y="148" width="62" height="24" rx="4" fill="#171a1d" stroke="#d78391" stroke-width="2"/><text x="704" y="165" text-anchor="middle" fill="#f1eee8" font-size="14" font-weight="600">小晴</text><rect x="688" y="52" width="9" height="9" fill="#8cafe0"/><rect x="702" y="52" width="9" height="9" fill="#8cafe0"/><rect x="716" y="52" width="9" height="9" fill="#8cafe0"/></g>
-<g aria-label="文文的已提交台詞，事件一二三"><path d="M302 282h-121q-10 0-10 10v39q0 10 10 10h94l13 14v-14h14q10 0 10-10v-39q0-10-10-10z" fill="#f4f0e8" stroke="#87b98b" stroke-width="3"/><text x="186" y="307" fill="#171a1d" font-size="13">今天雨真的很大欸。</text><text x="186" y="327" fill="#596168" font-size="11">事件 #123</text></g></svg></div>
-<div class="scene-caption"><span>場景摘要：玄關雨窗映著冷光；廚房與客廳亮著暖燈。阿哲在冰箱旁；文文在客廳；小晴在房內準備決定。 <a class="event-jump" href="#event-log">事件紀錄在下方</a></span><div class="scene-objects" aria-label="場景中的角色與物件"><button type="button">聚焦小晴</button><button type="button">聚焦阿哲</button><button type="button">聚焦文文</button><button type="button">回到全景</button></div></div></section>
-<aside class="panel character-panel" aria-labelledby="char-title"><div class="panel-header"><h2 id="char-title">角色狀態</h2><div class="char-tabs" role="tablist" aria-label="選擇角色"><button type="button" role="tab" aria-selected="true">小晴</button><button type="button" role="tab">阿哲</button><button type="button" role="tab">文文</button></div></div><div class="character-summary"><div class="character-heading"><h3>小晴</h3><span class="location">小晴的房間</span></div><div class="decision"><strong>⋯ 準備下一個決定</strong><small>已等待 4.2 秒｜可以取消生成</small></div><dl class="stat-list"><div><dt>目前行動</dt><dd>收起繪圖板，稍作休息</dd></div><div><dt>心情</dt><dd>疲倦，但放鬆</dd></div><div><dt>目前打算</dt><dd>去廚房找點甜的，再回來趕稿</dd></div></dl><section class="needs"><h4>需求｜數值越高越急</h4><div class="need-row"><span>飢餓</span><span class="meter"><span class="m35"></span></span><strong>35</strong></div><div class="need-row"><span>精力</span><span class="meter"><span class="m40"></span></span><strong>40</strong></div><div class="need-row"><span>社交</span><span class="meter"><span class="m52"></span></span><strong>52</strong></div><div class="need-row"><span>玩樂</span><span class="meter"><span class="m67"></span></span><strong>67</strong></div></section><section class="relationships"><h4>小晴對他人的關係｜有方向</h4><div class="relation-row"><span>→ 阿哲　室友、朋友</span><span>好感 45｜信任 60</span></div><div class="relation-row"><span>→ 文文　室友</span><span>好感 20｜信任 30</span></div></section><span class="knowledge-token">⌾ 已知事實 2｜角色設定</span></div><section class="usage"><h4>本局預算與用量</h4><div class="usage-row"><span>模型呼叫</span><progress value="41" max="50">41 / 50</progress><strong>41／50</strong></div><div class="usage-row"><span>輸入字元</span><progress value="62" max="100">62%</progress><strong>62%</strong></div><div class="usage-row"><span>估算金額</span><progress value="78" max="100">78%</progress><strong>NT$ 78／100</strong></div><small>金額依自填單價估算。最先到頂的條件會停止新模型呼叫。</small></section></aside>
-</main><footer class="sim-footer" aria-label="播放與模擬進度"><span><strong>顯示前綴</strong>事件已播放至 #124</span><span><strong>模擬前綴</strong>事件已確定至 #129</span><span class="model"><strong>模型決策</strong>2 個進行中｜播放不必停下</span></footer><div class="visually-hidden" id="live" aria-live="polite"></div></div>
-<script>
-(()=>{const states={empty:['○','尚未建立或載入遊戲','先建立新遊戲、載入存檔或匯入檔案；不顯示一排停用控制。','新遊戲／載入／匯入','info',false],paused:['Ⅱ','遊戲已暫停','角色停在目前事件位置；不再推進或送出新呼叫。','繼續／下一事件／存檔','info',false],thinking:['⋯','小晴正在準備下一個決定','已等待 4.2 秒，現有事件會繼續播放。','取消生成','info',false],buffer_ok:['✓','緩衝順暢','事件已播放至 #124，模擬已確定至 #129。','無需操作','info',false],buffer_low:['▽','緩衝偏低，正在準備後續事件','事件已播放至 #124，模擬已確定至 #126；尚未停止。','降低速度／暫停','warning',false],barrier:['Ⅱ','等待角色決定','場景停在最後已提交事件；未提交內容不會出現在畫面。','取消生成／降低速度','warning',false],paused_commit:['✓','暫停期間的結果已提交','時間沒有推進；事件已排入佇列，等待繼續或單步播放。','繼續／下一事件','info',false],canceling:['■','正在取消這次生成','中止完成後會提交規則備援行動。','繼續觀看','fallback',false],timeout:['△','第 1／3 次嘗試逾時','本次沒有寫入事件，正在重新嘗試。','取消並使用備援','warning',false],lease_expired:['↻','情境已過期，正在重新判斷','晚到結果已丟棄；先重新取得情境，不會直接改用備援。','取消並使用備援','warning',false],attempts_exhausted:['■','無法取得有效決定，已改用規則備援','只播放已提交的備援事件；這次行動不是由模型決定。','查看原因／繼續','fallback',false],proposal_rejected:['×','提案未通過規則檢查','不顯示未提交內容；小晴正在修正第 2／3 次。','取消生成／等待修正','danger',false],stale:['↻','現場已改變，正在重新判斷','原提案沒有套用，世界狀態維持不變。','取消生成','warning',false],malformed:['△','回覆格式不完整，正在修正第 2／3 次','技術碼收在詳情；事件紀錄不會出現未提交內容。','取消生成','warning',false],refusal:['■','模型拒答，已改用規則備援','本次不重送相同內容；若 10 分鐘內達 3 次會自動暫停。','檢查設定／換模型','fallback',false],network_retry:['↻','網路中斷，2 秒後重試','沿用同一提案識別碼，不會重複執行事件。','立即重試／暫停','warning',false],replayed:['✓','提案已對帳','後端回傳原本結果；事件紀錄只顯示一次。','無需操作','info',false],id_conflict:['⯃','前端資料衝突，已自動暫停','提案識別碼對到不同內容；世界狀態沒有改變。','重新載入／匯出診斷','danger',true],server_error:['⯃','服務暫時無法完成提交','已用同一提案識別碼重送一次；仍失敗，避免重複事件。','重試／存檔／回首頁','danger',true],offline_pause:['Ⅱ','連續三個決策網路中斷，已自動暫停','目前已提交內容完整保留。','重試／改用模擬／存檔','danger',true],rate_limit:['△','AI 供應商暫時限流','預計 38 秒後再試；超過 60 秒會暫停。','等待／暫停／檢查供應商','warning',false],auth:['⯃','AI 供應商認證失敗','已停止所有新呼叫；畫面不顯示原始回應或任何金鑰片段。','重新輸入金鑰／改用模擬','danger',true],provider_quota:['⯃','AI 供應商額度已用盡','這不是本局預算；已停止新呼叫，已提交內容仍可查看。','檢查供應商／存檔／回放','danger',true],budget_warn:['△','本局預算已使用 82%','約可再進行 4 次決策（估計）；達上限後停止新模型呼叫。','調整上限／查看用量','warning',false],budget_stop:['⯃','本局預算已達上限','第 N+1 次請求不會送出；已提交事件仍可查看。','調整上限／存檔／回放','danger',true],fallback:['■','這次行動由規則備援決定','事件照常播放，方形記號保留原因；不使用錯誤紅色。','查看備援原因','fallback',false],breaker:['⯃','規則備援比例過高，已自動暫停','最近 20 次決策有 7 次使用備援。','檢查供應商／改用模擬／繼續一次','danger',true],replay:['▷','回放中｜不會呼叫模型','只重播已提交事件；角色編輯與新決策已停用。','離開回放','info',false],replay_hash:['⯃','回放已在事件 #86 暫停','雜湊與存檔紀錄不一致；模型呼叫仍為零。','只播放文字／離開／匯出診斷','danger',true],background:['Ⅱ','分頁進入背景，已自動暫停','背景期間不會送出新呼叫；已送出的呼叫可以完成。','返回後再決定是否繼續','warning',false],foreground:['Ⅱ','你離開時已自動暫停','背景期間沒有送出新呼叫；返回後不會自動恢復。','繼續觀看／維持暫停','warning',false],locked:['⯃','另一個分頁已接手這一局','本頁已改為唯讀，不再寫入任何事件。','重新接手／回首頁','danger',true],restored:['Ⅱ','已從最後提交版本恢復','金鑰已從記憶體清除，遊戲保持暫停。','輸入金鑰／改用模擬／存檔','warning',false],import_hash:['⯃','匯入檔案完整性驗證失敗','沒有建立新遊戲，目前進度完全不受影響。','換一個檔案／查看詳情','danger',true],version:['⯃','這份存檔版本目前不支援','無法遷移；可只播放事件文字，不進行雜湊比對。','更新／文字回放／取消','danger',true],missing_animation:['⯃','內容包缺少必要動畫','已阻止載入，避免事件成立但畫面沒有動作。','返回編輯／選擇其他內容','danger',true]};const live=document.querySelector('#live'),display=document.querySelector('#state-display'),picker=document.querySelector('#state-picker'),stateButtons=[...document.querySelectorAll('[data-state]')];function renderState(key){const state=states[key];if(!state)return;stateButtons.forEach(item=>item.setAttribute('aria-pressed',String(item.dataset.state===key)));const [symbol,title,detail,action,tone,blocking]=state;display.dataset.tone=tone;display.dataset.blocking=String(blocking);display.innerHTML=`<span class="state-symbol" aria-hidden="true">${symbol}</span><span><strong>${title}</strong>　${detail}</span><span class="state-action">${action}</span>`;picker.value=key;live.textContent=`${title}。${detail}`}stateButtons.forEach(button=>button.addEventListener('click',()=>renderState(button.dataset.state)));picker.addEventListener('change',()=>renderState(picker.value));const play=document.querySelector('#play-toggle'),playStatus=document.querySelector('#play-status');function toggle(){const on=play.getAttribute('aria-pressed')==='true';play.setAttribute('aria-pressed',String(!on));play.textContent=on?'開始':'暫停';playStatus.textContent=on?'Ⅱ 已暫停':'◆ 播放中';live.textContent=on?'已暫停':'已開始播放'}play.addEventListener('click',toggle);function speed(value){document.querySelectorAll('[data-speed]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.speed===value)));live.textContent=`播放速度 ${value} 倍`}document.querySelectorAll('[data-speed]').forEach(button=>button.addEventListener('click',()=>speed(button.dataset.speed)));document.querySelectorAll('.perspectives button').forEach((button,_,buttons)=>button.addEventListener('click',()=>{buttons.forEach(item=>item.setAttribute('aria-pressed',String(item===button)));live.textContent=`已切換為${button.textContent}視角`}));document.addEventListener('keydown',event=>{if(/INPUT|SELECT|TEXTAREA/.test(event.target.tagName))return;if(event.code==='Space'){event.preventDefault();toggle()}if(event.key.toLowerCase()==='n')document.querySelector('#next-event').click();if(['1','2','3','4'].includes(event.key))speed({1:'0.5',2:'1',3:'2',4:'4'}[event.key]);if(event.key.toLowerCase()==='l')document.querySelector('#event-log').focus();if(event.key.toLowerCase()==='k')document.querySelector('#knowledge-tab').focus();if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();live.textContent='已在目前提交版本建立存檔'}})})();
-</script>
-</body></html>
+<div class="app" id="app">
+  <p class="visually-hidden" id="live" aria-live="polite"></p>
+  <header class="control-bar" aria-label="觀察控制">
+    <div class="identity">
+      <h1>雨夜公寓</h1>
+      <time datetime="2026-12-05T18:37:00+08:00">週五 18:37</time>
+    </div>
+    <div class="transport" aria-label="播放">
+      <button class="primary" id="play-toggle" type="button" aria-pressed="true">暫停</button>
+      <button id="next-event" type="button">下一事件</button>
+    </div>
+    <div class="speed" aria-label="速度">
+      <button type="button" data-speed="0.5">0.5×</button>
+      <button type="button" data-speed="1" aria-pressed="true">1×</button>
+      <button type="button" data-speed="2">2×</button>
+      <button type="button" data-speed="4">4×</button>
+    </div>
+    <span class="control-status" id="play-status">播放中・緩衝順暢</span>
+    <details class="budget-detail" id="budget-detail" data-tone="warning">
+      <summary id="budget-summary" aria-label="本局預算已用新臺幣 82 元，上限 100 元，百分之 82">已用 NT$ 82／100・82%</summary>
+      <div class="budget-popover">
+        <p><strong id="budget-title">接近本局硬上限</strong></p>
+        <p id="budget-copy">已完成 4 次有效模型呼叫，估算次數的資料仍不足。</p>
+        <small>開局揭露的最壞費用為 NT$ 100；任何路由都不能越過此上限。</small>
+      </div>
+    </details>
+    <button id="perspective-toggle" type="button" aria-pressed="false">鎖定小晴視角</button>
+    <button type="button">設定</button>
+  </header>
 
+  <section class="perspective-banner" id="perspective-banner" hidden aria-live="polite">
+    <strong>角色視角｜部分資訊已隱藏</strong>
+    <span>小晴視角・事件、場景與角色摘要已同步至 #124</span>
+    <button id="exit-perspective" type="button">回到全知</button>
+  </section>
+
+  <section class="status-notice" id="status-notice" data-tone="info" hidden aria-live="polite">
+    <strong id="status-symbol" aria-hidden="true">⋯</strong>
+    <span><strong id="status-title">小晴正在準備下一個決定</strong>　<span id="status-detail">已等待 4.2 秒，現有事件繼續播放。</span></span>
+    <small id="status-action">可取消生成</small>
+  </section>
+
+  <section class="hard-stop" id="hard-stop" hidden aria-live="assertive" tabindex="-1">
+    <h2 id="hard-title">本局預算已達上限</h2>
+    <p id="hard-detail">第 N+1 次請求不會送出。已提交至事件 #124 的場景、事件與存檔仍完整保留。</p>
+    <div class="hard-actions">
+      <button type="button">調整上限</button>
+      <button type="button">建立存檔</button>
+      <button type="button">從頭回放</button>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="stage" aria-labelledby="stage-heading">
+      <h2 class="visually-hidden" id="stage-heading">三房公寓觀察舞台</h2>
+      <div class="scene-wrap" id="scene-wrap">
+        <span class="scene-label">事件 #124｜阿哲停在冰箱前</span>
+        <svg viewBox="0 0 800 500" role="img" aria-labelledby="scene-title scene-desc">
+          <title id="scene-title">雨夜三房公寓俯視場景</title>
+          <desc id="scene-desc">暖燈聚焦廚房冰箱前的阿哲，文文從客廳望過來。小晴在較暗的房間收稿。玄關有濕傘，桌上留著杯盤，各房散落畫稿、充電線和未整理床鋪。</desc>
+          <defs>
+            <pattern id="wood" width="26" height="26" patternUnits="userSpaceOnUse">
+              <rect width="26" height="26" fill="#8f7558"/>
+              <path d="M0 3h26M0 16h26" stroke="#795f46" stroke-width="2"/>
+              <path d="M8 3v13M20 16v10" stroke="#a68a68" stroke-width="1"/>
+            </pattern>
+            <pattern id="tile" width="28" height="28" patternUnits="userSpaceOnUse">
+              <rect width="28" height="28" fill="#7b8583"/>
+              <path d="M28 0H0v28" fill="none" stroke="#626d6c" stroke-width="2"/>
+            </pattern>
+            <pattern id="rain" width="34" height="42" patternUnits="userSpaceOnUse">
+              <rect width="34" height="42" fill="#435d70"/>
+              <path d="M8 2L2 21M27 7l-7 23M14 29l-4 12M34 26l-4 14" stroke="#a9c4d2" stroke-width="2" opacity=".8"/>
+            </pattern>
+            <filter id="room-shadow" x="-20%" y="-20%" width="140%" height="140%">
+              <feDropShadow dx="0" dy="8" stdDeviation="5" flood-color="#101417" flood-opacity=".55"/>
+            </filter>
+          </defs>
+
+          <rect width="800" height="500" fill="#20282d"/>
+          <g filter="url(#room-shadow)">
+            <rect x="18" y="18" width="326" height="222" fill="url(#tile)" stroke="#171a1d" stroke-width="9"/>
+            <rect x="18" y="240" width="482" height="242" fill="url(#wood)" stroke="#171a1d" stroke-width="9"/>
+            <rect x="344" y="18" width="156" height="222" fill="#46535a" stroke="#171a1d" stroke-width="9"/>
+            <rect x="500" y="18" width="282" height="176" fill="#725d62" stroke="#171a1d" stroke-width="9"/>
+            <rect x="500" y="194" width="282" height="144" fill="#56636e" stroke="#171a1d" stroke-width="9"/>
+            <rect x="500" y="338" width="282" height="144" fill="#576759" stroke="#171a1d" stroke-width="9"/>
+          </g>
+
+          <g aria-hidden="true">
+            <rect x="362" y="34" width="120" height="96" fill="url(#rain)" stroke="#b7cbd3" stroke-width="4"/>
+            <path d="M364 134h118l-22 66h-76z" fill="#8eb2c5" opacity=".18"/>
+            <path d="M379 150q18 14 35 0t33 0" fill="none" stroke="#7893a0" stroke-width="4"/>
+            <ellipse cx="286" cy="128" rx="174" ry="124" fill="#f0bd63" opacity=".48"/>
+            <ellipse cx="281" cy="126" rx="104" ry="80" fill="#ffe0a0" opacity=".24"/>
+            <ellipse cx="442" cy="312" rx="118" ry="82" fill="#e7b765" opacity=".13"/>
+          </g>
+
+          <g fill="#f1eee8" font-family="system-ui,sans-serif" font-size="15" font-weight="600" opacity=".8">
+            <text x="34" y="224">廚房</text><text x="34" y="272">客廳</text>
+            <text x="518" y="46">小晴的房間</text><text x="518" y="222">阿哲的房間</text>
+            <text x="518" y="366">文文的房間</text><text x="362" y="218">玄關</text>
+          </g>
+
+          <g class="out-of-perspective perspective-hidden-data" aria-label="廚房家具">
+            <path d="M40 62h180v50H40z" fill="#b8aaa0" stroke="#24282a" stroke-width="5"/>
+            <circle cx="75" cy="86" r="13" fill="#444c4f"/><circle cx="121" cy="86" r="13" fill="#444c4f"/>
+            <rect x="53" y="126" width="68" height="42" fill="#7e6d5b" stroke="#24282a" stroke-width="4"/>
+            <path d="M61 132h52M61 144h52" stroke="#c2b09b" stroke-width="3"/>
+            <rect x="264" y="50" width="61" height="112" rx="3" fill="#c8d0cf" stroke="#24282a" stroke-width="6"/>
+            <path d="M264 102h61M313 67v24" stroke="#737d7c" stroke-width="3"/>
+            <circle cx="317" cy="116" r="3" fill="#3f4749"/>
+            <path d="M163 204h86v16h-86z" fill="#6d5949"/>
+            <circle cx="180" cy="197" r="11" fill="#d1c1a4" stroke="#4b4036" stroke-width="3"/>
+            <circle cx="210" cy="195" r="10" fill="#bfae93" stroke="#4b4036" stroke-width="3"/>
+            <path d="M174 180q9-8 18 0M204 180q8-8 15 0" fill="none" stroke="#d7c8b0" stroke-width="3"/>
+            <path d="M138 192h22l8 20h-30z" fill="#8d7764" stroke="#4b4036" stroke-width="3"/>
+          </g>
+
+          <g class="out-of-perspective perspective-hidden-data" aria-label="客廳家具">
+            <rect x="84" y="322" width="214" height="86" rx="9" fill="#5e6f6d" stroke="#24282a" stroke-width="6"/>
+            <path d="M103 340h79v49h-79zM197 340h80v49h-80z" fill="#7d8b84" stroke="#46514f" stroke-width="3"/>
+            <rect x="111" y="431" width="190" height="19" fill="#252d31" stroke="#171a1d" stroke-width="4"/>
+            <rect x="346" y="351" width="90" height="58" fill="#7c654f" stroke="#2d2824" stroke-width="5"/>
+            <circle cx="371" cy="370" r="12" fill="#d1c1a4" stroke="#4b4036" stroke-width="3"/>
+            <path d="M386 364h29v20h-29z" fill="#e6d2ac" stroke="#4b4036" stroke-width="3"/>
+            <path d="M391 368l19 12M392 380l17-11" stroke="#8a6d55" stroke-width="2"/>
+            <path d="M455 437c12-22 28-21 36 0" fill="none" stroke="#222a2e" stroke-width="5"/>
+            <path d="M456 438l-15 21M490 438l11 19" stroke="#222a2e" stroke-width="5"/>
+            <circle cx="472" cy="433" r="5" fill="#e4b761"/>
+          </g>
+
+          <g aria-label="玄關生活痕跡">
+            <path d="M392 174q19-27 38 0v30h-38z" fill="#293841" stroke="#172027" stroke-width="4"/>
+            <path d="M411 174v44" stroke="#b9a98d" stroke-width="4"/>
+            <path d="M405 219q6 9 13 0" fill="none" stroke="#b9a98d" stroke-width="3"/>
+            <ellipse cx="411" cy="210" rx="32" ry="10" fill="#7f9aa5" opacity=".36"/>
+            <path d="M454 195h25v24h-25z" fill="#9e7a5d" stroke="#2d2824" stroke-width="3"/>
+          </g>
+
+          <g aria-label="小晴房內物件">
+            <rect x="514" y="78" width="124" height="96" rx="4" fill="#503e47" stroke="#24282a" stroke-width="5"/>
+            <rect x="522" y="87" width="45" height="26" rx="8" fill="#c4a8af" stroke="#5e4b52" stroke-width="3"/>
+            <path d="M520 117q27-18 56 2t57-5v53H520z" fill="#8d6572" stroke="#493941" stroke-width="4"/>
+            <path d="M526 133q23-13 45 1t51-3M531 151q18-9 37 1t42-2" fill="none" stroke="#b98b97" stroke-width="3"/>
+            <rect x="649" y="43" width="116" height="67" fill="#594b4f" stroke="#24282a" stroke-width="5"/>
+            <path d="M660 110v28M752 110v28" stroke="#24282a" stroke-width="6"/>
+            <g transform="rotate(-6 686 73)">
+              <rect x="660" y="53" width="56" height="40" fill="#d1bdad" stroke="#3d3532" stroke-width="3"/>
+              <path d="M666 81l14-16 12 10 12-14" fill="none" stroke="#8d6670" stroke-width="3"/>
+            </g>
+            <g transform="rotate(8 729 76)">
+              <rect x="712" y="58" width="39" height="34" fill="#b7c1bd" stroke="#3d3532" stroke-width="3"/>
+              <path d="M718 67h26M718 75h18M718 83h23" stroke="#6c7774" stroke-width="2"/>
+            </g>
+            <path d="M665 128l31-6 4 18-31 5zM709 125l28 4-3 18-29-4z" fill="#cdbbaa" stroke="#4e4440" stroke-width="2"/>
+            <path d="M721 151c-9 10 18 13 4 25s21 4 24 12" fill="none" stroke="#292b2d" stroke-width="4"/>
+          </g>
+
+          <g aria-label="阿哲房內物件">
+            <rect x="515" y="242" width="148" height="78" rx="3" fill="#394954" stroke="#24282a" stroke-width="5"/>
+            <rect x="523" y="250" width="48" height="23" rx="7" fill="#a9b8c0" stroke="#465761" stroke-width="3"/>
+            <path d="M519 278h140v38H519z" fill="#607888" stroke="#35434c" stroke-width="4"/>
+            <path d="M532 288h113M532 299h113" stroke="#8399a6" stroke-width="3"/>
+            <rect x="684" y="215" width="76" height="105" fill="#354047" stroke="#24282a" stroke-width="5"/>
+            <path d="M688 241h68M688 267h68M688 293h68" stroke="#7c8e98" stroke-width="3"/>
+            <path d="M698 225v13M707 221v17M717 227v11M699 247h27M699 255h35M699 275v14M708 271v18M719 278v11" stroke="#aab8be" stroke-width="4"/>
+            <rect x="668" y="290" width="13" height="28" fill="#4b5960" stroke="#24282a" stroke-width="3"/>
+          </g>
+
+          <g aria-label="文文房內物件">
+            <rect x="513" y="389" width="137" height="78" rx="4" fill="#455542" stroke="#24282a" stroke-width="5"/>
+            <rect x="522" y="398" width="44" height="22" rx="8" fill="#b4c0a8" stroke="#4f604c" stroke-width="3"/>
+            <path d="M518 424q31-17 60 2t67-7v43H518z" fill="#71856b" stroke="#3c4b3a" stroke-width="4"/>
+            <path d="M525 440q22-11 43 1t34-2 37 1" fill="none" stroke="#9eb395" stroke-width="4"/>
+            <rect x="665" y="393" width="82" height="58" fill="#4b5147" stroke="#24282a" stroke-width="5"/>
+            <circle cx="690" cy="416" r="17" fill="#262a28" stroke="#a9b89e" stroke-width="3"/>
+            <circle cx="690" cy="416" r="4" fill="#d7a86e"/>
+            <path d="M716 404h21M716 414h17M716 424h21M716 434h14" stroke="#b5c3a7" stroke-width="3"/>
+            <path d="M733 383q-15-18-25 0M733 383q11-23 22-5M733 383q18-11 23 2" fill="none" stroke="#78966e" stroke-width="6"/>
+            <path d="M721 382h25l-4 17h-17z" fill="#8c6b50" stroke="#2d2824" stroke-width="3"/>
+            <path d="M674 365q-12-14-20 2M674 365q8-20 18-7" fill="none" stroke="#86a779" stroke-width="5"/>
+            <path d="M664 365h20l-3 15h-14z" fill="#977156" stroke="#2d2824" stroke-width="3"/>
+          </g>
+
+          <g class="character out-of-perspective perspective-hidden-data" tabindex="0" aria-label="阿哲在冰箱前，選取以顯示姓名">
+            <ellipse class="focus-ring" cx="242" cy="172" rx="31" ry="10" fill="#20282d" opacity=".55"/>
+            <path d="M222 112q2-27 22-27t23 28q-14-8-23-2-11-6-22 1z" fill="#20272d" stroke="#f4f0e8" stroke-width="3"/>
+            <circle cx="244" cy="111" r="20" fill="#d3ad8e" stroke="#20272d" stroke-width="3"/>
+            <path d="M217 135q27-18 54 0l-6 48h-43z" fill="#6ea4d0" stroke="#20272d" stroke-width="4"/>
+            <path d="M223 144l-18 22M266 143l17-18" stroke="#20272d" stroke-width="7"/>
+            <g class="name-tag"><rect x="206" y="185" width="76" height="26" fill="#22262a" stroke="#6ea4d0" stroke-width="2"/><text x="244" y="203" text-anchor="middle" fill="#f1eee8" font-size="14">阿哲</text></g>
+          </g>
+
+          <g class="character out-of-perspective perspective-hidden-data" tabindex="0" aria-label="文文站在客廳，選取以顯示姓名">
+            <ellipse class="focus-ring" cx="452" cy="340" rx="28" ry="9" fill="#20282d" opacity=".5"/>
+            <circle cx="452" cy="279" r="20" fill="#d6af8e" stroke="#27262a" stroke-width="3"/>
+            <path d="M430 278q2-29 22-29 18 2 23 26l-10 12-8-18-8 19-19-10z" fill="#45322c" stroke="#f4f0e8" stroke-width="3"/>
+            <path d="M424 303q28-18 56 0l-5 46h-47z" fill="#87b98b" stroke="#27262a" stroke-width="4"/>
+            <path d="M430 313l-21-7M474 312l17-20" stroke="#27262a" stroke-width="7"/>
+            <g class="name-tag"><rect x="414" y="352" width="76" height="26" fill="#22262a" stroke="#87b98b" stroke-width="2"/><text x="452" y="370" text-anchor="middle" fill="#f1eee8" font-size="14">文文</text></g>
+          </g>
+
+          <g class="character" tabindex="0" aria-label="小晴在房間收畫稿，選取以顯示姓名">
+            <ellipse class="focus-ring" cx="727" cy="167" rx="27" ry="8" fill="#20282d" opacity=".5"/>
+            <circle cx="727" cy="105" r="19" fill="#d3aa8a" stroke="#282127" stroke-width="3"/>
+            <path d="M704 106q0-31 23-31 23 0 24 30l-13-11-11 13-8-14z" fill="#30232b" stroke="#f4f0e8" stroke-width="3"/>
+            <path d="M701 129q26-17 52 0l-5 45h-42z" fill="#d78391" stroke="#282127" stroke-width="4"/>
+            <path d="M708 139l-17 19M746 139l14 20" stroke="#282127" stroke-width="7"/>
+            <g class="name-tag"><rect x="689" y="177" width="76" height="26" fill="#22262a" stroke="#d78391" stroke-width="2"/><text x="727" y="195" text-anchor="middle" fill="#f1eee8" font-size="14">小晴</text></g>
+          </g>
+
+          <g aria-hidden="true" pointer-events="none">
+            <rect x="505" y="23" width="272" height="166" fill="#172027" opacity=".42"/>
+            <rect x="505" y="199" width="272" height="134" fill="#172027" opacity=".46"/>
+            <rect x="505" y="343" width="272" height="134" fill="#172027" opacity=".4"/>
+          </g>
+
+          <g class="out-of-perspective perspective-hidden-data" aria-hidden="true">
+            <path d="M252 134q17-13 31-5" fill="none" stroke="#e4b761" stroke-width="4"/>
+            <path d="M278 124l12 4-9 8" fill="none" stroke="#e4b761" stroke-width="4"/>
+            <circle cx="294" cy="126" r="9" fill="#e4b761"/><text x="294" y="131" text-anchor="middle" fill="#302a24" font-size="12" font-weight="700">!</text>
+          </g>
+        </svg>
+        <div class="speech-bubble bubble-az out-of-perspective perspective-hidden-data" data-event-id="124"><span class="bubble-text">這個布丁沒寫名字……先問一下好了。可是如果文文現在正在忙，要怎麼開口才不會顯得很刻意，也不想讓她覺得我一直在等。</span></div>
+        <div class="speech-bubble bubble-ww out-of-perspective perspective-hidden-data" data-event-id="123"><span class="bubble-text">今天雨真的很大欸，你的傘全濕了吧？</span></div>
+        <span class="perspective-cue cue-az" hidden>小晴不知道</span>
+        <span class="perspective-cue cue-ww" hidden>小晴不知道</span>
+      </div>
+      <div class="scene-summary">
+        <p><strong>場景摘要</strong>　阿哲在冰箱前停下；文文從客廳望向他。其餘房間壓暗，小晴在房內收畫稿。</p>
+        <div class="scene-actions">
+          <button type="button">聚焦事件</button>
+          <button type="button">回到全景</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="character-summary" aria-labelledby="summary-title">
+      <header class="summary-head">
+        <h2 id="summary-title">角色摘要</h2>
+        <div class="character-tabs" role="tablist" aria-label="角色">
+          <button type="button" role="tab" aria-selected="false">小晴</button>
+          <button type="button" role="tab" aria-selected="true">阿哲</button>
+          <button type="button" role="tab" aria-selected="false">文文</button>
+        </div>
+      </header>
+      <div class="character-body">
+        <div class="character-title"><h3>阿哲</h3><span>廚房</span></div>
+        <div class="current-action"><strong>停在冰箱前</strong><small>事件 #124・已提交</small></div>
+        <dl class="facts">
+          <div><dt>心情</dt><dd>猶豫、在意整潔</dd></div>
+          <div class="unknown-info"><dt>目前打算</dt><dd><span class="omniscient-copy">先問文文要不要一起吃布丁</span><span class="locked-copy" hidden>不在小晴的情境中</span></dd></div>
+          <div><dt>最急需求</dt><dd>飢餓 50</dd></div>
+          <div><dt>持有物</dt><dd>濕雨傘</dd></div>
+        </dl>
+        <section class="needs">
+          <h4>需求｜數值越高越急</h4>
+          <div class="need"><span>飢餓</span><span class="meter"><span class="m52"></span></span><strong>50</strong></div>
+          <div class="need"><span>精力</span><span class="meter"><span class="m35"></span></span><strong>30</strong></div>
+          <div class="need"><span>社交</span><span class="meter"><span class="m40"></span></span><strong>40</strong></div>
+          <div class="need"><span>玩樂</span><span class="meter"><span class="m67"></span></span><strong>50</strong></div>
+        </section>
+        <section class="relation unknown-info">
+          <h4>阿哲對他人的關係</h4>
+          <div class="omniscient-copy">
+            <p>→ 小晴　好感 40・信任 55</p>
+            <p>→ 文文　好感 35・信任 40</p>
+          </div>
+          <p class="locked-copy" hidden>精確關係不在小晴的情境中</p>
+        </section>
+        <p class="secret-note unknown-info"><span class="omniscient-copy">⌾ 秘密｜阿哲喜歡文文・只有阿哲知道</span><span class="locked-copy" hidden>⌾ 有一項資訊已隱藏</span></p>
+      </div>
+    </aside>
+
+    <section class="event-log" id="event-log" tabindex="-1" aria-labelledby="event-title">
+      <header class="event-head">
+        <h2 id="event-title">事件手記</h2>
+        <span>已播放至 #124・同一份紀錄可切換下方事件列／左軌</span>
+        <button id="pin-log" type="button" aria-pressed="false">固定為左軌</button>
+        <button type="button">回到最新</button>
+      </header>
+      <ol class="event-list">
+        <li class="event-row">
+          <details class="event-detail" open>
+            <summary>
+              <span class="event-meta"><time>18:36</time><span>#124・角色行動</span></span>
+              <p>阿哲走到冰箱前，注意到沒寫名字的布丁。</p>
+            </summary>
+              <p class="event-paper">阿哲：「這個布丁沒寫名字……先問一下好了。可是如果文文現在正在忙，要怎麼開口才不會顯得很刻意，也不想讓她覺得我一直在等。」<small>看見：阿哲・模型決定・已提交</small></p>
+          </details>
+        </li>
+        <li class="event-row">
+          <details class="event-detail">
+            <summary>
+              <span class="event-meta"><time>18:35</time><span>#123・台詞</span></span>
+              <p>文文說今天的雨很大。</p>
+            </summary>
+            <p class="event-paper">文文：「今天雨真的很大欸，你的傘全濕了吧？」<small>聽見：文文、阿哲・模型決定・已提交</small></p>
+          </details>
+        </li>
+        <li class="event-row unknown-info">
+          <details class="event-detail">
+            <summary>
+              <span class="event-meta"><time>18:33</time><span>#122・日常</span></span>
+              <p class="omniscient-copy">小晴在房裡收起繪圖板，揉了揉肩膀。</p>
+              <p class="locked-copy" hidden>小晴知道自己剛才做了什麼。</p>
+            </summary>
+            <p class="event-paper omniscient-copy">畫稿仍散在床邊，充電線垂到地板。<small>看見：小晴・規則事件・已提交</small></p>
+          </details>
+        </li>
+        <li class="event-row">
+          <details class="event-detail">
+            <summary>
+              <span class="event-meta"><time>18:31</time><span>#121・環境</span></span>
+              <p>窗外雨聲變密，客廳燈閃了一下。</p>
+            </summary>
+            <p class="event-paper">週五晚上的雨沿著玄關窗往下流，三個人都聽見了。<small>看見／聽見：三人・系統事件・已提交</small></p>
+          </details>
+        </li>
+      </ol>
+    </section>
+  </main>
+</div>
+
+<details class="dev-tools" id="dev-tools">
+  <summary><span class="dev-closed-label">開發者工具（僅樣稿）</span><span class="dev-open-label">關閉開發者工具</span></summary>
+  <div class="dev-panel">
+    <div class="dev-panel-head">
+      <h2>樣稿狀態切換</h2>
+      <button id="close-dev-tools" type="button">關閉</button>
+    </div>
+    <p>這不是玩家功能，不在產品版面內；正式版本不得匯入此面板或測試資料。</p>
+    <label for="state-picker">完整特殊狀態
+      <select id="state-picker">
+        <option value="">選擇要檢視的狀態…</option>
+      </select>
+    </label>
+    <div class="dev-shortcuts" aria-label="常用狀態">
+      <button type="button" data-state="thinking">思考中</button>
+      <button type="button" data-state="buffer_low">緩衝偏低</button>
+      <button type="button" data-state="barrier">決策屏障</button>
+      <button type="button" data-state="timeout">模型逾時</button>
+      <button type="button" data-state="lease_expired">租約過期</button>
+      <button type="button" data-state="proposal_rejected">提案被拒</button>
+      <button type="button" data-state="replay">回放</button>
+      <button type="button" data-state="background">背景暫停</button>
+      <button type="button" data-state="budget_warn">預算 80%</button>
+      <button type="button" data-state="budget_stop">硬停</button>
+    </div>
+    <button class="dev-reset" id="reset-state" type="button">清除樣稿狀態</button>
+  </div>
+</details>
+<script>
+(()=>{
+  const app=document.querySelector('#app');
+  const live=document.querySelector('#live');
+  const play=document.querySelector('#play-toggle');
+  const playStatus=document.querySelector('#play-status');
+  const perspectiveToggle=document.querySelector('#perspective-toggle');
+  const perspectiveBanner=document.querySelector('#perspective-banner');
+  const exitPerspective=document.querySelector('#exit-perspective');
+  const pinLog=document.querySelector('#pin-log');
+  const workspace=document.querySelector('.workspace');
+  const statusNotice=document.querySelector('#status-notice');
+  const hardStop=document.querySelector('#hard-stop');
+  const budgetDetail=document.querySelector('#budget-detail');
+  const budgetSummary=document.querySelector('#budget-summary');
+  const budgetTitle=document.querySelector('#budget-title');
+  const budgetCopy=document.querySelector('#budget-copy');
+  const devTools=document.querySelector('#dev-tools');
+  const picker=document.querySelector('#state-picker');
+  const minimumRailStage=896;
+  let railPreferred=false;
+  const states={
+    empty:{label:'尚未建立或載入遊戲',symbol:'○',detail:'先建立新遊戲、載入存檔或匯入檔案；不顯示一排停用控制。',action:'新遊戲／載入／匯入',tone:'info'},
+    paused:{label:'遊戲已暫停',symbol:'Ⅱ',detail:'角色停在目前事件位置；不再推進或送出新呼叫。',action:'繼續／下一事件／存檔',tone:'info'},
+    thinking:{label:'小晴正在準備下一個決定',symbol:'⋯',detail:'已等待 4.2 秒，現有事件會繼續播放。',action:'可取消生成',tone:'info'},
+    buffer_ok:{label:'緩衝順暢',symbol:'✓',detail:'事件已播放至 #124，模擬已確定至 #129。',action:'無需操作',tone:'info'},
+    buffer_low:{label:'緩衝偏低，正在準備後續事件',symbol:'▽',detail:'事件已播放至 #124，模擬已確定至 #126；尚未停止。',action:'降低速度／暫停',tone:'warning'},
+    barrier:{label:'等待角色決定',symbol:'Ⅱ',detail:'場景停在最後已提交事件；未提交內容不會出現在畫面。',action:'取消生成／降低速度',tone:'warning'},
+    paused_commit:{label:'暫停期間的結果已提交',symbol:'✓',detail:'時間沒有推進；事件已排入佇列，等待繼續或下一事件。',action:'繼續／下一事件',tone:'info'},
+    canceling:{label:'正在取消這次生成',symbol:'■',detail:'中止完成後會提交規則備援行動。',action:'繼續觀看',tone:'fallback'},
+    timeout:{label:'第 1／3 次嘗試逾時',symbol:'△',detail:'本次沒有寫入事件，正在重新嘗試。',action:'取消並使用備援',tone:'warning'},
+    lease_expired:{label:'情境已過期，正在重新判斷',symbol:'↻',detail:'晚到結果已丟棄；先重新取得情境，不會直接改用備援。',action:'取消並使用備援',tone:'warning'},
+    attempts_exhausted:{label:'無法取得有效決定，已改用規則備援',symbol:'■',detail:'只播放已提交的備援事件；這次行動不是由模型決定。',action:'查看原因／繼續',tone:'fallback'},
+    proposal_rejected:{label:'提案未通過規則檢查',symbol:'×',detail:'不顯示未提交內容；小晴正在修正第 2／3 次。',action:'取消生成／等待修正',tone:'danger'},
+    stale:{label:'現場已改變，正在重新判斷',symbol:'↻',detail:'原提案沒有套用，世界狀態維持不變。',action:'取消生成',tone:'warning'},
+    malformed:{label:'回覆格式不完整，正在修正第 2／3 次',symbol:'△',detail:'技術碼收在詳情；事件紀錄不會出現未提交內容。',action:'取消生成',tone:'warning'},
+    refusal:{label:'模型拒答，已改用規則備援',symbol:'■',detail:'本次不重送相同內容；若 10 分鐘內達 3 次會自動暫停。',action:'檢查設定／換模型',tone:'fallback'},
+    network_retry:{label:'網路中斷，2 秒後重試',symbol:'↻',detail:'沿用同一提案識別碼，不會重複執行事件。',action:'立即重試／暫停',tone:'warning'},
+    replayed:{label:'提案已對帳',symbol:'✓',detail:'後端回傳原本結果；事件紀錄只顯示一次。',action:'無需操作',tone:'info'},
+    id_conflict:{label:'前端資料衝突，已自動暫停',symbol:'⯃',detail:'提案識別碼對到不同內容；世界狀態沒有改變。',action:'重新載入／匯出診斷',tone:'danger',blocking:true},
+    server_error:{label:'服務暫時無法完成提交',symbol:'⯃',detail:'已用同一提案識別碼重送一次；仍失敗，避免重複事件。',action:'重試／存檔／回首頁',tone:'danger',blocking:true},
+    offline_pause:{label:'連續三個決策網路中斷，已自動暫停',symbol:'Ⅱ',detail:'目前已提交內容完整保留。',action:'重試／改用模擬／存檔',tone:'danger',blocking:true},
+    rate_limit:{label:'AI 供應商暫時限流',symbol:'△',detail:'預計 38 秒後再試；超過 60 秒會暫停。',action:'等待／暫停／檢查供應商',tone:'warning'},
+    auth:{label:'AI 供應商認證失敗',symbol:'⯃',detail:'已停止所有新呼叫；畫面不顯示原始回應或任何金鑰片段。',action:'重新輸入金鑰／改用模擬',tone:'danger',blocking:true},
+    provider_quota:{label:'AI 供應商額度已用盡',symbol:'⯃',detail:'這不是本局預算；已停止新呼叫，已提交內容仍可查看。',action:'檢查供應商／存檔／回放',tone:'danger',blocking:true},
+    budget_warn:{label:'本局預算已使用 82%',symbol:'△',detail:'只有 4 次有效呼叫，尚不足以估算可再決策次數；達上限後停止新模型呼叫。',action:'調整上限／查看用量',tone:'warning'},
+    budget_stop:{label:'本局預算已達上限',symbol:'⯃',detail:'第 N+1 次請求不會送出；已提交至事件 #124 的場景與紀錄仍可查看。',action:'調整上限／存檔／回放',tone:'danger',blocking:true},
+    fallback:{label:'這次行動由規則備援決定',symbol:'■',detail:'事件照常播放，方形記號保留原因；不使用錯誤紅色。',action:'查看備援原因',tone:'fallback'},
+    breaker:{label:'規則備援比例過高，已自動暫停',symbol:'⯃',detail:'最近 20 次決策有 7 次使用備援。',action:'檢查供應商／改用模擬／繼續一次',tone:'danger',blocking:true},
+    replay:{label:'回放中｜不會呼叫模型',symbol:'▷',detail:'只重播已提交事件；角色編輯與新決策已停用。',action:'離開回放',tone:'info'},
+    replay_hash:{label:'回放已在事件 #86 暫停',symbol:'⯃',detail:'雜湊與存檔紀錄不一致；模型呼叫仍為零。',action:'只播放文字／離開／匯出診斷',tone:'danger',blocking:true},
+    background:{label:'分頁進入背景，已自動暫停',symbol:'Ⅱ',detail:'背景期間不會送出新呼叫；已送出的呼叫可以完成。',action:'返回後再決定是否繼續',tone:'warning'},
+    foreground:{label:'你離開時已自動暫停',symbol:'Ⅱ',detail:'背景期間沒有送出新呼叫；返回後不會自動恢復。',action:'繼續觀看／維持暫停',tone:'warning'},
+    locked:{label:'另一個分頁已接手這一局',symbol:'⯃',detail:'本頁已改為唯讀，不再寫入任何事件。',action:'重新接手／回首頁',tone:'danger',blocking:true},
+    restored:{label:'已從最後提交版本恢復',symbol:'Ⅱ',detail:'金鑰已從記憶體清除，遊戲保持暫停。',action:'輸入金鑰／改用模擬／存檔',tone:'warning'},
+    import_hash:{label:'匯入檔案完整性驗證失敗',symbol:'⯃',detail:'沒有建立新遊戲，目前進度完全不受影響。',action:'換一個檔案／查看詳情',tone:'danger',blocking:true},
+    version:{label:'這份存檔版本目前不支援',symbol:'⯃',detail:'無法遷移；可只播放事件文字，不進行雜湊比對。',action:'更新／文字回放／取消',tone:'danger',blocking:true},
+    missing_animation:{label:'內容包缺少必要動畫',symbol:'⯃',detail:'已阻止載入，避免事件成立但畫面沒有動作。',action:'返回編輯／選擇其他內容',tone:'danger',blocking:true}
+  };
+
+  Object.entries(states).forEach(([key,state])=>{
+    const option=document.createElement('option');
+    option.value=key;
+    option.textContent=state.label;
+    picker.append(option);
+  });
+
+  function setPlay(){
+    const playing=play.getAttribute('aria-pressed')==='true';
+    play.setAttribute('aria-pressed',String(!playing));
+    play.textContent=playing?'開始':'暫停';
+    playStatus.textContent=playing?'已暫停・緩衝順暢':'播放中・緩衝順暢';
+    live.textContent=playing?'遊戲已暫停':'已繼續播放';
+  }
+
+  function setPerspective(locked){
+    app.classList.toggle('perspective-locked',locked);
+    perspectiveBanner.hidden=!locked;
+    perspectiveToggle.setAttribute('aria-pressed',String(locked));
+    perspectiveToggle.textContent=locked?'小晴視角已鎖定':'鎖定小晴視角';
+    document.querySelectorAll('.omniscient-copy').forEach(node=>{
+      node.hidden=locked;
+      node.setAttribute('aria-hidden',String(locked));
+      node.toggleAttribute('inert',locked);
+    });
+    document.querySelectorAll('.locked-copy').forEach(node=>{
+      node.hidden=!locked;
+      node.setAttribute('aria-hidden',String(!locked));
+      node.toggleAttribute('inert',!locked);
+    });
+    document.querySelectorAll('.perspective-hidden-data').forEach(node=>{
+      if(!('originalAriaHidden' in node.dataset)){
+        node.dataset.originalAriaHidden=node.hasAttribute('aria-hidden')?node.getAttribute('aria-hidden'):'absent';
+      }
+      if(locked){
+        node.setAttribute('aria-hidden','true');
+        node.setAttribute('inert','');
+      }else{
+        if(node.dataset.originalAriaHidden==='absent')node.removeAttribute('aria-hidden');
+        else node.setAttribute('aria-hidden',node.dataset.originalAriaHidden);
+        node.removeAttribute('inert');
+      }
+    });
+    document.querySelectorAll('.perspective-cue').forEach(node=>{node.hidden=!locked});
+    live.textContent=locked?'角色視角，部分資訊已隱藏':'已回到全知視角';
+  }
+
+  function canRail(){
+    const styles=getComputedStyle(document.documentElement);
+    const railWidth=parseFloat(styles.getPropertyValue('--rail-w'));
+    const summaryWidth=parseFloat(styles.getPropertyValue('--summary-rail-w'));
+    const gap=parseFloat(styles.getPropertyValue('--layout-gap'));
+    const rootSize=parseFloat(styles.fontSize);
+    return workspace.clientWidth>=railWidth*rootSize+summaryWidth*rootSize+gap*rootSize*2+minimumRailStage;
+  }
+
+  function syncRail(announce){
+    const available=canRail();
+    const active=railPreferred&&available;
+    app.classList.toggle('rail-mode',active);
+    pinLog.hidden=!available;
+    pinLog.setAttribute('aria-pressed',String(active));
+    pinLog.textContent=active?'改回下方事件列':'固定為左軌';
+    if(announce)live.textContent=active?'事件手記已固定為左軌':'事件手記已移至舞台下方';
+  }
+
+  function setRailPreference(preferred,save){
+    railPreferred=Boolean(preferred);
+    if(save){
+      try{localStorage.setItem('observation-event-layout',railPreferred?'rail':'dock')}catch(error){}
+    }
+    syncRail(true);
+  }
+
+  function setBudget(mode){
+    const stopped=mode==='stop';
+    budgetDetail.dataset.tone=stopped?'danger':'warning';
+    budgetSummary.textContent=stopped?'已用 NT$ 100／100・100%':'已用 NT$ 82／100・82%';
+    budgetSummary.setAttribute('aria-label',stopped?'本局預算已用新臺幣 100 元，上限 100 元，百分之 100':'本局預算已用新臺幣 82 元，上限 100 元，百分之 82');
+    budgetTitle.textContent=stopped?'已達本局硬上限':'接近本局硬上限';
+    budgetCopy.textContent=stopped?'已停止新的模型呼叫；已提交內容仍可查看。':'已完成 4 次有效模型呼叫，估算次數的資料仍不足。';
+  }
+
+  function clearState(){
+    picker.value='';
+    statusNotice.hidden=true;
+    hardStop.hidden=true;
+    setBudget('warn');
+    live.textContent='已清除樣稿特殊狀態';
+  }
+
+  function renderState(key){
+    const state=states[key];
+    if(!state)return;
+    picker.value=key;
+    setBudget(key==='budget_stop'?'stop':'warn');
+    if(state.blocking){
+      statusNotice.hidden=true;
+      hardStop.hidden=false;
+      document.querySelector('#hard-title').textContent=state.label;
+      document.querySelector('#hard-detail').textContent=state.detail;
+      hardStop.focus();
+    }else{
+      hardStop.hidden=true;
+      statusNotice.hidden=false;
+      statusNotice.dataset.tone=state.tone;
+      document.querySelector('#status-symbol').textContent=state.symbol;
+      document.querySelector('#status-title').textContent=state.label;
+      document.querySelector('#status-detail').textContent=state.detail;
+      document.querySelector('#status-action').textContent=state.action;
+    }
+    live.textContent=state.label+'。'+state.detail;
+  }
+
+  play.addEventListener('click',setPlay);
+  document.querySelector('#next-event').addEventListener('click',()=>{live.textContent='前往下一個已提交事件'});
+  document.querySelectorAll('[data-speed]').forEach(button=>button.addEventListener('click',()=>{
+    document.querySelectorAll('[data-speed]').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
+    live.textContent='播放速度 '+button.dataset.speed+' 倍';
+  }));
+  perspectiveToggle.addEventListener('click',()=>setPerspective(!app.classList.contains('perspective-locked')));
+  exitPerspective.addEventListener('click',()=>{setPerspective(false);perspectiveToggle.focus()});
+  pinLog.addEventListener('click',()=>setRailPreference(!railPreferred,true));
+  picker.addEventListener('change',()=>renderState(picker.value));
+  document.querySelectorAll('[data-state]').forEach(button=>button.addEventListener('click',()=>renderState(button.dataset.state)));
+  document.querySelector('#reset-state').addEventListener('click',clearState);
+  document.querySelector('#close-dev-tools').addEventListener('click',()=>{
+    devTools.open=false;
+    devTools.querySelector('summary').focus();
+  });
+  document.querySelectorAll('.character-tabs button').forEach((button,_,buttons)=>button.addEventListener('click',()=>{
+    buttons.forEach(item=>item.setAttribute('aria-selected',String(item===button)));
+    live.textContent='已選擇'+button.textContent;
+  }));
+  window.addEventListener('resize',()=>syncRail(false));
+  document.addEventListener('keydown',event=>{
+    if(event.key==='Escape'&&app.classList.contains('perspective-locked'))setPerspective(false);
+    if(/INPUT|SELECT|TEXTAREA|BUTTON|SUMMARY/.test(event.target.tagName))return;
+    if(event.code==='Space'){event.preventDefault();setPlay()}
+    if(event.key.toLowerCase()==='n')document.querySelector('#next-event').click();
+    if(event.key.toLowerCase()==='l')document.querySelector('#event-log').focus();
+  });
+  try{railPreferred=localStorage.getItem('observation-event-layout')==='rail'}catch(error){}
+  syncRail(false);
+})();
+</script>
+</body>
+</html>
