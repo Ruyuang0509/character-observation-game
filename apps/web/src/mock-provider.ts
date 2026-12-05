@@ -2,7 +2,14 @@ import type { DecisionContext, LegalAction, ModelOutput } from "@cog/contracts";
 
 import type { ProposalProvider, ProviderResult, RepairInstruction } from "./provider.js";
 
-export type MockMode = "normal" | "chaotic" | "refusal" | "timeout";
+export type MockMode =
+  | "normal"
+  | "chaotic"
+  | "refusal"
+  | "timeout"
+  | "auth"
+  | "quota"
+  | "rate_limited";
 
 function digestNumber(value: string): number {
   let result = 2166136261;
@@ -100,6 +107,36 @@ export class MockProvider implements ProposalProvider {
     this.requestCount += 1;
     if (this.mode === "refusal") return { kind: "refusal", latencyMs: 0 };
     if (this.mode === "timeout") return { kind: "timeout", latencyMs: 20_000 };
+    if (this.mode === "auth") {
+      return {
+        kind: "provider_error",
+        category: "auth",
+        status: 401,
+        retryAfterMs: null,
+        providerRequestId: null,
+        latencyMs: 0,
+      };
+    }
+    if (this.mode === "quota") {
+      return {
+        kind: "provider_error",
+        category: "quota",
+        status: 402,
+        retryAfterMs: null,
+        providerRequestId: null,
+        latencyMs: 0,
+      };
+    }
+    if (this.mode === "rate_limited") {
+      return {
+        kind: "provider_error",
+        category: "rate_limited",
+        status: 429,
+        retryAfterMs: 5_000,
+        providerRequestId: null,
+        latencyMs: 0,
+      };
+    }
     if (this.mode === "chaotic" && repair === undefined) {
       return {
         kind: "success",

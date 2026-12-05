@@ -44,4 +44,42 @@ describe("MockProvider", () => {
     expect(refusal.requestCount).toBe(1);
     expect(timeout.requestCount).toBe(1);
   });
+
+  it.each([
+    {
+      mode: "auth",
+      category: "auth",
+      status: 401,
+      retryAfterMs: null,
+    },
+    {
+      mode: "quota",
+      category: "quota",
+      status: 402,
+      retryAfterMs: null,
+    },
+    {
+      mode: "rate_limited",
+      category: "rate_limited",
+      status: 429,
+      retryAfterMs: 5_000,
+    },
+  ] as const)("$mode 模式回傳 $category 供應商錯誤並逐次計數", async ({
+    mode,
+    category,
+    status,
+    retryAfterMs,
+  }) => {
+    const provider = new MockProvider(mode);
+
+    expect(await provider.request(context())).toEqual({
+      kind: "provider_error",
+      category,
+      status,
+      retryAfterMs,
+      providerRequestId: null,
+      latencyMs: 0,
+    });
+    expect(provider.requestCount).toBe(1);
+  });
 });

@@ -762,6 +762,9 @@ export function App(): React.JSX.Element {
                     <option value="chaotic">亂來</option>
                     <option value="refusal">拒答</option>
                     <option value="timeout">逾時</option>
+                    <option value="auth">認證錯誤</option>
+                    <option value="quota">額度錯誤</option>
+                    <option value="rate_limited">限流錯誤</option>
                   </select>
                 </label>
                 <p>本機模擬請求：{mockProvider.current.requestCount}</p>

@@ -1,5 +1,7 @@
 # 任務說明：Claude 供應商轉接器（省錢版）
 
+> **決策更新：** 本文件原先要求使用官方 SDK 的內容，已由 [P2 任務說明](../../p2/brief.md)與規格第 15 節取代。瀏覽器端改用自寫的 `fetch` client，不使用官方 SDK；`tools/eval-batch` 仍保留自己的 SDK。
+
 給實作者（Codex）。規格見 [docs/character-observation-game-spec.md](../../character-observation-game-spec.md) 第 5、10 節，契約見 [docs/contracts/](../../contracts/)。P0 的實測程式 [tools/p0-probe/src/adapter.ts](../../../tools/p0-probe/src/adapter.ts) 可參考請求格式（思考關閉的寫法）。
 
 ## 範圍

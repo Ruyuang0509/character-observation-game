@@ -61,7 +61,20 @@ test("驗收 9：五次呼叫預算會阻擋第六次", async ({ page }) => {
   expect(await mockRequestCount(page)).toBe(5);
 });
 
-test("驗收 9：額度錯誤立即停止，之後不再呼叫供應商", async ({ page, context }) => {
+test("驗收 9：模擬供應商額度錯誤立即停止，之後不再呼叫供應商", async ({ page }) => {
+  await loadExample(page);
+  await page.getByLabel("模擬模式").selectOption("quota");
+  await page.waitForTimeout(50);
+  await advance(page, 1_200);
+
+  await expect(page.getByRole("alert")).toContainText("額度已用盡");
+  const stoppedAt = await mockRequestCount(page);
+  expect(stoppedAt).toBeGreaterThan(0);
+  await advance(page, 2_400);
+  expect(await mockRequestCount(page)).toBe(stoppedAt);
+});
+
+test("Anthropic fetch 轉接器：額度錯誤立即停止，之後不再呼叫供應商", async ({ page, context }) => {
   let providerRequests = 0;
   await context.route("https://api.anthropic.com/v1/messages", async (route) => {
     if (await fulfillQuotaError(route)) providerRequests += 1;
