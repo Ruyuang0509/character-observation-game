@@ -10,3 +10,4 @@ __pycache__/
 tests/acceptance/test-results/
 tests/acceptance/.playwright.sqlite*
 playwright-report/
+.codex-run/
