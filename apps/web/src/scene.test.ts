@@ -13,9 +13,10 @@ import {
   deriveSceneFocusTarget,
   focusTransitionDurationMs,
   loadSceneArtForWorld,
-  nonFocusDimAlpha,
+  rgbMultiplierTint,
   resolveSceneLighting,
   sceneBubblePosition,
+  sceneNonFocusMultiplier,
 } from "./scene-art.js";
 
 const ART = loadSceneArtForWorld(BUILT_IN_WORLD_CONFIG);
@@ -85,6 +86,7 @@ describe("M4 scene composition", () => {
       locationId: "loc_kitchen",
       actorId: "chr_xiaoqing",
       eventId: event.event_id,
+      markerPosition: projection.renderedPositions["chr_xiaoqing"],
     });
   });
 
@@ -128,10 +130,11 @@ describe("acceptance 16: focus throttling and motion", () => {
     expect(controller.update(hall).target).toEqual(hall);
   });
 
-  it("uses 180 ms normally, 0 ms for reduced motion, and exact 62.5% dimming", () => {
+  it("uses 180 ms normally, 0 ms for reduced motion, and a 62.5% RGB multiplier", () => {
     expect(focusTransitionDurationMs(ART, false)).toBe(180);
     expect(focusTransitionDurationMs(ART, true)).toBe(0);
-    expect(nonFocusDimAlpha(ART)).toBe(0.375);
-    expect(1 - nonFocusDimAlpha(ART)).toBe(0.625);
+    expect(sceneNonFocusMultiplier(ART, "loc_hall", "loc_kitchen")).toBe(0.625);
+    const tint = rgbMultiplierTint(0.625);
+    expect((tint & 0xff) / 255).toBeCloseTo(0.625, 2);
   });
 });

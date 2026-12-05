@@ -24,26 +24,34 @@ import type {
 
 import type { DisplayProjection } from "./player.js";
 import {
+  characterPoseForAnimation,
+  characterPoseMotion,
+  compensatedCharacterOutlineColor,
   SceneFocusController,
   characterTileOffsets,
+  deriveActiveSceneAnimations,
   deriveSceneFocusTarget,
   focusTransitionDurationMs,
   loadSceneArtForWorld,
-  nonFocusDimAlpha,
   reduceLifeTraces,
+  resolveSceneBubblePlacements,
+  resolveSceneFloorPixelColor,
+  resolveSceneLampAlpha,
   resolveSceneLighting,
-  sceneBubblePosition,
+  rgbMultiplierTint,
+  sceneAnimationRenderPosition,
   sceneLocationAt,
+  sceneNonFocusMultiplier,
+  type ActiveSceneAnimation,
+  type CharacterActionLayer,
   type ResolvedLifeTrace,
   type SceneArtV1,
   type SceneFocusTarget,
-  type SceneLightingState,
   type ScenePosition,
 } from "./scene-art.js";
 
 extend({ Container, Graphics, Text });
 
-const CHARACTER_OUTLINE = 0xf1eee8;
 const CHARACTER_HAIR = 0x252b30;
 const CHARACTER_SKIN = 0xd6bda7;
 const SCENE_WOOD = 0x6d5949;
@@ -74,7 +82,8 @@ function sameFocus(
 ): boolean {
   return left?.locationId === right?.locationId
     && left?.actorId === right?.actorId
-    && left?.eventId === right?.eventId;
+    && left?.markerPosition?.x === right?.markerPosition?.x
+    && left?.markerPosition?.y === right?.markerPosition?.y;
 }
 
 function hexNumber(value: string): number {
@@ -630,132 +639,161 @@ function LifeTraceLayer({
   return <pixiGraphics draw={draw} label="life_traces" />;
 }
 
-function roomContainsCharacter(
-  worldConfig: WorldConfig,
-  projection: DisplayProjection,
-  locationId: string,
-): boolean {
-  return Object.values(projection.renderedPositions).some((position) =>
-    sceneLocationAt(worldConfig, position)?.location_id === locationId);
-}
-
-function objectIsOccupied(projection: DisplayProjection, objectId: string): boolean {
-  return (projection.objects.find((object) => object.object_id === objectId)?.occupied_by.length ?? 0) > 0;
-}
-
-function lampConditionMultiplier(
-  lamp: SceneArtV1["lamps"][number],
-  focusLocationId: string | undefined,
-  worldConfig: WorldConfig,
-  projection: DisplayProjection,
-): number {
-  if (lamp.occupied_by_object_id !== undefined) {
-    return objectIsOccupied(projection, lamp.occupied_by_object_id) ? 1 : 0;
-  }
-  if (lamp.lamp_id === "lamp_bath") {
-    return focusLocationId === lamp.location_id
-      || roomContainsCharacter(worldConfig, projection, lamp.location_id) ? 1 : 0;
-  }
-  if (lamp.lamp_id === "lamp_kitchen") return focusLocationId === lamp.location_id ? 1 : 0.32;
-  if (lamp.lamp_id === "lamp_living") {
-    return focusLocationId === lamp.location_id
-      || objectIsOccupied(projection, "obj_sofa")
-      || objectIsOccupied(projection, "obj_tv") ? 1 : 0.35;
-  }
-  return 1;
-}
-
-function drawLightingFrame(
-  graphics: GraphicsType,
-  art: SceneArtV1,
-  worldConfig: WorldConfig,
-  projection: DisplayProjection,
-  lighting: SceneLightingState,
-  focusLocationId: string | undefined,
-  dimAlpha: Readonly<Record<string, number>>,
-): void {
+function drawWindowGeometry(graphics: GraphicsType, art: SceneArtV1): void {
   graphics.clear();
   const tile = art.grid.tile_size_reference_px;
-  const gridX = art.grid.outer_wall_margin_px;
-  const gridY = art.grid.outer_wall_margin_px;
-  const gridWidth = art.grid.width * tile;
-  const gridHeight = art.grid.height * tile;
   const windowFrom = art.window.tile_span.from;
   const windowTo = art.window.tile_span.to;
   fillRect(
     graphics,
-    hexNumber(lighting.window_color),
+    0xffffff,
     sceneX(art, windowFrom.x),
     sceneY(art, windowFrom.y) - 10,
     (windowTo.x - windowFrom.x + 1) * tile,
     10,
-    lighting.window_opacity,
   );
+}
+
+function drawAmbientGeometry(graphics: GraphicsType, art: SceneArtV1): void {
+  graphics.clear();
+  const tile = art.grid.tile_size_reference_px;
   fillRect(
     graphics,
-    hexNumber(lighting.ambient_tint),
-    gridX,
-    gridY,
-    gridWidth,
-    gridHeight,
-    lighting.ambient_opacity,
+    0xffffff,
+    art.grid.outer_wall_margin_px,
+    art.grid.outer_wall_margin_px,
+    art.grid.width * tile,
+    art.grid.height * tile,
   );
-  if (lighting.band === "day") {
-    graphics.setFillStyle({ color: hexNumber(art.palette.ink), alpha: art.window.daylight_wash.opacity });
-    const south = sceneY(art, art.grid.height);
-    graphics.poly([
-      sceneX(art, 12.5), south,
-      sceneX(art, 15), south,
-      sceneX(art, 13.8), sceneY(art, 8),
-      sceneX(art, 13), sceneY(art, 8),
-    ]);
-    graphics.poly([
-      sceneX(art, 16), south,
-      sceneX(art, 19.5), south,
-      sceneX(art, 18.2), sceneY(art, 8),
-      sceneX(art, 17), sceneY(art, 8),
-    ]);
-    graphics.fill();
-  }
-  for (const lamp of art.lamps) {
-    const condition = lampConditionMultiplier(
-      lamp,
-      focusLocationId,
-      worldConfig,
-      projection,
-    );
-    const alpha = Math.min(1, lamp.max_opacity * lighting.lamp_multiplier * condition);
-    if (alpha <= 0) continue;
-    const scale = tile / art.grid.tile_size_reference_px;
-    const centerX = sceneX(art, lamp.center_tile.x) + lamp.offset_px.x * scale;
-    const centerY = sceneY(art, lamp.center_tile.y) + lamp.offset_px.y * scale;
-    graphics.setFillStyle({ color: hexNumber(lamp.color), alpha });
-    graphics.ellipse(centerX, centerY, lamp.radius_px.x * scale, lamp.radius_px.y * scale);
-    graphics.fill();
-  }
-  if (focusLocationId !== undefined) {
-    for (const location of worldConfig.scene.locations) {
-      const alpha = dimAlpha[location.location_id] ?? 0;
-      if (alpha <= 0) continue;
-      fillRect(
-        graphics,
-        0x000000,
-        sceneX(art, location.bounds.x),
-        sceneY(art, location.bounds.y),
-        location.bounds.w * tile,
-        location.bounds.h * tile,
-        alpha,
-      );
+}
+
+function drawDaylightGeometry(graphics: GraphicsType, art: SceneArtV1): void {
+  graphics.clear();
+  graphics.setFillStyle({ color: 0xffffff });
+  const south = sceneY(art, art.grid.height);
+  graphics.poly([
+    sceneX(art, 12.5), south,
+    sceneX(art, 15), south,
+    sceneX(art, 13.8), sceneY(art, 8),
+    sceneX(art, 13), sceneY(art, 8),
+  ]);
+  graphics.poly([
+    sceneX(art, 16), south,
+    sceneX(art, 19.5), south,
+    sceneX(art, 18.2), sceneY(art, 8),
+    sceneX(art, 17), sceneY(art, 8),
+  ]);
+  graphics.fill();
+}
+
+function drawLampGeometry(
+  graphics: GraphicsType,
+  art: SceneArtV1,
+  lamp: SceneArtV1["lamps"][number],
+): void {
+  graphics.clear();
+  const centerX = sceneX(art, lamp.center_tile.x) + lamp.offset_px.x;
+  const centerY = sceneY(art, lamp.center_tile.y) + lamp.offset_px.y;
+  graphics.setFillStyle({ color: 0xffffff });
+  graphics.ellipse(centerX, centerY, lamp.radius_px.x, lamp.radius_px.y);
+  graphics.fill();
+  graphics.tint = hexNumber(lamp.color);
+}
+
+function tileInsideLocation(
+  location: WorldConfig["scene"]["locations"][number],
+  tile: ScenePosition,
+): boolean {
+  return tile.x >= location.bounds.x
+    && tile.y >= location.bounds.y
+    && tile.x < location.bounds.x + location.bounds.w
+    && tile.y < location.bounds.y + location.bounds.h;
+}
+
+function drawRoomMultiplierGeometry(
+  graphics: GraphicsType,
+  art: SceneArtV1,
+  worldConfig: WorldConfig,
+  location: WorldConfig["scene"]["locations"][number],
+): void {
+  graphics.clear();
+  const tile = art.grid.tile_size_reference_px;
+  fillRect(
+    graphics,
+    0xffffff,
+    sceneX(art, location.bounds.x),
+    sceneY(art, location.bounds.y),
+    location.bounds.w * tile,
+    location.bounds.h * tile,
+  );
+  for (const door of art.doors) {
+    if (!door.connects.includes(location.location_id) || tileInsideLocation(location, door.tile)) {
+      continue;
     }
-    for (const door of art.doors) {
-      if (door.connects.includes(focusLocationId)) continue;
-      const alpha = Math.max(...door.connects.map((locationId) => dimAlpha[locationId] ?? 0));
-      if (alpha > 0) {
-        fillRect(graphics, 0x000000, sceneX(art, door.tile.x), sceneY(art, door.tile.y),
-          tile, tile, alpha);
-      }
+    const x = sceneX(art, door.tile.x);
+    const y = sceneY(art, door.tile.y);
+    if (door.orientation === "north_south") {
+      const locationIsNorth = location.bounds.y + location.bounds.h <= door.tile.y;
+      fillRect(graphics, 0xffffff, x, y + (locationIsNorth ? 0 : tile / 2), tile, tile / 2);
+    } else {
+      const locationIsWest = location.bounds.x + location.bounds.w <= door.tile.x;
+      fillRect(graphics, 0xffffff, x + (locationIsWest ? 0 : tile / 2), y, tile / 2, tile);
     }
   }
+  graphics.blendMode = "multiply";
+}
+
+function FixedLampGraphic({
+  art,
+  lamp,
+  register,
+}: {
+  readonly art: SceneArtV1;
+  readonly lamp: SceneArtV1["lamps"][number];
+  readonly register: (graphics: GraphicsType | null) => void;
+}): React.JSX.Element {
+  const draw = useCallback((graphics: GraphicsType) => {
+    drawLampGeometry(graphics, art, lamp);
+  }, [art, lamp]);
+  return (
+    <pixiGraphics
+      ref={register}
+      label={lamp.lamp_id}
+      draw={draw}
+    />
+  );
+}
+
+function FixedRoomMultiplierGraphic({
+  art,
+  worldConfig,
+  location,
+  register,
+}: {
+  readonly art: SceneArtV1;
+  readonly worldConfig: WorldConfig;
+  readonly location: WorldConfig["scene"]["locations"][number];
+  readonly register: (graphics: GraphicsType | null) => void;
+}): React.JSX.Element {
+  const draw = useCallback((graphics: GraphicsType) => {
+    drawRoomMultiplierGeometry(graphics, art, worldConfig, location);
+  }, [art, location, worldConfig]);
+  return (
+    <pixiGraphics
+      ref={register}
+      label={"room_multiplier:" + location.location_id}
+      draw={draw}
+    />
+  );
+}
+
+function sameNumberRecord(
+  left: Readonly<Record<string, number>>,
+  right: Readonly<Record<string, number>>,
+): boolean {
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => left[key] === right[key]);
 }
 
 function LightingLayer({
@@ -773,13 +811,22 @@ function LightingLayer({
   readonly paused: boolean;
   readonly reducedMotion: boolean;
 }): React.JSX.Element {
-  const graphicsRef = useRef<GraphicsType | null>(null);
-  const dimValues = useRef<Record<string, number>>(Object.fromEntries(
-    worldConfig.scene.locations.map((location) => [location.location_id, 0]),
+  const windowRef = useRef<GraphicsType | null>(null);
+  const ambientRef = useRef<GraphicsType | null>(null);
+  const daylightRef = useRef<GraphicsType | null>(null);
+  const lampRefs = useRef(new Map<string, GraphicsType>());
+  const roomRefs = useRef(new Map<string, GraphicsType>());
+  const roomMultipliers = useRef<Record<string, number>>(Object.fromEntries(
+    worldConfig.scene.locations.map((location) => [location.location_id, 1]),
+  ));
+  const lampAlphas = useRef<Record<string, number>>(Object.fromEntries(
+    art.lamps.map((lamp) => [lamp.lamp_id, 0]),
   ));
   const transition = useRef<{
-    from: Record<string, number>;
-    to: Record<string, number>;
+    roomFrom: Record<string, number>;
+    roomTo: Record<string, number>;
+    lampFrom: Record<string, number>;
+    lampTo: Record<string, number>;
     elapsed: number;
     duration: number;
   } | null>(null);
@@ -787,42 +834,91 @@ function LightingLayer({
     () => resolveSceneLighting(art, projection.simTick, projection.environment.weather),
     [art, projection.environment.weather, projection.simTick],
   );
-  const drawCurrent = useCallback(() => {
-    const graphics = graphicsRef.current;
-    if (graphics === null) return;
-    drawLightingFrame(
-      graphics,
-      art,
-      worldConfig,
-      projection,
-      lighting,
-      focus?.locationId,
-      dimValues.current,
-    );
-  }, [art, focus?.locationId, lighting, projection, worldConfig]);
+  const drawWindow = useCallback((graphics: GraphicsType) => {
+    drawWindowGeometry(graphics, art);
+  }, [art]);
+  const drawAmbient = useCallback((graphics: GraphicsType) => {
+    drawAmbientGeometry(graphics, art);
+  }, [art]);
+  const drawDaylight = useCallback((graphics: GraphicsType) => {
+    drawDaylightGeometry(graphics, art);
+  }, [art]);
+  const applyTweenValues = useCallback(() => {
+    for (const [locationId, multiplier] of Object.entries(roomMultipliers.current)) {
+      const room = roomRefs.current.get(locationId);
+      if (room !== undefined) room.tint = rgbMultiplierTint(multiplier);
+    }
+    for (const [lampId, alpha] of Object.entries(lampAlphas.current)) {
+      const lamp = lampRefs.current.get(lampId);
+      if (lamp !== undefined) lamp.alpha = alpha;
+    }
+  }, []);
 
   useEffect(() => {
-    const to = Object.fromEntries(worldConfig.scene.locations.map((location) => [
+    if (windowRef.current !== null) {
+      windowRef.current.tint = hexNumber(lighting.window_color);
+      windowRef.current.alpha = lighting.window_opacity;
+    }
+    if (ambientRef.current !== null) {
+      ambientRef.current.tint = hexNumber(lighting.ambient_tint);
+      ambientRef.current.alpha = lighting.ambient_opacity;
+    }
+    if (daylightRef.current !== null) {
+      daylightRef.current.tint = hexNumber(art.palette.ink);
+      daylightRef.current.alpha = lighting.band === "day"
+        ? art.window.daylight_wash.opacity
+        : 0;
+    }
+    const roomTo = Object.fromEntries(worldConfig.scene.locations.map((location) => [
       location.location_id,
-      focus === undefined || location.location_id === focus.locationId ? 0 : nonFocusDimAlpha(art),
+      sceneNonFocusMultiplier(art, location.location_id, focus?.locationId),
     ]));
+    const lampTo = Object.fromEntries(art.lamps.map((lamp) => {
+      const alpha = resolveSceneLampAlpha(
+        lamp,
+        lighting,
+        focus?.locationId,
+        worldConfig,
+        projection,
+      );
+      return [
+        lamp.lamp_id,
+        alpha,
+      ];
+    }));
+    const activeTarget = transition.current;
+    const mustFinishImmediately = activeTarget !== null && (paused || reducedMotion);
+    if (!mustFinishImmediately
+        && sameNumberRecord(activeTarget?.roomTo ?? roomMultipliers.current, roomTo)
+        && sameNumberRecord(activeTarget?.lampTo ?? lampAlphas.current, lampTo)) {
+      applyTweenValues();
+      return;
+    }
     const duration = paused ? 0 : focusTransitionDurationMs(art, reducedMotion);
     transition.current = {
-      from: { ...dimValues.current },
-      to,
+      roomFrom: { ...roomMultipliers.current },
+      roomTo,
+      lampFrom: { ...lampAlphas.current },
+      lampTo,
       elapsed: 0,
       duration,
     };
     if (duration === 0) {
-      dimValues.current = to;
+      roomMultipliers.current = roomTo;
+      lampAlphas.current = lampTo;
       transition.current = null;
     }
-    drawCurrent();
-  }, [art, drawCurrent, focus, paused, reducedMotion, worldConfig.scene.locations]);
-
-  useEffect(() => {
-    drawCurrent();
-  }, [drawCurrent]);
+    applyTweenValues();
+  }, [
+    applyTweenValues,
+    art,
+    focus?.locationId,
+    lighting,
+    paused,
+    projection,
+    reducedMotion,
+    worldConfig,
+  ]);
 
   useTick({
     isEnabled: !paused,
@@ -831,20 +927,47 @@ function LightingLayer({
       if (active === null) return;
       active.elapsed = Math.min(active.duration, active.elapsed + ticker.deltaMS);
       const progress = active.duration === 0 ? 1 : active.elapsed / active.duration;
-      for (const [locationId, target] of Object.entries(active.to)) {
-        const start = active.from[locationId] ?? 0;
-        dimValues.current[locationId] = start + (target - start) * progress;
+      for (const [locationId, target] of Object.entries(active.roomTo)) {
+        const start = active.roomFrom[locationId] ?? 1;
+        roomMultipliers.current[locationId] = start + (target - start) * progress;
       }
+      for (const [lampId, target] of Object.entries(active.lampTo)) {
+        const start = active.lampFrom[lampId] ?? 0;
+        lampAlphas.current[lampId] = start + (target - start) * progress;
+      }
+      applyTweenValues();
       if (progress >= 1) transition.current = null;
-      drawCurrent();
     },
   });
   return (
-    <pixiGraphics
-      ref={graphicsRef}
-      label="lamp_pools_dim_overlay"
-      draw={() => {}}
-    />
+    <pixiContainer label="lamp_pools_dim_overlay">
+      <pixiGraphics ref={windowRef} label="window_light" draw={drawWindow} />
+      <pixiGraphics ref={ambientRef} label="ambient_tint" draw={drawAmbient} />
+      <pixiGraphics ref={daylightRef} label="daylight_wash" draw={drawDaylight} />
+      {art.lamps.map((lamp) => (
+        <FixedLampGraphic
+          key={lamp.lamp_id}
+          art={art}
+          lamp={lamp}
+          register={(graphics) => {
+            if (graphics === null) lampRefs.current.delete(lamp.lamp_id);
+            else lampRefs.current.set(lamp.lamp_id, graphics);
+          }}
+        />
+      ))}
+      {worldConfig.scene.locations.map((location) => (
+        <FixedRoomMultiplierGraphic
+          key={location.location_id}
+          art={art}
+          worldConfig={worldConfig}
+          location={location}
+          register={(graphics) => {
+            if (graphics === null) roomRefs.current.delete(location.location_id);
+            else roomRefs.current.set(location.location_id, graphics);
+          }}
+        />
+      ))}
+    </pixiContainer>
   );
 }
 
@@ -928,6 +1051,8 @@ function drawCharacterSilhouette(
   graphics: GraphicsType,
   art: SceneArtV1,
   id: string,
+  layer: "fill" | "outline",
+  animationKey: ActiveSceneAnimation["key"],
 ): void {
   graphics.clear();
   const clothes = id === "chr_xiaoqing"
@@ -935,82 +1060,91 @@ function drawCharacterSilhouette(
     : id === "chr_azhe"
       ? hexNumber(art.palette.azhe)
       : hexNumber(art.palette.wenwen);
-  graphics.setFillStyle({ color: hexNumber(art.palette.surface_deep), alpha: 0.7 });
-  graphics.ellipse(0, 13, id === "chr_azhe" ? 18 : 16, 5);
-  graphics.fill();
+  const outline = layer === "outline";
+  if (!outline && animationKey !== "sleep") {
+    graphics.setFillStyle({ color: hexNumber(art.palette.surface_deep), alpha: 0.7 });
+    graphics.ellipse(0, 13, id === "chr_azhe" ? 18 : 16, 5);
+    graphics.fill();
+  }
 
   if (id === "chr_xiaoqing") {
-    graphics.setFillStyle({ color: clothes });
-    graphics.poly([-16, -2, -11, -8, 11, -8, 16, -2, 13, 14, 2, 14, -1, 17, -13, 13]);
-    graphics.fill();
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-    graphics.poly([-16, -2, -11, -8, 11, -8, 16, -2, 13, 14, 2, 14, -1, 17, -13, 13]);
-    graphics.stroke();
-    graphics.setFillStyle({ color: CHARACTER_SKIN });
-    graphics.circle(0, -16, 9);
-    graphics.fill();
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-    graphics.circle(0, -16, 9);
-    graphics.stroke();
-    graphics.setFillStyle({ color: CHARACTER_HAIR });
-    graphics.poly([-13, -17, -11, -27, -2, -31, 8, -28, 11, -19, 5, -23,
-      -1, -17, -7, -24, -13, -17, -17, -13, -15, -22]);
-    graphics.fill();
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-    graphics.poly([-13, -17, -11, -27, -2, -31, 8, -28, 11, -19, 5, -23,
-      -1, -17, -7, -24, -13, -17, -17, -13, -15, -22]);
-    graphics.stroke();
+    const body = [-16, -2, -11, -8, 11, -8, 16, -2, 13, 14, 2, 14, -1, 17, -13, 13];
+    const hair = [-13, -17, -11, -27, -2, -31, 8, -28, 11, -19, 5, -23,
+      -1, -17, -7, -24, -13, -17, -17, -13, -15, -22];
+    if (outline) {
+      graphics.setStrokeStyle({ color: 0xffffff, width: 4 });
+      graphics.poly(body);
+      graphics.stroke();
+      graphics.circle(0, -16, 9);
+      graphics.stroke();
+      graphics.poly(hair);
+      graphics.stroke();
+    } else {
+      graphics.setFillStyle({ color: clothes });
+      graphics.poly(body);
+      graphics.fill();
+      graphics.setFillStyle({ color: CHARACTER_SKIN });
+      graphics.circle(0, -16, 9);
+      graphics.fill();
+      graphics.setFillStyle({ color: CHARACTER_HAIR });
+      graphics.poly(hair);
+      graphics.fill();
+    }
     return;
   }
 
   if (id === "chr_azhe") {
-    graphics.setFillStyle({ color: clothes });
-    graphics.poly([-18, -7, -11, -10, 11, -10, 18, -7, 15, 16, 4, 16,
-      2, 2, -2, 2, -4, 16, -15, 16]);
-    graphics.fill();
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-    graphics.poly([-18, -7, -11, -10, 11, -10, 18, -7, 15, 16, 4, 16,
-      2, 2, -2, 2, -4, 16, -15, 16]);
-    graphics.stroke();
-    graphics.setFillStyle({ color: CHARACTER_SKIN });
-    graphics.circle(0, -17, 9);
-    graphics.fill();
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-    graphics.circle(0, -17, 9);
-    graphics.stroke();
-    fillRect(graphics, CHARACTER_HAIR, -11, -29, 22, 10);
-    strokeRect(graphics, CHARACTER_OUTLINE, 2, -11, -29, 22, 10);
+    const body = [-18, -7, -11, -10, 11, -10, 18, -7, 15, 16, 4, 16,
+      2, 2, -2, 2, -4, 16, -15, 16];
+    if (outline) {
+      graphics.setStrokeStyle({ color: 0xffffff, width: 4 });
+      graphics.poly(body);
+      graphics.stroke();
+      graphics.circle(0, -17, 9);
+      graphics.stroke();
+      strokeRect(graphics, 0xffffff, 4, -11, -29, 22, 10);
+    } else {
+      graphics.setFillStyle({ color: clothes });
+      graphics.poly(body);
+      graphics.fill();
+      graphics.setFillStyle({ color: CHARACTER_SKIN });
+      graphics.circle(0, -17, 9);
+      graphics.fill();
+      fillRect(graphics, CHARACTER_HAIR, -11, -29, 22, 10);
+    }
     return;
   }
 
-  graphics.setFillStyle({ color: clothes });
-  graphics.poly([-13, -8, 12, -8, 16, 16, -16, 16]);
-  graphics.fill();
-  graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-  graphics.poly([-13, -8, 12, -8, 16, 16, -16, 16]);
-  graphics.stroke();
-  graphics.setFillStyle({ color: CHARACTER_SKIN });
-  graphics.circle(0, -17, 9);
-  graphics.fill();
-  graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-  graphics.circle(0, -17, 9);
-  graphics.stroke();
-  graphics.setFillStyle({ color: CHARACTER_HAIR });
-  graphics.poly([-11, -18, -9, -28, 0, -32, 10, -27, 11, -15, 5, -23,
-    -2, -17, -8, -24]);
-  graphics.fill();
-  graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-  graphics.poly([-11, -18, -9, -28, 0, -32, 10, -27, 11, -15, 5, -23,
-    -2, -17, -8, -24]);
-  graphics.stroke();
-  graphics.setStrokeStyle({ color: CHARACTER_HAIR, width: 8 });
-  graphics.moveTo(8, -24);
-  graphics.bezierCurveTo(20, -19, 22, -5, 18, 3);
-  graphics.stroke();
-  graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 2 });
-  graphics.moveTo(11, -27);
-  graphics.bezierCurveTo(24, -18, 24, -4, 20, 5);
-  graphics.stroke();
+  const body = [-13, -8, 12, -8, 16, 16, -16, 16];
+  const hair = [-11, -18, -9, -28, 0, -32, 10, -27, 11, -15, 5, -23,
+    -2, -17, -8, -24];
+  if (outline) {
+    graphics.setStrokeStyle({ color: 0xffffff, width: 4 });
+    graphics.poly(body);
+    graphics.stroke();
+    graphics.circle(0, -17, 9);
+    graphics.stroke();
+    graphics.poly(hair);
+    graphics.stroke();
+    graphics.setStrokeStyle({ color: 0xffffff, width: 12 });
+    graphics.moveTo(8, -24);
+    graphics.bezierCurveTo(20, -19, 22, -5, 18, 3);
+    graphics.stroke();
+  } else {
+    graphics.setFillStyle({ color: clothes });
+    graphics.poly(body);
+    graphics.fill();
+    graphics.setFillStyle({ color: CHARACTER_SKIN });
+    graphics.circle(0, -17, 9);
+    graphics.fill();
+    graphics.setFillStyle({ color: CHARACTER_HAIR });
+    graphics.poly(hair);
+    graphics.fill();
+    graphics.setStrokeStyle({ color: CHARACTER_HAIR, width: 8 });
+    graphics.moveTo(8, -24);
+    graphics.bezierCurveTo(20, -19, 22, -5, 18, 3);
+    graphics.stroke();
+  }
 }
 
 function drawCharacterProp(
@@ -1026,7 +1160,7 @@ function drawCharacterProp(
     graphics.stroke();
   } else if (objectId === "obj_desk_azhe") {
     fillRect(graphics, hexNumber(art.palette.info), -8, -4, 16, 7, 0.84);
-    graphics.setStrokeStyle({ color: CHARACTER_OUTLINE, width: 1 });
+    graphics.setStrokeStyle({ color: 0xffffff, width: 1 });
     for (let key = -5; key <= 5; key += 5) {
       graphics.moveTo(key, -4);
       graphics.lineTo(key, 3);
@@ -1043,11 +1177,95 @@ function drawCharacterProp(
   }
 }
 
-function propMotionAmplitude(objectId: string | undefined): number {
-  if (objectId === "obj_desk_xiaoqing") return 4;
-  if (objectId === "obj_desk_azhe") return 3;
-  if (objectId === "obj_desk_wenwen") return 3.5;
-  return 0;
+function drawCharacterAction(
+  graphics: GraphicsType,
+  layer: CharacterActionLayer,
+): void {
+  graphics.clear();
+  if (layer === "none") return;
+  graphics.setStrokeStyle({ color: 0xffffff, width: 5 });
+  if (layer === "sleeping") {
+    graphics.moveTo(-15, 2);
+    graphics.lineTo(15, 2);
+  } else if (layer === "stride") {
+    graphics.moveTo(-5, 8);
+    graphics.lineTo(-11, 18);
+    graphics.moveTo(5, 8);
+    graphics.lineTo(11, 18);
+  } else if (layer === "seated") {
+    graphics.moveTo(-7, 8);
+    graphics.lineTo(-14, 14);
+    graphics.lineTo(-5, 16);
+    graphics.moveTo(7, 8);
+    graphics.lineTo(14, 14);
+    graphics.lineTo(5, 16);
+  } else if (layer === "reach") {
+    graphics.moveTo(9, -5);
+    graphics.lineTo(20, -12);
+  } else if (layer === "talk_hand") {
+    graphics.moveTo(10, -4);
+    graphics.lineTo(17, -13);
+    graphics.lineTo(15, -20);
+  } else if (layer === "desk_hands") {
+    graphics.moveTo(-9, -2);
+    graphics.lineTo(-5, -15);
+    graphics.moveTo(9, -2);
+    graphics.lineTo(5, -15);
+  } else if (layer === "wash_hands") {
+    graphics.moveTo(-9, -2);
+    graphics.lineTo(-4, -17);
+    graphics.moveTo(9, -2);
+    graphics.lineTo(4, -17);
+  } else if (layer === "cook_hands") {
+    graphics.moveTo(-10, -2);
+    graphics.lineTo(-2, -16);
+    graphics.moveTo(10, -2);
+    graphics.lineTo(3, -14);
+  }
+  graphics.stroke();
+  graphics.setStrokeStyle({
+    color: layer === "sleeping" ? CHARACTER_HAIR : CHARACTER_SKIN,
+    width: 2,
+  });
+  if (layer === "sleeping") {
+    graphics.moveTo(-15, 2);
+    graphics.lineTo(15, 2);
+  } else if (layer === "stride") {
+    graphics.moveTo(-5, 8);
+    graphics.lineTo(-11, 18);
+    graphics.moveTo(5, 8);
+    graphics.lineTo(11, 18);
+  } else if (layer === "seated") {
+    graphics.moveTo(-7, 8);
+    graphics.lineTo(-14, 14);
+    graphics.lineTo(-5, 16);
+    graphics.moveTo(7, 8);
+    graphics.lineTo(14, 14);
+    graphics.lineTo(5, 16);
+  } else if (layer === "reach") {
+    graphics.moveTo(9, -5);
+    graphics.lineTo(20, -12);
+  } else if (layer === "talk_hand") {
+    graphics.moveTo(10, -4);
+    graphics.lineTo(17, -13);
+    graphics.lineTo(15, -20);
+  } else if (layer === "desk_hands") {
+    graphics.moveTo(-9, -2);
+    graphics.lineTo(-5, -15);
+    graphics.moveTo(9, -2);
+    graphics.lineTo(5, -15);
+  } else if (layer === "wash_hands") {
+    graphics.moveTo(-9, -2);
+    graphics.lineTo(-4, -17);
+    graphics.moveTo(9, -2);
+    graphics.lineTo(4, -17);
+  } else if (layer === "cook_hands") {
+    graphics.moveTo(-10, -2);
+    graphics.lineTo(-2, -16);
+    graphics.moveTo(10, -2);
+    graphics.lineTo(3, -14);
+  }
+  graphics.stroke();
 }
 
 function AnimatedCharacter({
@@ -1056,7 +1274,8 @@ function AnimatedCharacter({
   name,
   position,
   sharedTileOffset,
-  activeObjectId,
+  animation,
+  outlineColor,
   paused,
   reducedMotion,
   dimmed,
@@ -1067,14 +1286,18 @@ function AnimatedCharacter({
   readonly name: string;
   readonly position: Position;
   readonly sharedTileOffset: number;
-  readonly activeObjectId: string | undefined;
+  readonly animation: ActiveSceneAnimation;
+  readonly outlineColor: string;
   readonly paused: boolean;
   readonly reducedMotion: boolean;
   readonly dimmed: boolean;
   readonly focused: boolean;
 }): React.JSX.Element {
   const containerRef = useRef<Container | null>(null);
-  const propRef = useRef<Container | null>(null);
+  const poseRef = useRef<Container | null>(null);
+  const fillRef = useRef<Container | null>(null);
+  const outlineRef = useRef<Container | null>(null);
+  const actionMotionRef = useRef<Container | null>(null);
   const target = useRef({ x: 0, y: 0 });
   const firstPosition = useRef(true);
   const brightness = useRef(1);
@@ -1084,17 +1307,30 @@ function AnimatedCharacter({
     elapsed: number;
     duration: number;
   } | null>(null);
-  const propElapsed = useRef(0);
+  const motionElapsed = useRef(0);
   const [hovered, setHovered] = useState(false);
-  const draw = useCallback((graphics: GraphicsType) => {
-    drawCharacterSilhouette(graphics, art, id);
-  }, [art, id]);
+  const pose = useMemo(
+    () => characterPoseForAnimation(animation),
+    [animation.key, animation.objectId],
+  );
+  const drawFill = useCallback((graphics: GraphicsType) => {
+    drawCharacterSilhouette(graphics, art, id, "fill", animation.key);
+  }, [animation.key, art, id]);
+  const drawOutline = useCallback((graphics: GraphicsType) => {
+    drawCharacterSilhouette(graphics, art, id, "outline", animation.key);
+  }, [animation.key, art, id]);
+  const drawAction = useCallback((graphics: GraphicsType) => {
+    drawCharacterAction(graphics, pose.actionLayer);
+  }, [pose.actionLayer]);
   const drawProp = useCallback((graphics: GraphicsType) => {
-    drawCharacterProp(graphics, art, activeObjectId);
-  }, [activeObjectId, art]);
+    drawCharacterProp(
+      graphics,
+      art,
+      animation.key === "work_desk" ? animation.objectId : undefined,
+    );
+  }, [animation.key, animation.objectId, art]);
 
   useEffect(() => {
-    const tile = art.grid.tile_size_reference_px;
     target.current = {
       x: sceneX(art, position.x + 0.5) + sharedTileOffset,
       y: sceneY(art, position.y + 0.5),
@@ -1104,10 +1340,28 @@ function AnimatedCharacter({
       container.position.set(target.current.x, target.current.y);
       firstPosition.current = false;
     }
-    const prop = propRef.current;
-    if (prop !== null && (paused || reducedMotion)) prop.x = 0;
-    void tile;
-  }, [art, paused, position, reducedMotion, sharedTileOffset]);
+  }, [art, paused, position, sharedTileOffset]);
+
+  useEffect(() => {
+    const poseContainer = poseRef.current;
+    if (poseContainer !== null) {
+      poseContainer.rotation = pose.bodyRotation;
+      poseContainer.scale.set(pose.bodyScaleX, pose.bodyScaleY);
+      poseContainer.y = pose.bodyOffsetY;
+    }
+    motionElapsed.current = 0;
+    const actionMotion = actionMotionRef.current;
+    if (actionMotion !== null) {
+      actionMotion.position.set(0, 0);
+      actionMotion.rotation = 0;
+    }
+  }, [pose]);
+
+  useEffect(() => {
+    if (outlineRef.current !== null) {
+      outlineRef.current.tint = hexNumber(outlineColor);
+    }
+  }, [outlineColor]);
 
   useEffect(() => {
     const to = dimmed ? art.lighting.focus.non_focus_luminance : 1;
@@ -1121,12 +1375,18 @@ function AnimatedCharacter({
     if (duration === 0) {
       brightness.current = to;
       brightnessTransition.current = null;
-      const shade = Math.round(to * 255);
-      if (containerRef.current !== null) {
-        containerRef.current.tint = (shade << 16) | (shade << 8) | shade;
-      }
+      if (fillRef.current !== null) fillRef.current.tint = rgbMultiplierTint(to);
     }
   }, [art, dimmed, paused, reducedMotion]);
+
+  useEffect(() => {
+    if (!paused && !reducedMotion) return;
+    const actionMotion = actionMotionRef.current;
+    if (actionMotion !== null) {
+      actionMotion.position.set(0, 0);
+      actionMotion.rotation = 0;
+    }
+  }, [paused, reducedMotion]);
 
   useTick({
     isEnabled: !paused,
@@ -1138,7 +1398,8 @@ function AnimatedCharacter({
         container.y += (target.current.y - container.y) * progress;
       }
       const activeBrightness = brightnessTransition.current;
-      if (activeBrightness !== null && container !== null) {
+      const fill = fillRef.current;
+      if (activeBrightness !== null && fill !== null) {
         activeBrightness.elapsed = Math.min(
           activeBrightness.duration,
           activeBrightness.elapsed + ticker.deltaMS,
@@ -1148,15 +1409,15 @@ function AnimatedCharacter({
           : activeBrightness.elapsed / activeBrightness.duration;
         brightness.current = activeBrightness.from
           + (activeBrightness.to - activeBrightness.from) * progress;
-        const shade = Math.round(brightness.current * 255);
-        container.tint = (shade << 16) | (shade << 8) | shade;
+        fill.tint = rgbMultiplierTint(brightness.current);
         if (progress >= 1) brightnessTransition.current = null;
       }
-      const prop = propRef.current;
-      const amplitude = propMotionAmplitude(activeObjectId);
-      if (prop !== null && amplitude > 0 && !reducedMotion) {
-        propElapsed.current += ticker.deltaMS;
-        prop.x = Math.sin((propElapsed.current / 700) * Math.PI * 2) * amplitude;
+      const actionMotion = actionMotionRef.current;
+      if (actionMotion !== null) {
+        motionElapsed.current += ticker.deltaMS;
+        const motion = characterPoseMotion(pose, motionElapsed.current, reducedMotion);
+        actionMotion.position.set(motion.x, motion.y);
+        actionMotion.rotation = motion.rotation;
       }
     },
   });
@@ -1176,9 +1437,17 @@ function AnimatedCharacter({
       onMouseOver={() => { setHovered(true); }}
       onMouseOut={() => { setHovered(false); }}
     >
-      <pixiGraphics draw={draw} />
-      <pixiContainer ref={propRef} y={-2}>
-        <pixiGraphics draw={drawProp} />
+      <pixiContainer ref={poseRef}>
+        <pixiContainer ref={outlineRef}>
+          <pixiGraphics draw={drawOutline} />
+        </pixiContainer>
+        <pixiContainer ref={fillRef}>
+          <pixiGraphics draw={drawFill} />
+          <pixiContainer ref={actionMotionRef} y={-2}>
+            <pixiGraphics draw={drawAction} />
+            <pixiGraphics draw={drawProp} />
+          </pixiContainer>
+        </pixiContainer>
       </pixiContainer>
       {(hovered || focused) && (
         <pixiText
@@ -1203,6 +1472,7 @@ function CharacterLayer({
   worldConfig,
   profiles,
   projection,
+  eventPrefix,
   focus,
   paused,
   reducedMotion,
@@ -1211,6 +1481,7 @@ function CharacterLayer({
   readonly worldConfig: WorldConfig;
   readonly profiles: readonly CharacterProfile[];
   readonly projection: DisplayProjection;
+  readonly eventPrefix: readonly CommittedEvent[];
   readonly focus: SceneFocusTarget | undefined;
   readonly paused: boolean;
   readonly reducedMotion: boolean;
@@ -1223,26 +1494,37 @@ function CharacterLayer({
     () => characterTileOffsets(projection.renderedPositions),
     [projection.renderedPositions],
   );
-  const occupiedObjectByActor = useMemo(() => {
-    const result = new Map<string, string>();
-    for (const object of projection.objects) {
-      for (const actorId of object.occupied_by) result.set(actorId, object.object_id);
-    }
-    return result;
-  }, [projection.objects]);
+  const animations = useMemo(
+    () => deriveActiveSceneAnimations(worldConfig, eventPrefix, projection),
+    [eventPrefix, projection, worldConfig],
+  );
   return (
     <pixiContainer label="characters">
       {Object.entries(projection.renderedPositions).map(([id, position]) => {
-        const location = sceneLocationAt(worldConfig, position)?.location_id;
+        const animation = animations[id] ?? { key: "idle" as const };
+        const renderPosition = sceneAnimationRenderPosition(
+          worldConfig,
+          animation,
+          position,
+        );
+        const location = sceneLocationAt(worldConfig, renderPosition)?.location_id;
+        const floorPixel = resolveSceneFloorPixelColor(
+          art,
+          worldConfig,
+          projection,
+          focus?.locationId,
+          renderPosition,
+        );
         return (
           <AnimatedCharacter
             key={id}
             art={art}
             id={id}
             name={profileMap.get(id)?.name ?? id}
-            position={position}
-            sharedTileOffset={offsets[id] ?? 0}
-            activeObjectId={occupiedObjectByActor.get(id)}
+            position={renderPosition}
+            sharedTileOffset={animation.key === "sleep" ? 0 : offsets[id] ?? 0}
+            animation={animation}
+            outlineColor={compensatedCharacterOutlineColor(art, floorPixel)}
             paused={paused}
             reducedMotion={reducedMotion}
             dimmed={focus !== undefined && location !== focus.locationId}
@@ -1257,12 +1539,10 @@ function CharacterLayer({
 function FocusMarker({
   art,
   worldConfig,
-  projection,
   focus,
 }: {
   readonly art: SceneArtV1;
   readonly worldConfig: WorldConfig;
-  readonly projection: DisplayProjection;
   readonly focus: SceneFocusTarget | undefined;
 }): React.JSX.Element {
   const draw = useCallback((graphics: GraphicsType) => {
@@ -1281,19 +1561,16 @@ function FocusMarker({
       3,
     );
     graphics.stroke();
-    const actorPosition = focus.actorId === undefined
-      ? undefined
-      : projection.renderedPositions[focus.actorId];
-    if (actorPosition !== undefined) {
+    if (focus.markerPosition !== undefined) {
       graphics.setStrokeStyle({ color: hexNumber(art.palette.focus), width: 2 });
       graphics.circle(
-        sceneX(art, actorPosition.x + 0.5),
-        sceneY(art, actorPosition.y + 0.5),
+        sceneX(art, focus.markerPosition.x + 0.5),
+        sceneY(art, focus.markerPosition.y + 0.5),
         21,
       );
       graphics.stroke();
     }
-  }, [art, focus, projection.renderedPositions, worldConfig.scene.locations]);
+  }, [art, focus, worldConfig.scene.locations]);
   return <pixiGraphics draw={draw} label="focus_marker" />;
 }
 
@@ -1334,22 +1611,65 @@ function BubbleOverlay({
   readonly projection: DisplayProjection;
   readonly utterances: readonly SceneUtterance[];
 }): React.JSX.Element {
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
+    + art.grid.outer_wall_margin_px * 2;
+  const [stageWidth, setStageWidth] = useState(logicalWidth);
+  useEffect(() => {
+    const overlay = overlayRef.current;
+    if (overlay === null) return;
+    const measure = (): void => {
+      const measured = overlay.getBoundingClientRect().width;
+      if (measured > 0) setStageWidth(measured);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(overlay);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+  const visibleUtterances = useMemo(() => utterances.slice(-2).flatMap((utterance) => {
+    const position = projection.renderedPositions[utterance.actorId];
+    return position === undefined ? [] : [{ utterance, position }];
+  }), [projection.renderedPositions, utterances]);
+  const placements = useMemo(() => resolveSceneBubblePlacements(
+    art,
+    visibleUtterances.map(({ utterance, position }) => ({
+      eventId: utterance.eventId,
+      position,
+    })),
+    stageWidth,
+  ), [art, stageWidth, visibleUtterances]);
+  const placementByEvent = new Map(placements.map((placement) => [
+    placement.eventId,
+    placement,
+  ]));
   return (
-    <div className="scene-dom-bubbles" aria-label="場景台詞">
-      {utterances.slice(-2).map((utterance, index, entries) => {
-        const position = projection.renderedPositions[utterance.actorId];
-        if (position === undefined) return null;
-        const placement = sceneBubblePosition(art, position);
+    <div ref={overlayRef} className="scene-dom-bubbles" aria-label="場景台詞">
+      {visibleUtterances.map(({ utterance }) => {
+        const placement = placementByEvent.get(utterance.eventId);
+        if (placement === undefined) return null;
         const style = {
           "--scene-bubble-left": String(placement.leftPercent) + "%",
           "--scene-bubble-top": String(placement.topPercent) + "%",
           "--scene-speaker-color": speakerColor(art, utterance.actorId),
         } as CSSProperties;
-        const older = index < entries.length - 1;
+        if (placement.mode === "marker") {
+          return (
+            <span
+              key={utterance.eventId}
+              className="scene-event-marker"
+              style={style}
+              data-event-id={utterance.eventId}
+              aria-hidden="true"
+            />
+          );
+        }
         const className = [
           "scene-speech-bubble",
           placement.below ? "scene-speech-bubble-below" : "",
-          older ? "scene-speech-bubble-older" : "",
         ].filter(Boolean).join(" ");
         return (
           <div
@@ -1435,6 +1755,7 @@ export function ApartmentScene({
           worldConfig={worldConfig}
           profiles={profiles}
           projection={projection}
+          eventPrefix={eventPrefix}
           focus={focus}
           paused={paused}
           reducedMotion={reducedMotion}
@@ -1442,7 +1763,6 @@ export function ApartmentScene({
         <FocusMarker
           art={art}
           worldConfig={worldConfig}
-          projection={projection}
           focus={focus}
         />
       </Application>

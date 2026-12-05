@@ -35,6 +35,7 @@
   --duration-none: 0ms;
   --easing-standard: ease-out;
   --summary-width: 19rem;
+  --summary-width-compact: 16rem;
   --scene-bubble-width: 16rem;
   --z-scene-overlay: 2;
   --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
@@ -271,9 +272,16 @@ h3 {
   transform: translate(-50%, -50%) rotate(225deg);
 }
 
-.scene-speech-bubble-older {
-  opacity: 0.72;
-  translate: calc(-1 * var(--space-3)) 0;
+.scene-event-marker {
+  position: absolute;
+  top: var(--scene-bubble-top);
+  left: var(--scene-bubble-left);
+  width: var(--space-3);
+  height: var(--space-3);
+  border: 2px solid var(--scene-speaker-color);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-deep);
+  transform: translate(-50%, -50%);
 }
 
 .empty-scene {
@@ -431,14 +439,29 @@ dd {
   font-weight: 600;
 }
 
+@media (max-width: 68rem) {
+  .app-shell {
+    padding: var(--space-4);
+  }
+
+  .workspace {
+    grid-template-columns: minmax(45rem, 1fr) var(--summary-width-compact);
+  }
+}
+
 @media (max-width: 64rem) {
-  .workspace,
   .lower-grid {
     grid-template-columns: 1fr;
   }
 
   .app-header {
     flex-direction: column;
+  }
+}
+
+@media (width < 64rem) {
+  .workspace {
+    grid-template-columns: 1fr;
   }
 }
 
