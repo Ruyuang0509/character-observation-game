@@ -20,6 +20,7 @@ import {
   resolveSceneLightingRenderTargets,
   sceneBubblePosition,
   sceneCharacterStagePosition,
+  sceneEventReferenceAttributes,
   sceneNonFocusMultiplier,
 } from "./scene-art.js";
 
@@ -99,6 +100,12 @@ describe("M4 scene composition", () => {
     calls.length = 0;
     expect(applySceneTickerState({ render, ticker }, true, false)).toBe(true);
     expect(calls).toEqual(["start"]);
+  });
+
+  it("keeps scene bubble references out of the chronological event-id stream", () => {
+    expect(sceneEventReferenceAttributes("evt_scene_000123")).toEqual({
+      "data-scene-event-id": "evt_scene_000123",
+    });
   });
 
   it.each([

@@ -625,14 +625,6 @@ export function App(): React.JSX.Element {
     }
     return result.slice(-2);
   }, [displayedEvents]);
-  const eventTextById = useMemo(() => {
-    const eventById = new Map(displayedEvents.map((event) => [event.event_id, event]));
-    return new Map(displayedEvents.map((event) => [
-      event.event_id,
-      formatCommittedEventText(event, eventById, profiles, activeWorldConfig),
-    ]));
-  }, [activeWorldConfig, displayedEvents, profiles]);
-
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
     // An empty field means no limit (the mock provider's default).
     const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
@@ -773,7 +765,7 @@ export function App(): React.JSX.Element {
             {displayedEvents.map((event) => (
               <li key={event.event_id} data-event-id={event.event_id}>
                 <span className="event-seq">#{event.seq}</span>
-                <span>{eventTextById.get(event.event_id) ?? "事件已記錄。"}</span>
+                <span>{formatCommittedEventText(event)}</span>
                 {event.type === "utterance" && typeof event.payload["text"] === "string" && (
                   <blockquote className="speech-bubble" data-event-id={event.event_id}>
                     {event.payload["text"]}

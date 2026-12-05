@@ -41,6 +41,7 @@ import {
   rgbMultiplierTint,
   sceneAnimationRenderPosition,
   sceneCharacterStagePosition,
+  sceneEventReferenceAttributes,
   sceneLocationAt,
   type ActiveSceneAnimation,
   type CharacterActionLayer,
@@ -1656,7 +1657,7 @@ function BubbleOverlay({
               key={utterance.eventId}
               className="scene-event-marker"
               style={style}
-              data-event-id={utterance.eventId}
+              {...sceneEventReferenceAttributes(utterance.eventId)}
               aria-hidden="true"
             />
           );
@@ -1670,7 +1671,7 @@ function BubbleOverlay({
             key={utterance.eventId}
             className={className}
             style={style}
-            data-event-id={utterance.eventId}
+            {...sceneEventReferenceAttributes(utterance.eventId)}
           >
             <blockquote>{utterance.text}</blockquote>
           </div>

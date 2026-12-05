@@ -1,4 +1,4 @@
-import type { CharacterProfile, CommittedEvent, Position, WorldConfig } from "@cog/contracts";
+import type { CommittedEvent, Position, WorldConfig } from "@cog/contracts";
 
 import bundledSceneArt from "./scene-art.v1.json" with { type: "json" };
 import type { DisplayProjection } from "./player.js";
@@ -268,101 +268,23 @@ export function applySceneTickerState(
   return true;
 }
 
-const EVENT_ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
-  move_to: "移動",
-  talk_to: "交談",
-  interact_with: "使用物件",
-  use_item: "使用物品",
-  wait: "等待",
-};
-
-const EVENT_TYPE_LABELS: Readonly<Record<CommittedEvent["type"], string>> = {
-  action_started: "行動開始",
-  action_completed: "行動完成",
-  action_interrupted: "行動中斷",
-  action_failed: "行動失敗",
-  utterance: "發言",
-  conversation_started: "對話開始",
-  conversation_ended: "對話結束",
-  need_threshold: "需求變化",
-  relationship_changed: "關係變化",
-  item_transferred: "物品轉移",
-  knowledge_gained: "得知資訊",
-  environment_event: "環境變化",
-  thread_opened: "事件線開啟",
-  thread_progressed: "事件線進展",
-  thread_closed: "事件線結束",
-  memory_summarized: "記憶整理",
-  profile_amended: "角色資料更新",
-  decision_fallback: "規則備援決定",
-  run_paused: "遊戲暫停",
-};
-
-function eventAffordanceLabel(
-  worldConfig: WorldConfig,
-  affordanceId: string,
-): string | undefined {
-  for (const object of worldConfig.scene.objects) {
-    const affordance = object.affordances.find((entry) =>
-      entry.affordance_id === affordanceId);
-    if (affordance !== undefined) return affordance.label;
-  }
-  return undefined;
+/** Event rows are a replay surface, so the engine-authored text is never rewritten here. */
+export function formatCommittedEventText(event: CommittedEvent): string {
+  return event.log_text;
 }
 
-function eventActivityLabel(event: CommittedEvent, worldConfig: WorldConfig): string {
-  const affordanceId = event.payload["affordance_id"];
-  if (typeof affordanceId === "string") {
-    const label = eventAffordanceLabel(worldConfig, affordanceId);
-    if (label !== undefined && label.trim().length > 0) return label.trim();
-  }
-  const actionType = event.payload["action_type"];
-  return typeof actionType === "string"
-    ? EVENT_ACTION_ACTIVITY_LABELS[actionType] ?? "進行活動"
-    : "進行活動";
+export interface SceneEventReferenceAttributes {
+  readonly "data-scene-event-id": string;
 }
 
-function normalizeStoredEventText(event: CommittedEvent, worldConfig: WorldConfig): string {
-  let text = event.log_text.trim();
-  const eventActionType = event.payload["action_type"];
-  for (const [actionId, label] of Object.entries(EVENT_ACTION_ACTIVITY_LABELS)) {
-    text = text.replaceAll(
-      actionId,
-      eventActionType === actionId ? eventActivityLabel(event, worldConfig) : label,
-    );
-  }
-  return text;
-}
-
-export function formatCommittedEventText(
-  event: CommittedEvent,
-  eventById: ReadonlyMap<string, CommittedEvent>,
-  profiles: readonly CharacterProfile[],
-  worldConfig: WorldConfig,
-): string {
-  const stored = normalizeStoredEventText(event, worldConfig);
-  if (stored.length > 0) return stored;
-
-  if (event.type === "environment_event" && event.payload["kind"] === "movement_timing") {
-    const started = event.cause_event_ids
-      .map((eventId) => eventById.get(eventId))
-      .find((candidate) => candidate?.type === "action_started");
-    if (started !== undefined) {
-      const startedText = normalizeStoredEventText(started, worldConfig);
-      if (startedText.length > 0) {
-        return startedText.replace(/[。！？]\s*$/u, "") + "，移動路線已安排。";
-      }
-    }
-  }
-
-  const actorName = event.actor_id === null
-    ? "系統"
-    : profiles.find((profile) => profile.character_id === event.actor_id)?.name
-      ?? "角色";
-  const typeLabel = EVENT_TYPE_LABELS[event.type];
-  return event.actor_id === null
-    ? `${actorName}已記錄${typeLabel}。`
-    : `${actorName}的${typeLabel}已記錄。`;
+/**
+ * Scene bubbles remain correlated with their committed event without joining
+ * the chronological `[data-event-id]` stream owned by the event log.
+ */
+export function sceneEventReferenceAttributes(
+  eventId: string,
+): SceneEventReferenceAttributes {
+  return { "data-scene-event-id": eventId };
 }
 
 const LAYER_ORDER = SCENE_LAYER_ORDER;
