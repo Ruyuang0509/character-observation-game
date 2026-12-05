@@ -20,6 +20,10 @@ export interface DecisionRecord {
   readonly readSet: Readonly<Record<string, number>>;
   readonly contextDigest: string;
   readonly trigger: PendingDecision;
+  /** Locations visible when the decision was issued; used for action-specific range rechecks. */
+  readonly characterLocations?: Readonly<Record<string, string>>;
+  /** Positions visible when the decision was issued; older saves may omit them. */
+  readonly characterPositions?: Readonly<Record<string, Position>>;
   /**
    * The actor's conversation and its turn_count when the context was built.
    * Absent in older saves and when the actor was not in a conversation.
@@ -43,6 +47,20 @@ export interface InFlightAction {
   readonly reservedObjectIds: string[];
   readonly itemOwnerAtStart: string | null;
   readonly pathIndex: number;
+  /** Original static destination used as the origin for nearest-free BFS. */
+  readonly originalDestination?: Position;
+  /** Exclusive final-tile claim. null means the action lost or released it. */
+  readonly reservedTile?: Position | null;
+  /** Action-commit tick used to arbitrate reservations across path reroutes. */
+  readonly reservationStartedTick?: number;
+  /** Character-occupied tiles captured when this path was committed. */
+  readonly occupiedTilesAtCommit?: string[];
+  /** At most one newly appeared blocker may cause a dynamic reroute attempt. */
+  readonly rerouteAttempted?: boolean;
+  /** Number of one-tick waits already spent trying to acquire a final tile. */
+  readonly destinationWaitTicks?: number;
+  /** Most recent tile on which this actor was the only standing character. */
+  readonly lastExclusivePosition?: Position;
 }
 
 export interface ItemRuntime {

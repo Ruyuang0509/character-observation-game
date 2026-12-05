@@ -88,4 +88,34 @@ describe("PrefixPlayer", () => {
       renderedPositions: { chr_xiaoqing: { x: 4, y: 0 } },
     });
   });
+
+  it("收到帶 end_tick 的 path_rerouted 後改用新路徑與新時程", () => {
+    const player = new PrefixPlayer({ chr_xiaoqing: { x: 0, y: 0 } }, 10);
+    const rerouted: CommittedEvent = {
+      ...event(2, { tick: 11 }),
+      type: "environment_event",
+      payload: {
+        kind: "path_rerouted",
+        path: [{ x: 1, y: 0 }, { x: 1, y: 1 }, { x: 2, y: 1 }, { x: 3, y: 1 }],
+        end_tick: 14,
+      },
+    };
+    player.enqueue([
+      event(1, {
+        tick: 10,
+        endTick: 14,
+        path: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 2, y: 0 }, { x: 3, y: 0 }],
+      }),
+      rerouted,
+      { ...event(3, { tick: 12 }), type: "environment_event", payload: { kind: "clock" } },
+      { ...event(4, { tick: 14 }), type: "environment_event", payload: { kind: "clock" } },
+    ]);
+    player.playNext();
+    player.playNext();
+    expect(player.snapshot().renderedPositions["chr_xiaoqing"]).toEqual({ x: 1, y: 0 });
+    player.playNext();
+    expect(player.snapshot().renderedPositions["chr_xiaoqing"]).toEqual({ x: 1, y: 1 });
+    player.playNext();
+    expect(player.snapshot().renderedPositions["chr_xiaoqing"]).toEqual({ x: 3, y: 1 });
+  });
 });

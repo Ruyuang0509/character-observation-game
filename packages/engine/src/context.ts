@@ -389,6 +389,12 @@ export function issueDecision(
       source_event_id: context.trigger.source_event_id,
       not_before_tick: context.sim_tick,
     },
+    characterLocations: Object.fromEntries(
+      state.world.characters.map((character) => [character.character_id, character.location_id]),
+    ),
+    characterPositions: Object.fromEntries(
+      state.world.characters.map((character) => [character.character_id, { ...character.position }]),
+    ),
   };
   return {
     context,

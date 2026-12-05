@@ -25,6 +25,23 @@ export {
   type MemorySelectionContext,
 } from "./memory.js";
 export {
+  isOccupiedByOther,
+  isReservedByOther,
+  isStaticWalkable,
+  movementReservationSnapshot,
+  nearestAvailableDestination,
+  objectSeatTiles,
+  occupiedTilesAtCommit,
+  pathToLocation,
+  pathToObjectSeat,
+  positionInLocation,
+  positionKey,
+  samePosition,
+  staticGridFor,
+  tileReservationOwner,
+  type DestinationChoice,
+} from "./movement.js";
+export {
   findPath,
   pathToRange,
   type GridMap,

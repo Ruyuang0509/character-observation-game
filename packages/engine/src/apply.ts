@@ -22,8 +22,16 @@ import {
   writeMemoriesForEvent,
   type MutableEngineState,
 } from "./mutations.js";
+import {
+  isOccupiedByOther,
+  isReservedByOther,
+  isStaticWalkable,
+  occupiedTilesAtCommit,
+  reconcileReservations,
+  staticGridFor,
+} from "./movement.js";
 import { SeededRng } from "./rng.js";
-import { characterById, profileName } from "./state.js";
+import { characterById, locationAt, profileName } from "./state.js";
 import type {
   ApplyResult,
   EngineState,
@@ -37,10 +45,31 @@ function releaseAction(
   causeEventIds: readonly string[],
   decisionId: string | null,
   proposalId: string | null,
+  schedulePending = true,
+  settlePosition = true,
 ): CommittedEvent | null {
   const character = characterById(draft, characterId);
   if (character?.current_action === null || character?.current_action === undefined) return null;
   const runtime = draft.runtime.inFlight[characterId];
+  if (settlePosition && runtime !== undefined && isOccupiedByOther(draft, characterId, character.position)) {
+    const path = character.current_action.path ?? [];
+    const forward = path.slice(runtime.pathIndex + 1)
+      .find((tile) =>
+        isStaticWalkable(staticGridFor(draft), tile) &&
+        !isOccupiedByOther(draft, characterId, tile) &&
+        !isReservedByOther(draft, characterId, tile));
+    const fallback = forward ?? runtime.lastExclusivePosition;
+    if (fallback !== undefined &&
+        !isOccupiedByOther(draft, characterId, fallback) &&
+        !isReservedByOther(draft, characterId, fallback)) {
+      replaceCharacter(draft, characterId, (entry) => ({
+        ...entry,
+        entity_version: entry.entity_version + 1,
+        position: { ...fallback },
+        location_id: locationAt(draft, fallback) ?? entry.location_id,
+      }));
+    }
+  }
   for (const objectId of runtime?.reservedObjectIds ?? []) {
     draft.world = {
       ...draft.world,
@@ -72,12 +101,14 @@ function releaseAction(
     perceivedBy: charactersInLocation(draft, character.location_id),
     logText: profileName(draft, characterId) + "停下了原本正在做的事。",
   });
-  addPending(draft, {
-    actor_id: characterId,
-    reason: "interrupted",
-    source_event_id: event.event_id,
-    not_before_tick: draft.world.sim_tick,
-  });
+  if (schedulePending) {
+    addPending(draft, {
+      actor_id: characterId,
+      reason: "interrupted",
+      source_event_id: event.event_id,
+      not_before_tick: draft.world.sim_tick,
+    });
+  }
   return event;
 }
 
@@ -340,6 +371,8 @@ export function apply(
       [],
       validated.proposal.decision_id,
       validated.proposal.proposal_id,
+      false,
+      false,
     );
   }
   for (const objectId of validated.reservedObjectIds) {
@@ -411,6 +444,13 @@ export function apply(
     reservedObjectIds: validated.reservedObjectIds,
     itemOwnerAtStart,
     pathIndex: 0,
+    originalDestination: { ...validated.destination },
+    reservedTile: { ...validated.destination },
+    reservationStartedTick: draft.world.sim_tick,
+    occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
+    rerouteAttempted: false,
+    destinationWaitTicks: 0,
+    lastExclusivePosition: { ...validated.actor.position },
   };
   const { [validated.proposal.decision_id]: _resolved, ...decisions } = draft.runtime.decisions;
   draft.runtime = {
@@ -422,6 +462,7 @@ export function apply(
       [actorId]: draft.world.sim_tick,
     },
   };
+  reconcileReservations(draft);
   // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
   clearAwaitingReply(draft, actorId);
 

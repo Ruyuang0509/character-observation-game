@@ -20,7 +20,10 @@ import {
   apply,
   applyFallback,
   createBuiltInSample,
+  isStaticWalkable,
   issueDecision,
+  positionKey,
+  staticGridFor,
   type EngineState,
 } from "@cog/engine";
 import { createServer, type CogServer } from "@cog/server";
@@ -179,6 +182,8 @@ describe("apt4.0 mock provider liveness", () => {
     const rejections: Rejection[] = [];
     let state = createBuiltInSample("5f2c9a7e13b40d68");
     const initialTick = state.world.sim_tick;
+    const resumeTicks = [1086, 1092, 1487, 1610];
+    const resumeSnapshots = new Map<number, EngineState>();
     let sequence = 0;
     const nextSequence = (): number => {
       sequence += 1;
@@ -186,6 +191,9 @@ describe("apt4.0 mock provider liveness", () => {
     };
 
     while (state.world.sim_tick < initialTick + 600) {
+      if (resumeTicks.includes(state.world.sim_tick)) {
+        resumeSnapshots.set(state.world.sim_tick, structuredClone(state));
+      }
       state = advance(state, 1, new SeededRng(state.world.rng_state)).newState;
       const pending = state.pendingDecisions
         .filter((entry) => entry.not_before_tick <= state.world.sim_tick)
@@ -227,6 +235,43 @@ describe("apt4.0 mock provider liveness", () => {
       event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
     ).toHaveLength(0);
     expect(repeatedRuleFailures).toEqual([]);
+
+    expect([...resumeSnapshots.keys()]).toEqual(resumeTicks);
+    for (const [snapshotTick, snapshot] of resumeSnapshots) {
+      const originalActions = new Map(snapshot.world.characters.flatMap((entry) =>
+        entry.current_action === null
+          ? []
+          : [[entry.character_id, entry.current_action.started_event_id] as const]));
+      let resumed: EngineState = {
+        ...snapshot,
+        pendingDecisions: [
+          ...snapshot.pendingDecisions,
+          ...snapshot.world.characters.map((entry) => ({
+            actor_id: entry.character_id,
+            reason: "idle" as const,
+            source_event_id: null,
+            not_before_tick: snapshotTick + 500,
+          })),
+        ],
+      };
+      let guard = 0;
+      while (guard < 240 && [...originalActions].some(([actorId, startedEventId]) =>
+        resumed.world.characters.find((entry) => entry.character_id === actorId)
+          ?.current_action?.started_event_id === startedEventId)) {
+        resumed = advance(resumed, 1, new SeededRng(resumed.world.rng_state)).newState;
+        guard += 1;
+      }
+      expect(guard, `snapshot ${snapshotTick} did not settle`).toBeLessThan(240);
+      expect(resumed.events.slice(snapshot.events.length).filter((event) =>
+        event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
+      ).toEqual([]);
+      const active = resumed.world.characters.filter((entry) => entry.status !== "away");
+      const grid = staticGridFor(resumed);
+      expect(active.every((entry) => isStaticWalkable(grid, entry.position)),
+        `snapshot ${snapshotTick} ended on a static blockage`).toBe(true);
+      expect(new Set(active.map((entry) => positionKey(entry.position))).size,
+        `snapshot ${snapshotTick} ended with a shared standing tile`).toBe(active.length);
+    }
   }, 30_000);
 });
 

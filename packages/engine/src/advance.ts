@@ -7,7 +7,20 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
-import { findPath, pathToRange } from "./pathfinding.js";
+import {
+  isOccupiedByOther,
+  isReservedByOther,
+  isStaticWalkable,
+  nearestAvailableDestination,
+  occupiedTilesAtCommit,
+  pathToObjectSeat,
+  positionKey,
+  reconcileReservations,
+  samePosition,
+  staticGridFor,
+  tileReservationOwner,
+} from "./movement.js";
+import { findPath } from "./pathfinding.js";
 import {
   addPending,
   beginBatch,
@@ -52,16 +65,17 @@ function applyNeedEffects(character: CharacterState, effects: NeedEffects): Char
   };
 }
 
-function dynamicGrid(draft: EngineState, actorId: string): {
+function occupiedAvoidanceGrid(draft: EngineState, actorId: string): {
   readonly width: number;
   readonly height: number;
   readonly blocked: Position[];
 } {
+  const grid = staticGridFor(draft);
   return {
-    width: draft.worldConfig.scene.grid.width,
-    height: draft.worldConfig.scene.grid.height,
+    width: grid.width,
+    height: grid.height,
     blocked: [
-      ...draft.worldConfig.scene.grid.blocked_tiles,
+      ...grid.blocked,
       ...draft.world.characters
         .filter((character) => character.character_id !== actorId && character.status !== "away")
         .map((character) => character.position),
@@ -124,13 +138,188 @@ function interruptNoPath(
   });
 }
 
+function pathDuration(draft: EngineState, path: readonly Position[]): number {
+  return Math.max(1, Math.ceil((path.length - 1) * draft.worldConfig.time.ticks_per_tile));
+}
+
+function commitReroute(
+  draft: MutableEngineState,
+  actorId: string,
+  action: InFlightAction,
+  path: Position[],
+  destination: Position,
+  rerouteAttempted: boolean,
+): void {
+  const character = characterById(draft, actorId);
+  const currentAction = character?.current_action;
+  if (character === undefined || currentAction === null || currentAction === undefined) return;
+  const travelEndTick = draft.world.sim_tick + pathDuration(draft, path);
+  const endTick = action.output.action_type === "move_to"
+    ? travelEndTick
+    : Math.max(currentAction.end_tick, travelEndTick);
+  replaceCharacter(draft, actorId, (entry) => ({
+    ...entry,
+    entity_version: entry.entity_version + 1,
+    current_action: entry.current_action === null
+      ? null
+      : {
+          ...entry.current_action,
+          path,
+          started_tick: draft.world.sim_tick,
+          end_tick: endTick,
+        },
+  }));
+  const updated: InFlightAction = {
+    ...action,
+    destination: { ...destination },
+    reservedTile: { ...destination },
+    pathIndex: 0,
+    occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
+    rerouteAttempted,
+    destinationWaitTicks: 0,
+    ...(isOccupiedByOther(draft, actorId, character.position)
+      ? (action.lastExclusivePosition === undefined
+          ? {}
+          : { lastExclusivePosition: action.lastExclusivePosition })
+      : { lastExclusivePosition: { ...character.position } }),
+  };
+  draft.runtime = {
+    ...draft.runtime,
+    inFlight: { ...draft.runtime.inFlight, [actorId]: updated },
+  };
+  reconcileReservations(draft);
+  emit(draft, {
+    type: "environment_event",
+    actorId,
+    payload: {
+      kind: "path_rerouted",
+      path,
+      destination,
+      end_tick: endTick,
+    },
+    source: "rule",
+    decisionId: action.decisionId,
+    proposalId: action.proposalId,
+    causeEventIds: [currentAction.started_event_id],
+    perceivedBy: charactersInLocation(draft, character.location_id),
+    logText: profileName(draft, actorId) + "調整了前進路線。",
+  });
+}
+
+function restoreLastExclusivePosition(
+  draft: MutableEngineState,
+  actorId: string,
+  action: InFlightAction,
+): void {
+  const character = characterById(draft, actorId);
+  const fallback = action.lastExclusivePosition;
+  if (character === undefined || fallback === undefined ||
+      !isOccupiedByOther(draft, actorId, character.position) ||
+      isOccupiedByOther(draft, actorId, fallback) ||
+      isReservedByOther(draft, actorId, fallback) ||
+      !isStaticWalkable(staticGridFor(draft), fallback)) return;
+  replaceCharacter(draft, actorId, (entry) => ({
+    ...entry,
+    entity_version: entry.entity_version + 1,
+    position: { ...fallback },
+    location_id: locationAt(draft, fallback) ?? entry.location_id,
+  }));
+}
+
+function releaseForDestinationReplan(
+  draft: MutableEngineState,
+  actorId: string,
+  action: InFlightAction,
+): void {
+  restoreLastExclusivePosition(draft, actorId, action);
+  const character = characterById(draft, actorId);
+  releaseReservations(draft, actorId, action);
+  clearAction(draft, actorId);
+  const event = emit(draft, {
+    type: "action_interrupted",
+    actorId,
+    payload: { action_type: action.output.action_type, reason: "TARGET_BUSY" },
+    source: "rule",
+    decisionId: action.decisionId,
+    proposalId: action.proposalId,
+    causeEventIds: character?.current_action === null || character?.current_action === undefined
+      ? []
+      : [character.current_action.started_event_id],
+    perceivedBy: charactersInLocation(draft, character?.location_id ?? ""),
+    logText: profileName(draft, actorId) + "等不到可用的位置，重新考慮要做的事。",
+  });
+  addPending(draft, {
+    actor_id: actorId,
+    reason: "interrupted",
+    source_event_id: event.event_id,
+    not_before_tick: draft.world.sim_tick,
+  });
+}
+
+type FinalResolution = "ready" | "deferred" | "cleared";
+
+function resolveFinalTile(
+  draft: MutableEngineState,
+  actorId: string,
+  action: InFlightAction,
+): FinalResolution {
+  reconcileReservations(draft);
+  action = draft.runtime.inFlight[actorId] ?? action;
+  const ownsTile = tileReservationOwner(draft, action.destination) === actorId;
+  const ownsObject = action.output.action_type !== "interact_with" ||
+    action.reservedObjectIds.includes(action.output.target_id);
+  if (ownsTile && ownsObject && !isOccupiedByOther(draft, actorId, action.destination)) {
+    return "ready";
+  }
+
+  const choice = nearestAvailableDestination(draft, actorId, action);
+  if (choice !== null) {
+    commitReroute(
+      draft,
+      actorId,
+      action,
+      choice.path,
+      choice.destination,
+      action.rerouteAttempted ?? false,
+    );
+    return "deferred";
+  }
+
+  const waits = action.destinationWaitTicks ?? 0;
+  if (waits < 1) {
+    replaceCharacter(draft, actorId, (entry) => ({
+      ...entry,
+      entity_version: entry.entity_version + 1,
+      current_action: entry.current_action === null
+        ? null
+        : {
+            ...entry.current_action,
+            end_tick: Math.max(entry.current_action.end_tick, draft.world.sim_tick + 1),
+          },
+    }));
+    draft.runtime = {
+      ...draft.runtime,
+      inFlight: {
+        ...draft.runtime.inFlight,
+        [actorId]: { ...action, destinationWaitTicks: waits + 1 },
+      },
+    };
+    return "deferred";
+  }
+  releaseForDestinationReplan(draft, actorId, action);
+  return "cleared";
+}
+
 function progressPath(draft: MutableEngineState, actorId: string): boolean {
+  reconcileReservations(draft);
   let character = characterById(draft, actorId);
   let action = draft.runtime.inFlight[actorId];
   const currentAction = character?.current_action;
   const path = currentAction?.path;
   if (character === undefined || action === undefined || currentAction === null ||
-      currentAction === undefined || path === undefined || path.length <= 1) return true;
+      currentAction === undefined || path === undefined) return true;
+  if (path.length <= 1) return resolveFinalTile(draft, actorId, action) !== "cleared";
+
   const elapsed = draft.world.sim_tick - currentAction.started_tick;
   const desiredIndex = Math.min(
     path.length - 1,
@@ -138,55 +327,40 @@ function progressPath(draft: MutableEngineState, actorId: string): boolean {
   );
   while (action.pathIndex < desiredIndex) {
     const nextIndex: number = action.pathIndex + 1;
-    const next = path[nextIndex];
+    const next: Position | undefined = path[nextIndex];
     if (next === undefined) return true;
-    const blocked = draft.world.characters.some((other) =>
-      other.character_id !== actorId &&
-      other.status !== "away" &&
-      other.position.x === next.x &&
-      other.position.y === next.y);
-    if (blocked) {
-      const rerouted = findPath(dynamicGrid(draft, actorId), character.position, action.destination);
-      if (rerouted === null) {
-        interruptNoPath(draft, actorId, action, currentAction.started_event_id);
-        return false;
-      }
-      const remainingTicks = Math.max(
-        1,
-        Math.ceil((rerouted.length - 1) * draft.worldConfig.time.ticks_per_tile),
-      );
-      replaceCharacter(draft, actorId, (entry) => ({
-        ...entry,
-        entity_version: entry.entity_version + 1,
-        current_action: entry.current_action === null
-          ? null
-          : {
-              ...entry.current_action,
-              path: rerouted,
-              started_tick: draft.world.sim_tick,
-              end_tick: draft.world.sim_tick + remainingTicks,
-            },
-      }));
+    const staticGrid = staticGridFor(draft);
+    const isAdjacent = Math.abs(next.x - character.position.x) +
+      Math.abs(next.y - character.position.y) === 1;
+    if (!isAdjacent || !isStaticWalkable(staticGrid, next)) {
+      interruptNoPath(draft, actorId, action, currentAction.started_event_id);
+      return false;
+    }
+
+    if (nextIndex === path.length - 1) {
+      const resolution = resolveFinalTile(draft, actorId, action);
+      if (resolution === "cleared") return false;
+      if (resolution === "deferred") return true;
+      action = draft.runtime.inFlight[actorId] ?? action;
+    }
+
+    const occupied = isOccupiedByOther(draft, actorId, next);
+    const wasOccupiedAtCommit = (action.occupiedTilesAtCommit ?? []).includes(positionKey(next));
+    if (occupied && !wasOccupiedAtCommit && !(action.rerouteAttempted ?? false)) {
+      action = { ...action, rerouteAttempted: true };
       draft.runtime = {
         ...draft.runtime,
-        inFlight: {
-          ...draft.runtime.inFlight,
-          [actorId]: { ...action, pathIndex: 0 },
-        },
+        inFlight: { ...draft.runtime.inFlight, [actorId]: action },
       };
-      emit(draft, {
-        type: "environment_event",
-        actorId,
-        payload: { kind: "path_rerouted", path: rerouted },
-        source: "rule",
-        decisionId: action.decisionId,
-        proposalId: action.proposalId,
-        causeEventIds: [currentAction.started_event_id],
-        perceivedBy: charactersInLocation(draft, character.location_id),
-        logText: profileName(draft, actorId) + "繞開了擋路的人。",
-      });
-      return true;
+      const rerouted = findPath(occupiedAvoidanceGrid(draft, actorId), character.position, action.destination);
+      if (rerouted !== null) {
+        commitReroute(draft, actorId, action, rerouted, action.destination, true);
+        return true;
+      }
+      // A person is temporary, not a wall. A one-tile doorway therefore remains
+      // traversable even when no occupied-tile-avoiding alternative exists.
     }
+
     const nextLocation = locationAt(draft, next) ?? character.location_id;
     replaceCharacter(draft, actorId, (entry) => ({
       ...entry,
@@ -194,7 +368,11 @@ function progressPath(draft: MutableEngineState, actorId: string): boolean {
       position: { ...next },
       location_id: nextLocation,
     }));
-    action = { ...action, pathIndex: nextIndex };
+    action = {
+      ...action,
+      pathIndex: nextIndex,
+      ...(occupied ? {} : { lastExclusivePosition: { ...next } }),
+    };
     draft.runtime = {
       ...draft.runtime,
       inFlight: { ...draft.runtime.inFlight, [actorId]: action },
@@ -252,8 +430,9 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
     replaceCharacter(draft, actorId, (entry) => ({
       ...entry,
       entity_version: entry.entity_version + 1,
-      position: { ...action.destination },
-      location_id: action.targetLocationId,
+      // progressPath is authoritative: completion never teleports an actor past
+      // a delayed, rerouted, or occupied final tile.
+      location_id: locationAt(draft, entry.position) ?? action.targetLocationId,
       needs: {
         ...entry.needs,
         energy: clampNeed(entry.needs.energy + Math.floor(((entry.current_action?.path?.length ?? 1) - 1) / 10)),
@@ -453,14 +632,14 @@ function startRoutine(
   let reserved: string[] = [];
   let interruptible = true;
   if (chosen !== undefined) {
-    const route = pathToRange(dynamicGrid(draft, actorId), actor.position, chosen.object.tile, 1);
+    const route = pathToObjectSeat(draft, actor.position, chosen.object.object_id);
     if (route !== null) {
       path = route;
       destination = route[route.length - 1] ?? actor.position;
       targetLocationId = chosen.object.location_id;
       if (chosen.object.location_id === actor.location_id) {
         output = routineOutput("interact_with", chosen.object.object_id, chosen.affordance.affordance_id);
-        duration = chosen.affordance.duration_ticks;
+        duration = Math.max(chosen.affordance.duration_ticks, pathDuration(draft, route));
         reserved = [chosen.object.object_id];
         interruptible = chosen.affordance.interruptible ?? true;
       } else {
@@ -528,9 +707,17 @@ function startRoutine(
         reservedObjectIds: reserved,
         itemOwnerAtStart: null,
         pathIndex: 0,
+        originalDestination: { ...destination },
+        reservedTile: { ...destination },
+        reservationStartedTick: draft.world.sim_tick,
+        occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
+        rerouteAttempted: false,
+        destinationWaitTicks: 0,
+        lastExclusivePosition: { ...actor.position },
       },
     },
   };
+  reconcileReservations(draft);
   return nextRng;
 }
 
@@ -555,6 +742,20 @@ function updateNeeds(draft: MutableEngineState): void {
   };
 }
 
+function actionHasArrived(draft: EngineState, actorId: string): boolean {
+  const character = characterById(draft, actorId);
+  const action = draft.runtime.inFlight[actorId];
+  const path = character?.current_action?.path;
+  if (character === undefined || action === undefined || path === undefined) return false;
+  const ownsObject = action.output.action_type !== "interact_with" ||
+    action.reservedObjectIds.includes(action.output.target_id);
+  return action.pathIndex >= path.length - 1 &&
+    samePosition(character.position, action.destination) &&
+    !isOccupiedByOther(draft, actorId, character.position) &&
+    tileReservationOwner(draft, character.position) === actorId &&
+    ownsObject;
+}
+
 export function advance(
   state: EngineState,
   ticks: number,
@@ -568,6 +769,7 @@ export function advance(
   for (let count = 0; count < ticks; count += 1) {
     draft.world = { ...draft.world, sim_tick: draft.world.sim_tick + 1 };
     updateNeeds(draft);
+    reconcileReservations(draft);
     const activeAtStart = Object.keys(draft.runtime.inFlight).sort();
     const completionEventByActor = new Map<string, string>();
     for (const actorId of activeAtStart) {
@@ -575,7 +777,8 @@ export function advance(
       const character = characterById(draft, actorId);
       if (character?.current_action !== null &&
           character?.current_action !== undefined &&
-          character.current_action.end_tick <= draft.world.sim_tick) {
+          character.current_action.end_tick <= draft.world.sim_tick &&
+          actionHasArrived(draft, actorId)) {
         const completion = completeAction(draft, actorId);
         if (completion !== null) completionEventByActor.set(actorId, completion.event_id);
       }
@@ -620,6 +823,7 @@ export function advance(
         }
       }
     }
+    reconcileReservations(draft);
   }
   const nextState = finalizeBatch(draft, currentRng.serialize());
   return { events: nextState.events.slice(oldEventCount), newState: nextState };
