@@ -19,6 +19,7 @@ import {
   type AdvanceRequest,
   type AdvanceResponse,
   type CharacterProfile,
+  type CommittedEvent,
   type CommitResult,
   type DecisionRequest,
   type ErrorCode,
@@ -40,15 +41,18 @@ import {
   applyFallback,
   canActorDecideNow,
   canonicalJson,
+  computePendingDecisions,
   createBuiltInSample,
   createEngineState,
   deferBusyPendingDecisions,
   entityVersion,
   isDecisionStale,
+  isDramaticPendingDecision,
   linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
   readyPendingDecisions,
+  rebuildEntertainmentTolerance,
   sha256,
   stateHash,
   withStateHash,
@@ -58,7 +62,13 @@ import {
   type InFlightAction,
 } from "@cog/engine";
 
-import { GameDatabase, type StoredDecision, type StoredRun } from "./database.js";
+import {
+  GameDatabase,
+  type BudgetReservationRecord,
+  type BudgetStatus,
+  type StoredDecision,
+  type StoredRun,
+} from "./database.js";
 import { AppError, errorResponse, statusFor } from "./errors.js";
 
 export interface ServerClock {
@@ -71,6 +81,10 @@ export interface ServerOptions {
   readonly leaseSeconds?: number;
   readonly decisionGraceTicks?: number;
   readonly maxModelCalls?: number;
+  readonly budgetLimits?: {
+    readonly maxCalls?: number;
+    readonly maxUsd?: number;
+  };
 }
 
 export type CogServer = FastifyInstance & { readonly gameDatabase: GameDatabase };
@@ -81,8 +95,39 @@ interface CreateRunBody {
   readonly seed?: string;
 }
 
+interface BudgetPermitRequest {
+  readonly schema_version: "cog.v1";
+  readonly decision_id: string;
+  readonly model: string;
+  readonly price_table_version: string;
+  readonly input_tokens_upper_bound: number;
+  readonly max_output_tokens: number;
+}
+
+interface BudgetSettlementRequest {
+  readonly schema_version: "cog.v1";
+  readonly status: "settled" | "usage_unknown";
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_input_tokens: number;
+  readonly cache_write_input_tokens: number;
+}
+
 const SESSION_COOKIE = "cog_session";
 const DEFAULT_SEED = "5f2c9a7e13b40d68";
+const NANOS_PER_USD = 1_000_000_000;
+const DEFAULT_BUDGET_MAX_CALLS = 600;
+const DEFAULT_BUDGET_MAX_USD = 0.5;
+
+const MODEL_PRICES_NANOS_PER_TOKEN: Readonly<Record<string, {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}>> = {
+  "claude-haiku-5-5": { input: 100, output: 500, cacheRead: 10, cacheWrite: 125 },
+  "claude-sonnet-5-5": { input: 2_000, output: 10_000, cacheRead: 100, cacheWrite: 2_500 },
+};
 
 function id(prefix: "run" | "dec" | "prp" | "sav" | "req" | "ply" | "ses"): string {
   return prefix + "_" + randomBytes(10).toString("hex");
@@ -117,6 +162,164 @@ function validateCreateRun(value: unknown): CreateRunBody {
     throw new AppError("SCHEMA_INVALID");
   }
   return { world_config: worldConfig, profiles, ...(seed === undefined ? {} : { seed }) };
+}
+
+function finiteInteger(value: unknown, maximum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
+}
+
+function validateBudgetPermit(value: unknown): BudgetPermitRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set([
+    "schema_version",
+    "decision_id",
+    "model",
+    "price_table_version",
+    "input_tokens_upper_bound",
+    "max_output_tokens",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  if (value["schema_version"] !== "cog.v1" ||
+      typeof value["decision_id"] !== "string" || !/^dec_[0-9a-z]{10,32}$/u.test(value["decision_id"]) ||
+      typeof value["model"] !== "string" || value["model"].length < 1 || value["model"].length > 100 ||
+      typeof value["price_table_version"] !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]{0,79}$/u.test(value["price_table_version"]) ||
+      !finiteInteger(value["input_tokens_upper_bound"], 10_000_000) ||
+      !finiteInteger(value["max_output_tokens"], 100_000) ||
+      value["max_output_tokens"] === 0) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  priceForModel(value["model"]);
+  return value as unknown as BudgetPermitRequest;
+}
+
+function validateBudgetSettlement(value: unknown): BudgetSettlementRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set([
+    "schema_version",
+    "status",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_write_input_tokens",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  if (value["schema_version"] !== "cog.v1" ||
+      (value["status"] !== "settled" && value["status"] !== "usage_unknown")) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  if (value["status"] === "usage_unknown") {
+    if (Object.keys(value).some((key) => key.endsWith("_tokens"))) throw new AppError("SCHEMA_INVALID");
+    return {
+      schema_version: "cog.v1",
+      status: "usage_unknown",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+    };
+  }
+  const tokenFields = [
+    value["input_tokens"],
+    value["output_tokens"],
+    value["cache_read_input_tokens"],
+    value["cache_write_input_tokens"],
+  ];
+  if (!tokenFields.every((entry) => finiteInteger(entry, 10_000_000))) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  return value as unknown as BudgetSettlementRequest;
+}
+
+function priceForModel(model: string): {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+} {
+  const prefix = Object.keys(MODEL_PRICES_NANOS_PER_TOKEN)
+    .sort((left, right) => right.length - left.length)
+    .find((candidate) => model.startsWith(candidate));
+  const price = prefix === undefined ? undefined : MODEL_PRICES_NANOS_PER_TOKEN[prefix];
+  if (price === undefined) throw new AppError("VERSION_UNSUPPORTED");
+  return price;
+}
+
+function maximumRequestCostNanos(request: BudgetPermitRequest): number {
+  const price = priceForModel(request.model);
+  const maximumInputPrice = Math.max(price.input, price.cacheRead, price.cacheWrite);
+  return request.input_tokens_upper_bound * maximumInputPrice + request.max_output_tokens * price.output;
+}
+
+function actualRequestCostNanos(request: BudgetSettlementRequest, reservation: BudgetReservationRecord): number {
+  const price = priceForModel(reservation.model);
+  return request.input_tokens * price.input +
+    request.output_tokens * price.output +
+    request.cache_read_input_tokens * price.cacheRead +
+    request.cache_write_input_tokens * price.cacheWrite;
+}
+
+function usd(nanos: number): number {
+  return nanos / NANOS_PER_USD;
+}
+
+function budgetResponse(status: BudgetStatus): {
+  readonly limits: { readonly calls: number; readonly usd: number };
+  readonly used: { readonly calls: number; readonly settled_usd: number; readonly reserved_usd: number };
+  readonly available: { readonly calls: number; readonly usd: number };
+} {
+  return {
+    limits: { calls: status.maxCalls, usd: usd(status.maxUsdNanos) },
+    used: {
+      calls: status.usedCalls,
+      settled_usd: usd(status.settledUsdNanos),
+      reserved_usd: usd(status.reservedUsdNanos),
+    },
+    available: { calls: status.availableCalls, usd: usd(status.availableUsdNanos) },
+  };
+}
+
+function validateBudgetRequestId(value: string): void {
+  if (!/^[a-z0-9][a-z0-9._:-]{7,99}$/u.test(value)) throw new AppError("SCHEMA_INVALID");
+}
+
+function permitResponse(
+  requestId: string,
+  decisionId: string,
+  reservedUsdNanos: number,
+  status: BudgetStatus,
+): Record<string, unknown> {
+  return {
+    schema_version: "cog.v1",
+    status: "reserved",
+    request_id: requestId,
+    decision_id: decisionId,
+    reserved_calls: 1,
+    reserved_usd: usd(reservedUsdNanos),
+    remaining_calls: status.availableCalls,
+    remaining_usd: usd(status.availableUsdNanos),
+    budget: budgetResponse(status),
+  };
+}
+
+function settlementResponse(
+  record: BudgetReservationRecord,
+  status: BudgetStatus,
+): Record<string, unknown> {
+  return {
+    schema_version: "cog.v1",
+    status: record.state === "settled" ? "settled" : "usage_unknown",
+    request_id: record.requestId,
+    decision_id: record.decisionId,
+    reserved_usd: usd(record.reservedUsdNanos),
+    actual_usd: record.actualUsdNanos === null ? null : usd(record.actualUsdNanos),
+    released_usd: record.actualUsdNanos === null
+      ? 0
+      : usd(record.reservedUsdNanos - record.actualUsdNanos),
+    remaining_calls: status.availableCalls,
+    remaining_usd: usd(status.availableUsdNanos),
+    budget: budgetResponse(status),
+  };
 }
 
 function createInitialState(body: CreateRunBody, runId: string, seed: string): EngineState {
@@ -201,6 +404,57 @@ const PENDING_PRIORITY: Record<PendingDecision["reason"], number> = {
   need_urgent: 2,
   idle: 1,
 };
+
+function hasCommittedSource(state: EngineState, pending: PendingDecision): boolean {
+  return pending.source_event_id !== null && state.events.some((event) =>
+    event.event_id === pending.source_event_id &&
+    event.run_id === state.world.run_id &&
+    event.seq <= state.world.last_event_seq);
+}
+
+function normalizedDramaticPending(
+  state: EngineState,
+  candidates: readonly PendingDecision[] = state.pendingDecisions,
+): PendingDecision[] {
+  const seen = new Set<string>();
+  const pending: PendingDecision[] = [];
+  const legal = candidates
+    .filter((candidate) => isDramaticPendingDecision(candidate) && hasCommittedSource(state, candidate))
+    .sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+      left.not_before_tick - right.not_before_tick ||
+      left.actor_id.localeCompare(right.actor_id));
+  for (const candidate of legal) {
+    const key = candidate.actor_id + "\u0000" + candidate.reason;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pending.push(candidate);
+  }
+  return pending;
+}
+
+function sanitizeDecisionState(state: EngineState): EngineState {
+  const pendingDecisions = normalizedDramaticPending(state);
+  return JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
+    ? state
+    : { ...state, pendingDecisions };
+}
+
+function nextDramaticTrigger(state: EngineState, actorId: string): PendingDecision | undefined {
+  if (!canActorDecideNow(state, actorId)) return undefined;
+  return normalizedDramaticPending(state).find((pending) =>
+    pending.actor_id === actorId && pending.not_before_tick <= state.world.sim_tick);
+}
+
+function storedDecisionHasCause(state: EngineState, decision: StoredDecision): boolean {
+  const trigger: PendingDecision = {
+    actor_id: decision.actorId,
+    reason: decision.context.trigger.reason,
+    source_event_id: decision.context.trigger.source_event_id,
+    not_before_tick: decision.issuedTick,
+  };
+  return isDramaticPendingDecision(trigger) && hasCommittedSource(state, trigger);
+}
 
 /** Put an invalidated lease's trigger back before removing its runtime record. */
 function invalidateDecisionLease(state: EngineState, decision: StoredDecision): EngineState {
@@ -315,12 +569,17 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
 
 function restoredInFlight(
   snapshot: SaveSnapshot,
-  previousRuntime: EngineState["runtime"] | undefined,
+  savedRuntime: EngineState["runtime"] | undefined,
 ): Readonly<Record<string, InFlightAction>> {
   const inFlight: Record<string, InFlightAction> = {};
   for (const character of snapshot.state.characters) {
     const current = character.current_action;
     if (current === null) continue;
+    const saved = savedRuntime?.inFlight[character.character_id];
+    if (saved !== undefined) {
+      inFlight[character.character_id] = structuredClone(saved);
+      continue;
+    }
     const started = snapshot.events.find((event) => event.event_id === current.started_event_id);
     const payload = started?.payload ?? {};
     const path = current.path === undefined || current.path.length === 0
@@ -334,9 +593,15 @@ function restoredInFlight(
       (destination.x >= location.bounds.x && destination.y >= location.bounds.y &&
         destination.x < location.bounds.x + location.bounds.w &&
         destination.y < location.bounds.y + location.bounds.h));
-    const reservedObjectIds = Array.isArray(payload["reserved_object_ids"])
+    const payloadReservations = Array.isArray(payload["reserved_object_ids"])
       ? payload["reserved_object_ids"].filter((value): value is string => typeof value === "string")
       : [];
+    const reservedObjectIds = [...new Set([
+      ...payloadReservations,
+      ...snapshot.state.objects
+        .filter((object) => object.occupied_by.some((actorId) => actorId === character.character_id))
+        .map((object) => object.object_id),
+    ])].sort();
     const itemMode = payload["item_mode"];
     const output: ModelOutput = {
       action_type: current.action_type,
@@ -366,18 +631,75 @@ function restoredInFlight(
       reservedObjectIds,
       itemOwnerAtStart: current.item_id === undefined
         ? null
-        : previousRuntime?.items[current.item_id]?.ownerId ?? null,
+        : savedRuntime?.items[current.item_id]?.ownerId ?? null,
       pathIndex,
+      originalDestination: { ...destination },
+      reservedTile: { ...destination },
+      reservationStartedTick: current.started_tick,
+      occupiedTilesAtCommit: [],
+      rerouteAttempted: false,
+      destinationWaitTicks: 0,
+      lastExclusivePosition: { ...character.position },
     };
   }
   return inFlight;
 }
 
+function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: SaveSnapshot): saved is EngineState {
+  return saved !== undefined &&
+    saved.world.run_id === snapshot.run_id &&
+    saved.world.state_hash === snapshot.state.state_hash &&
+    saved.world.last_event_seq === snapshot.state.last_event_seq &&
+    saved.events.length === snapshot.events.length &&
+    saved.eventChainHead === snapshot.event_chain_head;
+}
+
+function rebuiltReplyWaits(
+  snapshot: SaveSnapshot,
+): { readonly awaitingReply: NonNullable<EngineState["runtime"]["awaitingReply"]>; readonly due: PendingDecision[] } {
+  const awaiting: Record<string, { untilTick: number; sourceEventId: string }> = {};
+  for (const event of [...snapshot.events].sort((left, right) => left.seq - right.seq)) {
+    if (event.type === "action_started" && event.actor_id !== null) delete awaiting[event.actor_id];
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) if (typeof actorId === "string") delete awaiting[actorId];
+      }
+    }
+    if (event.type === "action_completed" && event.actor_id !== null &&
+        event.payload["action_type"] === "talk_to" &&
+        event.perceived_by.some((actorId) => actorId !== event.actor_id)) {
+      awaiting[event.actor_id] = { untilTick: event.tick + 8, sourceEventId: event.event_id };
+    }
+  }
+  const due: PendingDecision[] = [];
+  for (const [actorId, wait] of Object.entries(awaiting)) {
+    if (wait.untilTick > snapshot.state.sim_tick) continue;
+    due.push({
+      actor_id: actorId,
+      reason: "plan_complete",
+      source_event_id: wait.sourceEventId,
+      not_before_tick: wait.untilTick,
+    });
+    delete awaiting[actorId];
+  }
+  return { awaitingReply: awaiting, due };
+}
+
+function rebuiltPendingFromEvents(state: EngineState): PendingDecision[] {
+  const consumedSources = new Set(state.events.flatMap((event) =>
+    event.decision_id === null ? [] : event.cause_event_ids));
+  const candidates = state.events.flatMap((event) => computePendingDecisions(state, [event]))
+    .filter((pending) => pending.source_event_id !== null && !consumedSources.has(pending.source_event_id));
+  return normalizedDramaticPending(state, candidates);
+}
+
 function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
-  previousRuntime?: EngineState["runtime"],
+  savedState?: EngineState,
 ): EngineState {
+  const privateState = savedStateMatchesSnapshot(savedState, snapshot) ? savedState : undefined;
   const profileFactTexts = Object.fromEntries(snapshot.profiles.flatMap((profile) => [
     ...profile.backstory_facts.map((fact) => [fact.fact_id, fact.text] as const),
     ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
@@ -385,7 +707,7 @@ function stateFromSnapshot(
   const knownFactIds = new Set(snapshot.state.knowledge.map((entry) => entry.fact_id));
   const factTexts = {
     ...profileFactTexts,
-    ...Object.fromEntries(Object.entries(previousRuntime?.factTexts ?? {}).filter(([factId]) =>
+    ...Object.fromEntries(Object.entries(privateState?.runtime.factTexts ?? {}).filter(([factId]) =>
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
@@ -399,9 +721,12 @@ function stateFromSnapshot(
   }));
   const items = Object.fromEntries(snapshot.world_config.items.map((definition) => [
     definition.item_id,
-    { definition, ownerId: previousRuntime?.items[definition.item_id]?.ownerId ?? null },
+    { definition, ownerId: privateState?.runtime.items[definition.item_id]?.ownerId ?? null },
   ]));
-  return {
+  const replyWaits = privateState === undefined
+    ? rebuiltReplyWaits(snapshot)
+    : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
+  const restored: EngineState = {
     worldConfig: snapshot.world_config,
     profiles: snapshot.profiles,
     world: { ...snapshot.state, run_id: runId },
@@ -411,12 +736,25 @@ function stateFromSnapshot(
     eventChainHead: eventChainHead(events),
     runtime: {
       decisions: {},
-      inFlight: restoredInFlight(snapshot, previousRuntime),
+      inFlight: restoredInFlight(snapshot, privateState?.runtime),
       items,
       factTexts,
-      lastModelDecisionTick,
+      lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
+      entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
+        rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      awaitingReply: replyWaits.awaitingReply,
     },
   };
+  const pendingCandidates = privateState === undefined
+    ? [...rebuiltPendingFromEvents(restored), ...replyWaits.due]
+    : [
+        ...privateState.pendingDecisions,
+        ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
+      ];
+  return deferBusyPendingDecisions({
+    ...restored,
+    pendingDecisions: normalizedDramaticPending(restored, pendingCandidates),
+  });
 }
 
 // A response that fails its own contract is a server bug: report INTERNAL, and with COG_DEBUG_ERRORS=1 log which
@@ -432,7 +770,16 @@ function selfCheckFailure(contract: string, errors: unknown): AppError {
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
-  const database = new GameDatabase(options.databasePath ?? process.env["COG_DATABASE_PATH"] ?? "cog.sqlite");
+  const maxBudgetCalls = options.budgetLimits?.maxCalls ?? DEFAULT_BUDGET_MAX_CALLS;
+  const maxBudgetUsd = options.budgetLimits?.maxUsd ?? DEFAULT_BUDGET_MAX_USD;
+  if (!Number.isSafeInteger(maxBudgetCalls) || maxBudgetCalls < 0 ||
+      !Number.isFinite(maxBudgetUsd) || maxBudgetUsd < 0 || maxBudgetUsd > 1_000_000) {
+    throw new RangeError("Invalid server budget limits.");
+  }
+  const database = new GameDatabase(
+    options.databasePath ?? process.env["COG_DATABASE_PATH"] ?? "cog.sqlite",
+    { maxCalls: maxBudgetCalls, maxUsdNanos: Math.round(maxBudgetUsd * NANOS_PER_USD) },
+  );
   const clock = options.clock ?? { now: () => new Date() };
   const leaseSeconds = options.leaseSeconds ?? 120;
   const graceTicks = options.decisionGraceTicks ?? 5;
@@ -582,6 +929,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         run.state.memories.filter((memory) => memory.owner_id === profile.character_id).length,
       ])),
       usage: run.usage,
+      budget: budgetResponse(database.budgetStatus(run.runId)),
     };
   });
 
@@ -600,7 +948,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       const now = clock.now().getTime();
-      let reconciledState = deferBusyPendingDecisions(run.state);
+      let reconciledState = sanitizeDecisionState(deferBusyPendingDecisions(run.state));
       const open: StoredDecision[] = [];
       const expiredDecisionIds: string[] = [];
       for (const decision of database.openDecisions(run.runId)) {
@@ -673,8 +1021,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (!run.state.world.characters.some((character) => character.character_id === body.actor_id)) {
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
+      if (body.kind !== "character_action") return reply.status(204).send();
       const existing = database.getOpenDecision(run.runId, body.actor_id);
-      let decisionState = deferBusyPendingDecisions(run.state);
+      let decisionState = sanitizeDecisionState(deferBusyPendingDecisions(run.state));
       const expiredDecisionIds: string[] = [];
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
@@ -692,8 +1041,18 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         );
         return reply.status(204).send();
       }
-      if (existing !== undefined && clock.now().getTime() <= existing.expiresAtMs) {
+      if (existing !== undefined &&
+          clock.now().getTime() <= existing.expiresAtMs &&
+          storedDecisionHasCause(decisionState, existing)) {
         if (!isDecisionStale(decisionState, staleCheckRecord(decisionState, existing))) {
+          if (decisionState !== run.state) {
+            database.commitState(
+              run.runId,
+              decisionState,
+              run.state.events.length,
+              run.state.memories.length,
+            );
+          }
           reply.status(201);
           return existing.context;
         }
@@ -704,45 +1063,33 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       } else {
         decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
       }
+      decisionState = sanitizeDecisionState(deferBusyPendingDecisions(decisionState));
+      const trigger = nextDramaticTrigger(decisionState, body.actor_id);
+      if (trigger === undefined) {
+        if (decisionState !== run.state || expiredDecisionIds.length > 0) {
+          database.commitState(
+            run.runId,
+            decisionState,
+            run.state.events.length,
+            run.state.memories.length,
+            { expiredDecisionIds },
+          );
+        }
+        return reply.status(204).send();
+      }
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
-      const countRow = database.raw.prepare("SELECT COUNT(*) AS count FROM decisions WHERE run_id = ?")
-        .get(run.runId) as { count: number };
-      const trigger = readyPendingDecisions(decisionState).find((pending) =>
-        pending.actor_id === body.actor_id);
+      const decisionOrder = database.nextDecisionOrder(run.runId);
       const issued = issueDecision(decisionState, {
         actorId: body.actor_id,
         decisionId,
-        turnId: countRow.count + 1,
+        turnId: decisionOrder,
         leaseExpiresAt: expiresAt.toISOString(),
-        ...(trigger === undefined ? {} : { trigger }),
+        trigger,
         maxModelCalls,
       });
       const context = issued.context;
       if (!decisionContextValidator(context)) throw selfCheckFailure("decisionContextValidator", decisionContextValidator.errors);
-      const nextState: EngineState = {
-        ...issued.newState,
-        runtime: {
-          ...issued.newState.runtime,
-          decisions: {
-            ...issued.newState.runtime.decisions,
-            [decisionId]: {
-              ...(issued.newState.runtime.decisions[decisionId] ?? {
-                actorId: context.actor_id,
-                legalActions: context.legal_actions,
-                readSet: context.read_set,
-                contextDigest: context.context_digest,
-                trigger: {
-                  actor_id: context.actor_id,
-                  reason: context.trigger.reason,
-                  source_event_id: context.trigger.source_event_id,
-                  not_before_tick: context.sim_tick,
-                },
-              }),
-            },
-          },
-        },
-      };
       const decision: StoredDecision = {
         decisionId,
         runId: run.runId,
@@ -755,8 +1102,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         readSet: context.read_set,
         context,
         status: "open",
+        reason: trigger.reason,
+        sourceEventId: trigger.source_event_id,
+        order: decisionOrder,
+        outcome: null,
+        outcomeJson: null,
       };
-      database.insertDecision(run.runId, nextState, decision, expiredDecisionIds);
+      database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds);
       reply.status(201);
       return context;
     }));
@@ -839,6 +1191,17 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       database.commitState(run.runId, applied.newState, run.state.events.length, run.state.memories.length, {
         decisionId: decision.decisionId,
         proposal: { proposalId: proposal.proposal_id, proposalHash: hash, result },
+        decisionOutcome: {
+          kind: "model",
+          value: {
+            actor_id: decision.actorId,
+            reason: decision.reason,
+            source_event_id: decision.sourceEventId,
+            issued_tick: decision.issuedTick,
+            order: decision.order,
+            result,
+          },
+        },
       });
       return result;
     }),
@@ -848,7 +1211,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     "/v1/runs/:runId/decisions/:decisionId/abandon",
     async (request, reply) => withRunLock(request.params.runId, () => {
       const run = writableRun(request, request.params.runId);
-      validateBody<AbandonRequest>("AbandonRequest", request.body);
+      const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
       const decision = verifyDecision(run, request.params.decisionId);
       const decisionState = deferBusyPendingDecisions(run.state);
       if (!canActorDecideNow(decisionState, decision.actorId)) {
@@ -875,6 +1238,19 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const result = commitResult(decisionState, applied.newState, applied.events, decision.decisionId, null);
       database.commitState(run.runId, applied.newState, decisionState.events.length, decisionState.memories.length, {
         decisionId: decision.decisionId,
+        decisionOutcome: {
+          kind: "fallback",
+          value: {
+            actor_id: decision.actorId,
+            reason: decision.reason,
+            source_event_id: decision.sourceEventId,
+            issued_tick: decision.issuedTick,
+            order: decision.order,
+            abandon_reason: abandon.reason,
+            attempts_used: abandon.attempts_used,
+            result,
+          },
+        },
       });
       return result;
     }),
@@ -903,7 +1279,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (typeof label !== "string" || label.length > 60) throw new AppError("SCHEMA_INVALID");
       const saveId = id("sav");
       const snapshot = snapshotFor(run, saveId, label, clock.now().toISOString());
-      database.createSave(snapshot, playerId(request));
+      database.createSave(snapshot, playerId(request), run.state);
       reply.status(201);
       return { schema_version: "cog.v1", save_id: saveId };
     }));
@@ -923,7 +1299,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return withRunLock(snapshot.run_id, () => {
       const run = writableRun(request, snapshot.run_id);
       if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
-      const restored = stateFromSnapshot(snapshot, run.runId, run.state.runtime);
+      const savedState = database.getSaveState(request.params.saveId, playerId(request));
+      const restored = stateFromSnapshot(snapshot, run.runId, savedState);
       database.loadSave(run.runId, restored, snapshot);
       return {
         schema_version: "cog.v1",
@@ -959,6 +1336,127 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });
+
+  app.get<{ Params: { runId: string } }>("/v1/runs/:runId/budget", async (request) => {
+    const run = ownedRun(request, request.params.runId);
+    const status = database.budgetStatus(run.runId);
+    return {
+      schema_version: "cog.v1",
+      run_id: run.runId,
+      ...budgetResponse(status),
+      requests: database.budgetRequests(run.runId).map((entry) => ({
+        request_id: entry.requestId,
+        decision_id: entry.decisionId,
+        state: entry.state,
+        reserved_usd: usd(entry.reservedUsdNanos),
+        actual_usd: entry.actualUsdNanos === null ? null : usd(entry.actualUsdNanos),
+      })),
+    };
+  });
+
+  app.put<{ Params: { runId: string; requestId: string } }>(
+    "/v1/runs/:runId/budget/requests/:requestId",
+    async (request) => withRunLock(request.params.runId, () => {
+      const run = writableRun(request, request.params.runId);
+      validateBudgetRequestId(request.params.requestId);
+      const body = validateBudgetPermit(request.body);
+      const requestHash = proposalHash(body);
+      const existingReservation = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (existingReservation !== undefined) {
+        if (existingReservation.requestHash !== requestHash) {
+          throw new AppError("IDEMPOTENCY_CONFLICT", { details: { run_id: run.runId } });
+        }
+        return JSON.parse(existingReservation.reservationResponseJson) as unknown;
+      }
+      const decision = verifyDecision(run, body.decision_id);
+      if (!storedDecisionHasCause(run.state, decision)) {
+        throw new AppError("DECISION_NOT_FOUND", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      const reservedUsdNanos = maximumRequestCostNanos(body);
+      const result = database.reserveBudget({
+        runId: run.runId,
+        requestId: request.params.requestId,
+        decisionId: decision.decisionId,
+        requestHash,
+        requestJson: JSON.stringify(body),
+        model: body.model,
+        priceTableVersion: body.price_table_version,
+        inputTokensUpperBound: body.input_tokens_upper_bound,
+        maxOutputTokens: body.max_output_tokens,
+        reservedUsdNanos,
+        createdAt: clock.now().toISOString(),
+      }, (status) => JSON.stringify(permitResponse(
+        request.params.requestId,
+        decision.decisionId,
+        reservedUsdNanos,
+        status,
+      )));
+      if (result.kind === "conflict") {
+        throw new AppError("IDEMPOTENCY_CONFLICT", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      if (result.kind === "exhausted") {
+        throw new AppError("RUN_BUDGET_EXHAUSTED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      if (result.kind === "replayed") return JSON.parse(result.record.reservationResponseJson) as unknown;
+      return permitResponse(request.params.requestId, decision.decisionId, reservedUsdNanos, result.status);
+    }),
+  );
+
+  app.put<{ Params: { runId: string; requestId: string } }>(
+    "/v1/runs/:runId/budget/requests/:requestId/settlement",
+    async (request) => withRunLock(request.params.runId, () => {
+      const run = writableRun(request, request.params.runId);
+      validateBudgetRequestId(request.params.requestId);
+      const body = validateBudgetSettlement(request.body);
+      const reservation = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (reservation === undefined) {
+        throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
+      }
+      const actualUsdNanos = body.status === "usage_unknown"
+        ? null
+        : actualRequestCostNanos(body, reservation);
+      if (body.status === "settled" && (
+        body.input_tokens + body.cache_read_input_tokens + body.cache_write_input_tokens >
+          reservation.inputTokensUpperBound ||
+        body.output_tokens > reservation.maxOutputTokens ||
+        actualUsdNanos === null || actualUsdNanos > reservation.reservedUsdNanos
+      )) {
+        throw new AppError("SCHEMA_INVALID", {
+          details: { run_id: run.runId, decision_id: reservation.decisionId },
+        });
+      }
+      const settlementHash = proposalHash(body);
+      const result = database.settleBudget(
+        run.runId,
+        request.params.requestId,
+        settlementHash,
+        actualUsdNanos,
+        clock.now().toISOString(),
+        (status, updated) => JSON.stringify(settlementResponse(updated, status)),
+      );
+      if (result.kind === "missing") {
+        throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
+      }
+      if (result.kind === "conflict") {
+        throw new AppError("IDEMPOTENCY_CONFLICT", {
+          details: { run_id: run.runId, decision_id: reservation.decisionId },
+        });
+      }
+      if (result.kind === "replayed") {
+        if (result.record.settlementResponseJson === null) throw new AppError("INTERNAL");
+        return JSON.parse(result.record.settlementResponseJson) as unknown;
+      }
+      const settled = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (settled?.settlementResponseJson === null || settled === undefined) throw new AppError("INTERNAL");
+      return JSON.parse(settled.settlementResponseJson) as unknown;
+    }),
+  );
 
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/usage", async (request, reply) =>
     withRunLock(request.params.runId, () => {

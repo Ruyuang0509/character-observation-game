@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type {
   ActionProposal,
+  CommittedEvent,
   CommitResult,
   DecisionContext,
   ErrorCode,
@@ -67,6 +68,14 @@ class Client {
       headers: epoch === undefined ? {} : { "x-run-lock-epoch": String(epoch) },
     });
   }
+
+  put<T>(path: string, value: unknown, epoch?: number): Promise<JsonResponse<T>> {
+    return this.json<T>(path, {
+      method: "PUT",
+      body: JSON.stringify(value),
+      headers: epoch === undefined ? {} : { "x-run-lock-epoch": String(epoch) },
+    });
+  }
 }
 
 interface Fixture {
@@ -120,7 +129,23 @@ async function createRun(client: Client, worldId?: string): Promise<{ runId: str
   return { runId: created.body.run_id, epoch: claimed.body.run_lock_epoch };
 }
 
+function fixtureFor(client: Client): Fixture {
+  const fixture = fixtures.find((entry) => entry.client.baseUrl === client.baseUrl);
+  if (fixture === undefined) throw new Error("No server fixture for client.");
+  return fixture;
+}
+
 async function decision(client: Client, runId: string, epoch: number, actorId: string): Promise<DecisionContext> {
+  const app = fixtureFor(client).app;
+  if (app.gameDatabase.getOpenDecision(runId, actorId) === undefined) {
+    const state = storedState(app, runId);
+    const hasDueTrigger = state.pendingDecisions.some((pending) =>
+      pending.actor_id === actorId &&
+      pending.not_before_tick <= state.world.sim_tick &&
+      pending.source_event_id !== null &&
+      state.events.some((event) => event.event_id === pending.source_event_id));
+    if (!hasDueTrigger) queueDramatic(app, runId, actorId);
+  }
   const opened = await client.post<DecisionContext>("/v1/runs/" + runId + "/decisions", {
     schema_version: "cog.v1",
     actor_id: actorId,
@@ -193,19 +218,66 @@ function storedState(app: CogServer, runId: string): EngineState {
   return JSON.parse(row.state_json) as EngineState;
 }
 
-function queueAddressed(
+function queueDramatic(
   app: CogServer,
   runId: string,
-  sourceEventId: string,
+  actorId: string,
+  reason: PendingDecision["reason"] = "perceived_event",
+  notBeforeTick?: number,
 ): PendingDecision {
   const base = storedState(app, runId);
-  const trigger: PendingDecision = {
-    actor_id: "chr_xiaoqing",
-    reason: "addressed",
-    source_event_id: sourceEventId,
-    not_before_tick: base.world.sim_tick,
+  const seq = base.world.last_event_seq + 1;
+  const eventId = "evt_" + String(seq).padStart(6, "0");
+  const stateVersion = base.world.state_version + 1;
+  const speakerId = base.world.characters.find((character) =>
+    character.character_id !== actorId)?.character_id ?? actorId;
+  const event: CommittedEvent = {
+    event_id: eventId,
+    run_id: runId,
+    seq,
+    state_version: stateVersion,
+    tick: reason === "addressed" ? Math.max(0, base.world.sim_tick - 1) : base.world.sim_tick,
+    type: reason === "addressed"
+      ? "utterance"
+      : reason === "interrupted"
+        ? "action_interrupted"
+        : reason === "thread_beat"
+          ? "thread_progressed"
+          : reason === "plan_complete"
+            ? "action_completed"
+            : "environment_event",
+    actor_id: reason === "addressed" ? speakerId : reason === "perceived_event" ? null : actorId,
+    payload: reason === "addressed"
+      ? {
+          conversation_id: "cnv_fixture" + String(seq).padStart(6, "0"),
+          addressee_ids: [actorId],
+          text: "請回應這個已提交的測試事件。",
+          tone: "neutral",
+          shared_fact_id: null,
+        }
+      : reason === "thread_beat"
+        ? { thread_id: "thr_fixture", status: "escalating" }
+        : { kind: "fixture_dramatic_trigger", action_type: "wait", target_id: "none" },
+    source: reason === "perceived_event" ? "director" : "system",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: reason === "addressed" ? [speakerId, actorId] : [actorId],
+    log_text: "測試用的戲劇事件已提交。",
   };
-  const queued = withStateHash({ ...base, pendingDecisions: [trigger] });
+  const trigger: PendingDecision = {
+    actor_id: actorId,
+    reason,
+    source_event_id: eventId,
+    not_before_tick: notBeforeTick ?? base.world.sim_tick,
+  };
+  const queued = withStateHash({
+    ...base,
+    world: { ...base.world, state_version: stateVersion, last_event_seq: seq },
+    events: [...base.events, event],
+    eventChainHead: nextEventChainHash(base.eventChainHead, event as unknown as CanonicalJsonValue),
+    pendingDecisions: [...base.pendingDecisions, trigger],
+  });
   app.gameDatabase.commitState(
     runId,
     queued,
@@ -215,10 +287,22 @@ function queueAddressed(
   return trigger;
 }
 
+function queueAddressed(app: CogServer, runId: string, actorId = "chr_xiaoqing"): PendingDecision {
+  return queueDramatic(app, runId, actorId, "addressed");
+}
+
 describe("Milestone 3 HTTP API", () => {
   it("serves every endpoint on its happy path with contract-valid payloads", async () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client);
+    const noDramaticWork = await client.post<unknown>("/v1/runs/" + runId + "/decisions", {
+      schema_version: "cog.v1",
+      actor_id: "chr_xiaoqing",
+      kind: "character_action",
+    }, epoch);
+    expect(noDramaticWork.response.status).toBe(204);
+    expect(app.gameDatabase.openDecisions(runId)).toHaveLength(0);
+    expect(app.gameDatabase.budgetStatus(runId).usedCalls).toBe(0);
     const otherDevice = new Client(client.baseUrl);
     expect((await otherDevice.json<ErrorResponse>("/v1/runs/" + runId)).body.error.code).toBe("RUN_NOT_FOUND");
 
@@ -241,7 +325,30 @@ describe("Milestone 3 HTTP API", () => {
       epoch,
     );
     expect(abandoned.response.status).toBe(200);
-    expect(abandoned.body.events.every((event) => event.source === "fallback")).toBe(true);
+    expect(app.gameDatabase.getDecision(runId, second.decision_id)).toMatchObject({
+      actorId: "chr_azhe",
+      outcome: "fallback",
+      outcomeJson: {
+        actor_id: "chr_azhe",
+        reason: second.trigger.reason,
+        source_event_id: second.trigger.source_event_id,
+        issued_tick: second.sim_tick,
+        order: second.turn_id,
+        abandon_reason: "refused",
+        attempts_used: 1,
+        result: { decision_id: second.decision_id, status: "committed" },
+      },
+    });
+    const fallbackEvents = new Set(abandoned.body.events
+      .filter((event) => event.source === "fallback")
+      .map((event) => event.event_id));
+    expect(fallbackEvents.size).toBeGreaterThan(0);
+    expect(abandoned.body.events.every((event) =>
+      event.source === "fallback" ||
+      (event.source === "rule" && event.decision_id === second.decision_id &&
+        (event.type === "action_interrupted" ||
+          (event.type === "environment_event" &&
+            event.cause_event_ids.some((eventId) => fallbackEvents.has(eventId))))))).toBe(true);
 
     const events = await client.json<{ events: CommitResult["events"] }>("/v1/runs/" + runId + "/events?after_seq=0&limit=50");
     expect(events.response.status).toBe(200);
@@ -281,6 +388,71 @@ describe("Milestone 3 HTTP API", () => {
       importedClaim.body.run_lock_epoch,
     );
     expect(loadedImport.response.status).toBe(200);
+  });
+
+  it("leases only the highest-priority due dramatic cause, deduplicates it, and records its outcome", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_m6_priority");
+    const perceived = queueDramatic(app, runId, "chr_xiaoqing", "perceived_event");
+    const complete = queueDramatic(app, runId, "chr_xiaoqing", "plan_complete");
+    const addressed = queueDramatic(app, runId, "chr_xiaoqing", "addressed");
+    queueDramatic(app, runId, "chr_xiaoqing", "addressed");
+
+    const versionBeforeLease = storedState(app, runId).world.state_version;
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(storedState(app, runId).world.state_version).toBe(versionBeforeLease);
+    expect(context.trigger).toEqual({
+      reason: "addressed",
+      source_event_id: addressed.source_event_id,
+    });
+    const repeated = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(repeated).toEqual(context);
+    expect(app.gameDatabase.openDecisions(runId)).toHaveLength(1);
+    expect(storedState(app, runId).pendingDecisions).toEqual(expect.arrayContaining([
+      perceived,
+      complete,
+    ]));
+    expect(storedState(app, runId).pendingDecisions.filter((pending) =>
+      pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toHaveLength(0);
+
+    const before = app.gameDatabase.getDecision(runId, context.decision_id);
+    expect(before).toMatchObject({
+      actorId: "chr_xiaoqing",
+      reason: "addressed",
+      sourceEventId: addressed.source_event_id,
+      issuedTick: context.sim_tick,
+      order: 1,
+      outcome: null,
+      outcomeJson: null,
+    });
+    const committed = await submit(client, runId, epoch, context, proposal(context, "prp_m6trace00001"));
+    expect(committed.response.status).toBe(200);
+    const after = app.gameDatabase.getDecision(runId, context.decision_id);
+    expect(after?.outcome).toBe("model");
+    expect(after?.outcomeJson).toMatchObject({
+      actor_id: "chr_xiaoqing",
+      reason: "addressed",
+      source_event_id: addressed.source_event_id,
+      issued_tick: context.sim_tick,
+      order: 1,
+      result: { decision_id: context.decision_id, status: "committed" },
+    });
+
+    const second = await createRun(client, "wld_m6_due_before_priority");
+    const secondState = storedState(app, second.runId);
+    queueDramatic(
+      app,
+      second.runId,
+      "chr_azhe",
+      "addressed",
+      secondState.world.sim_tick + 10,
+    );
+    const duePerceived = queueDramatic(app, second.runId, "chr_azhe", "perceived_event");
+    const dueContext = await decision(client, second.runId, second.epoch, "chr_azhe");
+    expect(dueContext.trigger).toEqual({
+      reason: "perceived_event",
+      source_event_id: duePerceived.source_event_id,
+    });
   });
 
   it("enforces ownership, run epochs, and request schemas with specified statuses", async () => {
@@ -378,7 +550,7 @@ describe("Milestone 3 HTTP API", () => {
     const clock: ServerClock = { now: () => new Date(now) };
     const { app, client } = await startServer({ clock, leaseSeconds: 2 });
     const { runId, epoch } = await createRun(client, "wld_expired_addressed");
-    const trigger = queueAddressed(app, runId, "evt_999998");
+    const trigger = queueAddressed(app, runId);
     const original = await decision(client, runId, epoch, trigger.actor_id);
     expect(original.trigger).toEqual({
       reason: trigger.reason,
@@ -405,7 +577,7 @@ describe("Milestone 3 HTTP API", () => {
   it("requeues a stale addressed lease before replacing it", async () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client, "wld_stale_addressed");
-    const trigger = queueAddressed(app, runId, "evt_999997");
+    const trigger = queueAddressed(app, runId);
     const original = await decision(client, runId, epoch, trigger.actor_id);
     const leased = storedState(app, runId);
     const changed = withStateHash({
@@ -439,7 +611,7 @@ describe("Milestone 3 HTTP API", () => {
     const clock: ServerClock = { now: () => new Date(now) };
     const { app, client } = await startServer({ clock, leaseSeconds: 2 });
     const { runId, epoch } = await createRun(client, "wld_expiry_rollback");
-    const trigger = queueAddressed(app, runId, "evt_999996");
+    const trigger = queueAddressed(app, runId);
     const original = await decision(client, runId, epoch, trigger.actor_id);
     now += 3_000;
     app.gameDatabase.raw.exec(`
@@ -631,6 +803,7 @@ describe("Milestone 3 HTTP API", () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client);
     const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const eventCountBefore = app.gameDatabase.eventCount(runId);
     const body = proposal(context, "prp_idempotent01");
     const concurrent = await Promise.all(Array.from({ length: 5 }, () => submit(client, runId, epoch, context, body)));
     const sequential: Array<JsonResponse<CommitResult>> = [];
@@ -641,9 +814,9 @@ describe("Milestone 3 HTTP API", () => {
     expect(responses.filter((result) => result.body.replayed)).toHaveLength(9);
     const normalized = responses.map((result) => ({ ...result.body, replayed: false }));
     expect(normalized.every((result) => JSON.stringify(result) === JSON.stringify(normalized[0]))).toBe(true);
-    expect(app.gameDatabase.eventCount(runId)).toBe(responses[0]?.body.events.length);
+    expect(app.gameDatabase.eventCount(runId)).toBe(eventCountBefore + (responses[0]?.body.events.length ?? 0));
     const events = await client.json<{ events: unknown[] }>("/v1/runs/" + runId + "/events?after_seq=0&limit=50");
-    expect(events.body.events).toHaveLength(responses[0]?.body.events.length ?? 0);
+    expect(events.body.events).toHaveLength(eventCountBefore + (responses[0]?.body.events.length ?? 0));
 
     const changed = structuredClone(body);
     changed.output.intent = "改成另一個內容";
@@ -701,6 +874,106 @@ describe("Milestone 3 HTTP API", () => {
     const staleReplay = await submit(client, runId, epoch, committedAfterSave, committedBody);
     expectError(staleReplay as unknown as JsonResponse<ErrorResponse>, "DECISION_ALREADY_RESOLVED", 409);
     expect("replayed" in (staleReplay.body as unknown as Record<string, unknown>)).toBe(false);
+  });
+
+  it("restores in-flight reservations and dramatic work without reviving saved requests or legacy idle", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_m6_restore_private_runtime");
+    const worker = await decision(client, runId, epoch, "chr_xiaoqing");
+    const started = await submit(
+      client,
+      runId,
+      epoch,
+      worker,
+      proposal(worker, "prp_m6restore001", {
+        ...waitOutput(0),
+        action_type: "interact_with",
+        target_id: "obj_desk_xiaoqing",
+        affordance_id: "aff_work_xiaoqing",
+      }),
+    );
+    expect(started.response.status).toBe(200);
+    const azheTrigger = queueDramatic(app, runId, "chr_azhe", "addressed");
+    const savedLease = await decision(client, runId, epoch, "chr_azhe");
+
+    const current = storedState(app, runId);
+    const legacyIdle: PendingDecision = {
+      actor_id: "chr_xiaoqing",
+      reason: "idle",
+      source_event_id: null,
+      not_before_tick: current.world.sim_tick,
+    };
+    const withLegacyIdle = withStateHash({
+      ...current,
+      pendingDecisions: [...current.pendingDecisions, legacyIdle],
+    });
+    app.gameDatabase.commitState(
+      runId,
+      withLegacyIdle,
+      current.events.length,
+      current.memories.length,
+    );
+    const beforeSave = storedState(app, runId);
+    const reservedBefore = beforeSave.runtime.inFlight["chr_xiaoqing"];
+    expect(reservedBefore).toMatchObject({
+      reservedObjectIds: ["obj_desk_xiaoqing"],
+      reservedTile: expect.any(Object),
+    });
+    expect(beforeSave.world.objects.find((object) =>
+      object.object_id === "obj_desk_xiaoqing")?.occupied_by).toContain("chr_xiaoqing");
+
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "M6 私有執行狀態" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+
+    const restored = storedState(app, runId);
+    expect(restored.runtime.inFlight["chr_xiaoqing"]).toEqual(reservedBefore);
+    expect(restored.events.map((event) => ({
+      event_id: event.event_id,
+      state_version: event.state_version,
+    }))).toEqual(beforeSave.events.map((event) => ({
+      event_id: event.event_id,
+      state_version: event.state_version,
+    })));
+    expect(restored.world.objects.find((object) =>
+      object.object_id === "obj_desk_xiaoqing")?.occupied_by).toContain("chr_xiaoqing");
+    expect(restored.runtime.decisions).toEqual({});
+    expect(restored.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
+    expect(restored.pendingDecisions).toContainEqual(azheTrigger);
+    expect(app.gameDatabase.openDecisions(runId)).toHaveLength(0);
+    expect(app.gameDatabase.getDecision(runId, savedLease.decision_id)).toMatchObject({
+      status: "resolved",
+      outcome: "load_invalidated",
+    });
+
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    const importedState = storedState(app, imported.body.run_id);
+    expect(importedState.runtime.inFlight["chr_xiaoqing"]).toMatchObject({
+      reservedObjectIds: ["obj_desk_xiaoqing"],
+      reservedTile: reservedBefore?.reservedTile,
+    });
+    expect(importedState.world.objects.find((object) =>
+      object.object_id === "obj_desk_xiaoqing")?.occupied_by).toContain("chr_xiaoqing");
+    expect(importedState.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
+    expect(app.gameDatabase.openDecisions(imported.body.run_id)).toHaveLength(0);
+
+    const resumed = await decision(client, runId, epoch, "chr_azhe");
+    expect(resumed.decision_id).not.toBe(savedLease.decision_id);
+    expect(resumed.trigger).toEqual({
+      reason: azheTrigger.reason,
+      source_event_id: azheTrigger.source_event_id,
+    });
   });
 
   it("loads acceptance 5's saved story after divergence and a full restart", async () => {
@@ -840,6 +1113,54 @@ describe("Milestone 3 HTTP API", () => {
     expect(restored.body.event_count).not.toBe(diverged.body.event_count);
     expect(restored.body.memory_counts).not.toEqual(diverged.body.memory_counts);
 
+    const restoredEngine = storedState(secondServer.app, runId);
+    const restoredReplyWaits = Object.values(restoredEngine.runtime.awaitingReply ?? {});
+    expect(restoredReplyWaits.length).toBeGreaterThan(0);
+    const protectedAdvance = await restartedClient.post<{ events: CommitResult["events"]; sim_tick: number }>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      claimed.body.run_lock_epoch,
+    );
+    expect(protectedAdvance.response.status).toBe(200);
+    expect(protectedAdvance.body.events).toHaveLength(0);
+    expect(protectedAdvance.body.sim_tick).toBe(exportedBefore.body.state.sim_tick + 1);
+
+    const latestReplyTick = Math.max(...restoredReplyWaits.map((wait) => wait.untilTick));
+    const ticksToReplyBoundary = latestReplyTick - protectedAdvance.body.sim_tick;
+    if (ticksToReplyBoundary > 0) {
+      const reachedBoundary = await restartedClient.post(
+        "/v1/runs/" + runId + "/advance",
+        { schema_version: "cog.v1", max_ticks: ticksToReplyBoundary },
+        claimed.body.run_lock_epoch,
+      );
+      expect(reachedBoundary.response.status).toBe(200);
+    }
+    const restoredDecisionIds = new Set<string>();
+    for (let index = 0; index < 12; index += 1) {
+      const state = storedState(secondServer.app, runId);
+      const due = state.pendingDecisions.find((pending) =>
+        pending.not_before_tick <= state.world.sim_tick &&
+        state.world.characters.some((character) =>
+          character.character_id === pending.actor_id &&
+          character.status === "active" && character.current_action?.interruptible !== false));
+      if (due === undefined) break;
+      const opened = await restartedClient.post<DecisionContext>(
+        "/v1/runs/" + runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: due.actor_id, kind: "character_action" },
+        claimed.body.run_lock_epoch,
+      );
+      expect(opened.response.status).toBe(201);
+      restoredDecisionIds.add(opened.body.decision_id);
+      const resolved = await submit(
+        restartedClient,
+        runId,
+        claimed.body.run_lock_epoch,
+        opened.body,
+        proposal(opened.body, "prp_restore" + String(index).padStart(6, "0")),
+      );
+      expect(resolved.response.status).toBe(200);
+    }
+
     const afterLoadAdvance = await restartedClient.post<{ events: CommitResult["events"] }>(
       "/v1/runs/" + runId + "/advance",
       { schema_version: "cog.v1", max_ticks: 1 },
@@ -855,27 +1176,19 @@ describe("Milestone 3 HTTP API", () => {
       (event.type === "action_started" && event.source === "rule") ||
       (event.type === "environment_event" &&
         event.payload["kind"] === "movement_timing" &&
-        event.cause_event_ids.some((eventId) => ruleStarts.has(eventId))))).toBe(true);
-    let next: DecisionContext | undefined;
-    let restoredMemoryId: string | undefined;
-    for (const profile of exportedBefore.body.profiles) {
-      const opened = await restartedClient.post<DecisionContext>(
-        "/v1/runs/" + runId + "/decisions",
-        { schema_version: "cog.v1", actor_id: profile.character_id, kind: "character_action" },
-        claimed.body.run_lock_epoch,
-      );
-      if (opened.response.status !== 201) continue;
-      next = opened.body;
-      restoredMemoryId = exportedBefore.body.memories.find((memory) =>
-        memory.owner_id === profile.character_id)?.memory_id;
-      break;
-    }
-    expect(next).toBeDefined();
-    expect(restoredMemoryId).toBeDefined();
-    if (next === undefined || restoredMemoryId === undefined) {
-      throw new Error("Expected an available character with a restored memory.");
-    }
+        event.cause_event_ids.some((eventId) => ruleStarts.has(eventId))) ||
+      (event.decision_id !== null && restoredDecisionIds.has(event.decision_id)))).toBe(true);
+    const restoredMemory = exportedBefore.body.memories[0];
+    if (restoredMemory === undefined) throw new Error("Expected a restored memory.");
+    const next = await decision(
+      restartedClient,
+      runId,
+      claimed.body.run_lock_epoch,
+      restoredMemory.owner_id,
+    );
+    const restoredMemoryId = restoredMemory.memory_id;
     expect(next.memories.map((memory) => memory.memory_id)).toContain(restoredMemoryId);
+    const eventCountBeforeContinue = secondServer.app.gameDatabase.eventCount(runId);
     const continued = await submit(
       restartedClient,
       runId,
@@ -885,9 +1198,7 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(continued.response.status).toBe(200);
     expect(continued.body.run_id).toBe(runId);
-    expect(continued.body.events[0]?.seq).toBe(
-      eventCountBefore + afterLoadAdvance.body.events.length + 1,
-    );
+    expect(continued.body.events[0]?.seq).toBe(eventCountBeforeContinue + 1);
   });
 
   it("rejects a tampered save for load and import, and verifies every event hash", async () => {
@@ -928,13 +1239,9 @@ describe("Milestone 3 HTTP API", () => {
   it("keeps an addressed trigger queued through sleep, opens no busy lease or fallback, then issues it once", async () => {
     const { app, client } = await startServer({ decisionGraceTicks: 5 });
     const { runId, epoch } = await createRun(client, "wld_m2e_sleep_queue");
+    const addressed = queueAddressed(app, runId);
+    const sleepTrigger = queueDramatic(app, runId, "chr_xiaoqing", "perceived_event");
     const base = storedState(app, runId);
-    const addressed: PendingDecision = {
-      actor_id: "chr_xiaoqing",
-      reason: "addressed",
-      source_event_id: "evt_999999",
-      not_before_tick: base.world.sim_tick,
-    };
     const isolated = withStateHash({
       ...base,
       world: {
@@ -944,13 +1251,13 @@ describe("Milestone 3 HTTP API", () => {
             ? character
             : { ...character, status: "away" as const }) as WorldState["characters"],
       },
-      pendingDecisions: [addressed],
     });
     const sleepLease = issueDecision(isolated, {
       actorId: "chr_xiaoqing",
       decisionId: "dec_m2esleep001",
       turnId: 1,
       leaseExpiresAt: "2030-01-01T00:00:00.000Z",
+      trigger: sleepTrigger,
     });
     const slept = apply(
       sleepLease.newState,
@@ -1018,7 +1325,7 @@ describe("Milestone 3 HTTP API", () => {
     const afterWake = await decision(client, runId, epoch, "chr_xiaoqing");
     expect(afterWake.trigger).toEqual({
       reason: "addressed",
-      source_event_id: "evt_999999",
+      source_event_id: addressed.source_event_id,
     });
     const sameLease = await decision(client, runId, epoch, "chr_xiaoqing");
     expect(sameLease.decision_id).toBe(afterWake.decision_id);
@@ -1089,6 +1396,194 @@ describe("Milestone 3 HTTP API", () => {
         event.actor_id === "chr_xiaoqing" && event.source === "fallback")).toBe(false);
     },
   );
+
+  it("keeps budget permits idempotent across takeover, restart, unknown usage, and reconciliation", async () => {
+    const firstServer = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 2, maxUsd: 0.001 },
+    });
+    const { app, client, databasePath } = firstServer;
+    const { runId, epoch } = await createRun(client, "wld_m6_budget_reload");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const permitBody = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1_000,
+      max_output_tokens: 400,
+    };
+    const permitPath = "/v1/runs/" + runId + "/budget/requests/req-m6-0001";
+    const first = await client.put<Record<string, unknown>>(permitPath, permitBody, epoch);
+    expect(first.response.status).toBe(200);
+    expect(first.body).toMatchObject({
+      status: "reserved",
+      reserved_calls: 1,
+      reserved_usd: 0.000325,
+      remaining_calls: 1,
+    });
+    const replay = await client.put<Record<string, unknown>>(permitPath, permitBody, epoch);
+    expect(replay.response.status).toBe(200);
+    expect(replay.body).toEqual(first.body);
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
+
+    const changedKey = await client.put<ErrorResponse>(
+      permitPath,
+      { ...permitBody, max_output_tokens: 399 },
+      epoch,
+    );
+    expectError(changedKey, "IDEMPOTENCY_CONFLICT", 409);
+
+    const takeover = await client.post<{ run_lock_epoch: number }>("/v1/runs/" + runId + "/claim", {});
+    expect(takeover.response.status).toBe(200);
+    const staleTab = await client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-m6-stale",
+      permitBody,
+      epoch,
+    );
+    expectError(staleTab, "RUN_LOCKED", 423);
+    const afterTakeover = await client.put<Record<string, unknown>>(
+      permitPath,
+      permitBody,
+      takeover.body.run_lock_epoch,
+    );
+    expect(afterTakeover.body).toEqual(first.body);
+
+    const unknownBody = { schema_version: "cog.v1", status: "usage_unknown" };
+    const unknown = await client.put<Record<string, unknown>>(
+      permitPath + "/settlement",
+      unknownBody,
+      takeover.body.run_lock_epoch,
+    );
+    expect(unknown.response.status).toBe(200);
+    expect(unknown.body).toMatchObject({
+      status: "usage_unknown",
+      reserved_usd: 0.000325,
+      actual_usd: null,
+      released_usd: 0,
+    });
+    expect(app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      usedCalls: 1,
+      settledUsdNanos: 0,
+      reservedUsdNanos: 325_000,
+    });
+
+    const session = client.sessionCookie();
+    if (session === undefined) throw new Error("Expected the player session cookie.");
+    await firstServer.app.close();
+    const restarted = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 2, maxUsd: 0.001 },
+    }, databasePath);
+    restarted.client.useSessionCookie(session);
+    const claimed = await restarted.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + runId + "/claim",
+      {},
+    );
+    expect(claimed.response.status).toBe(200);
+    const budgetAfterRestart = await restarted.client.json<{
+      used: { calls: number; settled_usd: number; reserved_usd: number };
+      requests: Array<{ request_id: string; state: string }>;
+    }>("/v1/runs/" + runId + "/budget");
+    expect(budgetAfterRestart.response.status).toBe(200);
+    expect(budgetAfterRestart.body.used).toEqual({
+      calls: 1,
+      settled_usd: 0,
+      reserved_usd: 0.000325,
+    });
+    expect(budgetAfterRestart.body.requests).toEqual([
+      { request_id: "req-m6-0001", decision_id: context.decision_id, state: "usage_unknown", reserved_usd: 0.000325, actual_usd: null },
+    ]);
+
+    const knownUsage = {
+      schema_version: "cog.v1",
+      status: "settled",
+      input_tokens: 500,
+      output_tokens: 100,
+      cache_read_input_tokens: 200,
+      cache_write_input_tokens: 100,
+    };
+    const settled = await restarted.client.put<Record<string, unknown>>(
+      permitPath + "/settlement",
+      knownUsage,
+      claimed.body.run_lock_epoch,
+    );
+    expect(settled.response.status).toBe(200);
+    expect(settled.body).toMatchObject({
+      status: "settled",
+      actual_usd: 0.0001145,
+      released_usd: 0.0002105,
+    });
+    const settledReplay = await restarted.client.put<Record<string, unknown>>(
+      permitPath + "/settlement",
+      knownUsage,
+      claimed.body.run_lock_epoch,
+    );
+    expect(settledReplay.body).toEqual(settled.body);
+    const settlementConflict = await restarted.client.put<ErrorResponse>(
+      permitPath + "/settlement",
+      { ...knownUsage, input_tokens: 499 },
+      claimed.body.run_lock_epoch,
+    );
+    expectError(settlementConflict, "IDEMPOTENCY_CONFLICT", 409);
+
+    const second = await restarted.client.put<Record<string, unknown>>(
+      "/v1/runs/" + runId + "/budget/requests/req-m6-0002",
+      permitBody,
+      claimed.body.run_lock_epoch,
+    );
+    expect(second.response.status).toBe(200);
+    const overCalls = await restarted.client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-m6-0003",
+      permitBody,
+      claimed.body.run_lock_epoch,
+    );
+    expectError(overCalls, "RUN_BUDGET_EXHAUSTED", 429);
+    expect(restarted.app.gameDatabase.budgetRequests(runId)).toHaveLength(2);
+    expect(restarted.app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      usedCalls: 2,
+      settledUsdNanos: 114_500,
+      reservedUsdNanos: 325_000,
+      availableCalls: 0,
+    });
+  });
+
+  it("atomically gives only one concurrent request the last dollar reservation", async () => {
+    const { app, client } = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 0.0004 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_m6_budget_race");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const body = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1_000,
+      max_output_tokens: 400,
+    };
+    const [left, right] = await Promise.all([
+      client.put<Record<string, unknown> | ErrorResponse>(
+        "/v1/runs/" + runId + "/budget/requests/req-m6-race-a",
+        body,
+        epoch,
+      ),
+      client.put<Record<string, unknown> | ErrorResponse>(
+        "/v1/runs/" + runId + "/budget/requests/req-m6-race-b",
+        body,
+        epoch,
+      ),
+    ]);
+    expect([left.response.status, right.response.status].sort()).toEqual([200, 429]);
+    const refused = left.response.status === 429 ? left : right;
+    expect((refused.body as ErrorResponse).error.code).toBe("RUN_BUDGET_EXHAUSTED");
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
+    const status = app.gameDatabase.budgetStatus(runId);
+    expect(status.usedCalls).toBe(1);
+    expect(status.settledUsdNanos + status.reservedUsdNanos).toBe(325_000);
+    expect(status.settledUsdNanos + status.reservedUsdNanos).toBeLessThanOrEqual(status.maxUsdNanos);
+  });
 
   it("stops advance at the decision grace barrier", async () => {
     const { client } = await startServer({ decisionGraceTicks: 5 });

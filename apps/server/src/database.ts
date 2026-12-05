@@ -36,6 +36,11 @@ interface DecisionRow {
   read_set_json: string;
   context_json: string;
   status: "open" | "resolved" | "expired";
+  reason: string | null;
+  source_event_id: string | null;
+  decision_order: number | null;
+  outcome: string | null;
+  outcome_json: string | null;
 }
 
 interface ProposalRow {
@@ -51,6 +56,32 @@ interface ProposalResultRow {
 interface SaveRow {
   player_id: string;
   snapshot_json: string;
+  engine_state_json: string | null;
+}
+
+interface BudgetRow {
+  max_calls: number;
+  max_usd_nanos: number;
+}
+
+interface BudgetRequestRow {
+  run_id: string;
+  request_id: string;
+  decision_id: string;
+  request_hash: string;
+  request_json: string;
+  model: string;
+  price_table_version: string;
+  input_tokens_upper_bound: number;
+  max_output_tokens: number;
+  reserved_usd_nanos: number;
+  state: "reserved" | "usage_unknown" | "settled";
+  actual_usd_nanos: number | null;
+  reservation_response_json: string;
+  settlement_hash: string | null;
+  settlement_response_json: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface StoredRun {
@@ -75,7 +106,71 @@ export interface StoredDecision {
   readonly readSet: Readonly<Record<string, number>>;
   readonly context: DecisionContext;
   readonly status: DecisionRow["status"];
+  readonly reason: string;
+  readonly sourceEventId: string | null;
+  readonly order: number;
+  readonly outcome: string | null;
+  readonly outcomeJson: unknown;
 }
+
+export interface BudgetLimits {
+  readonly maxCalls: number;
+  readonly maxUsdNanos: number;
+}
+
+export interface BudgetStatus {
+  readonly maxCalls: number;
+  readonly maxUsdNanos: number;
+  readonly usedCalls: number;
+  readonly settledUsdNanos: number;
+  readonly reservedUsdNanos: number;
+  readonly availableCalls: number;
+  readonly availableUsdNanos: number;
+}
+
+export interface BudgetReservationRecord {
+  readonly runId: string;
+  readonly requestId: string;
+  readonly decisionId: string;
+  readonly requestHash: string;
+  readonly requestJson: string;
+  readonly model: string;
+  readonly priceTableVersion: string;
+  readonly inputTokensUpperBound: number;
+  readonly maxOutputTokens: number;
+  readonly reservedUsdNanos: number;
+  readonly state: BudgetRequestRow["state"];
+  readonly actualUsdNanos: number | null;
+  readonly reservationResponseJson: string;
+  readonly settlementHash: string | null;
+  readonly settlementResponseJson: string | null;
+}
+
+export interface NewBudgetReservation {
+  readonly runId: string;
+  readonly requestId: string;
+  readonly decisionId: string;
+  readonly requestHash: string;
+  readonly requestJson: string;
+  readonly model: string;
+  readonly priceTableVersion: string;
+  readonly inputTokensUpperBound: number;
+  readonly maxOutputTokens: number;
+  readonly reservedUsdNanos: number;
+  readonly createdAt: string;
+}
+
+export type ReserveBudgetResult =
+  | { readonly kind: "created"; readonly status: BudgetStatus }
+  | { readonly kind: "replayed"; readonly record: BudgetReservationRecord }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "exhausted"; readonly status: BudgetStatus };
+
+export type SettleBudgetResult =
+  | { readonly kind: "settled"; readonly status: BudgetStatus }
+  | { readonly kind: "replayed"; readonly record: BudgetReservationRecord }
+  | { readonly kind: "missing" }
+  | { readonly kind: "conflict" };
 
 export interface CommitStateOptions {
   readonly decisionId?: string;
@@ -84,6 +179,10 @@ export interface CommitStateOptions {
     readonly proposalId: string;
     readonly proposalHash: string;
     readonly result: CommitResult;
+  };
+  readonly decisionOutcome?: {
+    readonly kind: string;
+    readonly value: unknown;
   };
 }
 
@@ -107,6 +206,7 @@ function parseRun(row: RunRow): StoredRun {
 }
 
 function parseDecision(row: DecisionRow): StoredDecision {
+  const context = JSON.parse(row.context_json) as DecisionContext;
   return {
     decisionId: row.decision_id,
     runId: row.run_id,
@@ -117,8 +217,33 @@ function parseDecision(row: DecisionRow): StoredDecision {
     attemptsUsed: row.attempts_used,
     contextDigest: row.context_digest,
     readSet: JSON.parse(row.read_set_json) as Readonly<Record<string, number>>,
-    context: JSON.parse(row.context_json) as DecisionContext,
+    context,
     status: row.status,
+    reason: row.reason ?? context.trigger.reason,
+    sourceEventId: row.source_event_id ?? context.trigger.source_event_id,
+    order: row.decision_order ?? context.turn_id,
+    outcome: row.outcome,
+    outcomeJson: row.outcome_json === null ? null : JSON.parse(row.outcome_json) as unknown,
+  };
+}
+
+function parseBudgetRequest(row: BudgetRequestRow): BudgetReservationRecord {
+  return {
+    runId: row.run_id,
+    requestId: row.request_id,
+    decisionId: row.decision_id,
+    requestHash: row.request_hash,
+    requestJson: row.request_json,
+    model: row.model,
+    priceTableVersion: row.price_table_version,
+    inputTokensUpperBound: row.input_tokens_upper_bound,
+    maxOutputTokens: row.max_output_tokens,
+    reservedUsdNanos: row.reserved_usd_nanos,
+    state: row.state,
+    actualUsdNanos: row.actual_usd_nanos,
+    reservationResponseJson: row.reservation_response_json,
+    settlementHash: row.settlement_hash,
+    settlementResponseJson: row.settlement_response_json,
   };
 }
 
@@ -135,8 +260,10 @@ function eventsWithChainHashes(events: EngineState["events"]): Array<{
 
 export class GameDatabase {
   readonly raw: Database.Database;
+  readonly #defaultBudgetLimits: BudgetLimits;
 
-  constructor(path: string) {
+  constructor(path: string, defaultBudgetLimits: BudgetLimits = { maxCalls: 600, maxUsdNanos: 500_000_000 }) {
+    this.#defaultBudgetLimits = defaultBudgetLimits;
     this.raw = new Database(path);
     this.raw.pragma("journal_mode = WAL");
     this.raw.pragma("foreign_keys = ON");
@@ -184,10 +311,17 @@ export class GameDatabase {
         read_set_json TEXT NOT NULL,
         context_json TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'expired')),
+        reason TEXT,
+        source_event_id TEXT,
+        decision_order INTEGER,
+        outcome TEXT,
+        outcome_json TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS decisions_open_actor
         ON decisions(run_id, actor_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS decisions_one_open_actor
+        ON decisions(run_id, actor_id) WHERE status = 'open';
       CREATE TABLE IF NOT EXISTS proposals (
         proposal_id TEXT NOT NULL,
         run_id TEXT NOT NULL,
@@ -202,9 +336,55 @@ export class GameDatabase {
         player_id TEXT NOT NULL,
         run_id TEXT NOT NULL,
         snapshot_json TEXT NOT NULL,
+        engine_state_json TEXT,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS run_budgets (
+        run_id TEXT PRIMARY KEY,
+        max_calls INTEGER NOT NULL,
+        max_usd_nanos INTEGER NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS budget_requests (
+        run_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        decision_id TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        request_json TEXT NOT NULL,
+        model TEXT NOT NULL,
+        price_table_version TEXT NOT NULL,
+        input_tokens_upper_bound INTEGER NOT NULL,
+        max_output_tokens INTEGER NOT NULL,
+        reserved_usd_nanos INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('reserved', 'usage_unknown', 'settled')),
+        actual_usd_nanos INTEGER,
+        reservation_response_json TEXT NOT NULL,
+        settlement_hash TEXT,
+        settlement_response_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, request_id),
+        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+        FOREIGN KEY (decision_id) REFERENCES decisions(decision_id)
+      );
     `);
+    this.ensureColumn("decisions", "reason", "TEXT");
+    this.ensureColumn("decisions", "source_event_id", "TEXT");
+    this.ensureColumn("decisions", "decision_order", "INTEGER");
+    this.ensureColumn("decisions", "outcome", "TEXT");
+    this.ensureColumn("decisions", "outcome_json", "TEXT");
+    this.ensureColumn("saves", "engine_state_json", "TEXT");
+    this.raw.prepare(`
+      INSERT OR IGNORE INTO run_budgets(run_id, max_calls, max_usd_nanos)
+      SELECT run_id, ?, ? FROM runs
+    `).run(defaultBudgetLimits.maxCalls, defaultBudgetLimits.maxUsdNanos);
+  }
+
+  private ensureColumn(table: "decisions" | "saves", column: string, definition: string): void {
+    const columns = this.raw.pragma("table_info(" + table + ")") as Array<{ name: string }>;
+    if (!columns.some((entry) => entry.name === column)) {
+      this.raw.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+    }
   }
 
   close(): void {
@@ -223,10 +403,16 @@ export class GameDatabase {
   }
 
   createRun(runId: string, playerId: string, seed: string, state: EngineState, createdAt: string): void {
-    this.raw.prepare(`
-      INSERT INTO runs(run_id, player_id, seed, state_json, usage_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(runId, playerId, seed, JSON.stringify(state), JSON.stringify(EMPTY_USAGE), createdAt);
+    const transaction = this.raw.transaction(() => {
+      this.raw.prepare(`
+        INSERT INTO runs(run_id, player_id, seed, state_json, usage_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(runId, playerId, seed, JSON.stringify(state), JSON.stringify(EMPTY_USAGE), createdAt);
+      this.raw.prepare(`
+        INSERT INTO run_budgets(run_id, max_calls, max_usd_nanos) VALUES (?, ?, ?)
+      `).run(runId, this.#defaultBudgetLimits.maxCalls, this.#defaultBudgetLimits.maxUsdNanos);
+    });
+    transaction();
   }
 
   getRun(runId: string, playerId: string): StoredRun | undefined {
@@ -252,6 +438,157 @@ export class GameDatabase {
       .run(JSON.stringify(usage), runId);
   }
 
+  budgetStatus(runId: string): BudgetStatus {
+    return this.budgetStatusUnsafe(runId);
+  }
+
+  budgetRequests(runId: string): BudgetReservationRecord[] {
+    return (this.raw.prepare(`
+      SELECT * FROM budget_requests WHERE run_id = ? ORDER BY rowid
+    `).all(runId) as BudgetRequestRow[]).map(parseBudgetRequest);
+  }
+
+  getBudgetRequest(runId: string, requestId: string): BudgetReservationRecord | undefined {
+    const row = this.raw.prepare(`
+      SELECT * FROM budget_requests WHERE run_id = ? AND request_id = ?
+    `).get(runId, requestId) as BudgetRequestRow | undefined;
+    return row === undefined ? undefined : parseBudgetRequest(row);
+  }
+
+  reserveBudget(
+    reservation: NewBudgetReservation,
+    responseFor: (status: BudgetStatus) => string,
+  ): ReserveBudgetResult {
+    const transaction = this.raw.transaction((): ReserveBudgetResult => {
+      const existing = this.getBudgetRequest(reservation.runId, reservation.requestId);
+      if (existing !== undefined) {
+        return existing.requestHash === reservation.requestHash
+          ? { kind: "replayed", record: existing }
+          : { kind: "conflict" };
+      }
+      const before = this.budgetStatusUnsafe(reservation.runId);
+      if (before.availableCalls < 1 || before.availableUsdNanos < reservation.reservedUsdNanos) {
+        return { kind: "exhausted", status: before };
+      }
+      const after: BudgetStatus = {
+        ...before,
+        usedCalls: before.usedCalls + 1,
+        reservedUsdNanos: before.reservedUsdNanos + reservation.reservedUsdNanos,
+        availableCalls: before.availableCalls - 1,
+        availableUsdNanos: before.availableUsdNanos - reservation.reservedUsdNanos,
+      };
+      const responseJson = responseFor(after);
+      this.raw.prepare(`
+        INSERT INTO budget_requests(
+          run_id, request_id, decision_id, request_hash, request_json, model,
+          price_table_version, input_tokens_upper_bound, max_output_tokens,
+          reserved_usd_nanos, state, actual_usd_nanos, reservation_response_json,
+          settlement_hash, settlement_response_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, ?, NULL, NULL, ?, ?)
+      `).run(
+        reservation.runId,
+        reservation.requestId,
+        reservation.decisionId,
+        reservation.requestHash,
+        reservation.requestJson,
+        reservation.model,
+        reservation.priceTableVersion,
+        reservation.inputTokensUpperBound,
+        reservation.maxOutputTokens,
+        reservation.reservedUsdNanos,
+        responseJson,
+        reservation.createdAt,
+        reservation.createdAt,
+      );
+      return { kind: "created", status: after };
+    });
+    return transaction();
+  }
+
+  settleBudget(
+    runId: string,
+    requestId: string,
+    settlementHash: string,
+    actualUsdNanos: number | null,
+    updatedAt: string,
+    responseFor: (status: BudgetStatus, record: BudgetReservationRecord) => string,
+  ): SettleBudgetResult {
+    const transaction = this.raw.transaction((): SettleBudgetResult => {
+      const existing = this.getBudgetRequest(runId, requestId);
+      if (existing === undefined) return { kind: "missing" };
+      if (existing.state === "settled") {
+        return existing.settlementHash === settlementHash
+          ? { kind: "replayed", record: existing }
+          : { kind: "conflict" };
+      }
+      if (existing.state === "usage_unknown" && actualUsdNanos === null) {
+        return existing.settlementHash === settlementHash
+          ? { kind: "replayed", record: existing }
+          : { kind: "conflict" };
+      }
+
+      const nextState = actualUsdNanos === null ? "usage_unknown" : "settled";
+      this.raw.prepare(`
+        UPDATE budget_requests
+        SET state = ?, actual_usd_nanos = ?, settlement_hash = ?, updated_at = ?
+        WHERE run_id = ? AND request_id = ?
+      `).run(nextState, actualUsdNanos, settlementHash, updatedAt, runId, requestId);
+      const status = this.budgetStatusUnsafe(runId);
+      const updated = this.getBudgetRequest(runId, requestId);
+      if (updated === undefined) throw new Error("Budget request disappeared during settlement.");
+      const responseJson = responseFor(status, updated);
+      this.raw.prepare(`
+        UPDATE budget_requests SET settlement_response_json = ?
+        WHERE run_id = ? AND request_id = ?
+      `).run(responseJson, runId, requestId);
+      return { kind: "settled", status };
+    });
+    return transaction();
+  }
+
+  private budgetStatusUnsafe(runId: string): BudgetStatus {
+    let limits = this.raw.prepare("SELECT max_calls, max_usd_nanos FROM run_budgets WHERE run_id = ?")
+      .get(runId) as BudgetRow | undefined;
+    if (limits === undefined) {
+      this.raw.prepare(`
+        INSERT INTO run_budgets(run_id, max_calls, max_usd_nanos) VALUES (?, ?, ?)
+      `).run(runId, this.#defaultBudgetLimits.maxCalls, this.#defaultBudgetLimits.maxUsdNanos);
+      limits = {
+        max_calls: this.#defaultBudgetLimits.maxCalls,
+        max_usd_nanos: this.#defaultBudgetLimits.maxUsdNanos,
+      };
+    }
+    const totals = this.raw.prepare(`
+      SELECT
+        COUNT(*) AS used_calls,
+        COALESCE(SUM(CASE WHEN state = 'settled' THEN actual_usd_nanos ELSE 0 END), 0) AS settled_usd_nanos,
+        COALESCE(SUM(CASE WHEN state = 'settled' THEN 0 ELSE reserved_usd_nanos END), 0) AS reserved_usd_nanos
+      FROM budget_requests WHERE run_id = ?
+    `).get(runId) as {
+      used_calls: number;
+      settled_usd_nanos: number;
+      reserved_usd_nanos: number;
+    };
+    const committedUsdNanos = totals.settled_usd_nanos + totals.reserved_usd_nanos;
+    return {
+      maxCalls: limits.max_calls,
+      maxUsdNanos: limits.max_usd_nanos,
+      usedCalls: totals.used_calls,
+      settledUsdNanos: totals.settled_usd_nanos,
+      reservedUsdNanos: totals.reserved_usd_nanos,
+      availableCalls: Math.max(0, limits.max_calls - totals.used_calls),
+      availableUsdNanos: Math.max(0, limits.max_usd_nanos - committedUsdNanos),
+    };
+  }
+
+  nextDecisionOrder(runId: string): number {
+    const row = this.raw.prepare(`
+      SELECT COALESCE(MAX(decision_order), COUNT(*)) AS decision_order
+      FROM decisions WHERE run_id = ?
+    `).get(runId) as { decision_order: number };
+    return row.decision_order + 1;
+  }
+
   insertDecision(
     runId: string,
     state: EngineState,
@@ -265,8 +602,9 @@ export class GameDatabase {
       this.raw.prepare(`
         INSERT INTO decisions(
           decision_id, run_id, actor_id, issued_tick, expires_at_ms, max_model_calls, attempts_used,
-          context_digest, read_set_json, context_json, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          context_digest, read_set_json, context_json, status, reason, source_event_id, decision_order,
+          outcome, outcome_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         decision.decisionId,
         runId,
@@ -279,6 +617,11 @@ export class GameDatabase {
         JSON.stringify(decision.readSet),
         JSON.stringify(decision.context),
         decision.status,
+        decision.reason,
+        decision.sourceEventId,
+        decision.order,
+        decision.outcome,
+        decision.outcomeJson === null ? null : JSON.stringify(decision.outcomeJson),
       );
     });
     transaction();
@@ -335,8 +678,12 @@ export class GameDatabase {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
       if (options.decisionId !== undefined) {
-        this.raw.prepare("UPDATE decisions SET status = 'resolved' WHERE decision_id = ?")
-          .run(options.decisionId);
+        const outcome = options.decisionOutcome ?? { kind: "resolved", value: null };
+        this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = ?, outcome_json = ?
+          WHERE decision_id = ?
+        `).run(outcome.kind, JSON.stringify(outcome.value), options.decisionId);
       }
       this.expireDecisionRows(options.expiredDecisionIds ?? []);
       if (options.proposal !== undefined) {
@@ -358,7 +705,8 @@ export class GameDatabase {
   private expireDecisionRows(decisionIds: readonly string[]): void {
     if (decisionIds.length === 0) return;
     const expire = this.raw.prepare(
-      "UPDATE decisions SET status = 'expired' WHERE decision_id = ? AND status = 'open'",
+      "UPDATE decisions SET status = 'expired', outcome = 'expired', outcome_json = 'null' " +
+      "WHERE decision_id = ? AND status = 'open'",
     );
     for (const decisionId of decisionIds) expire.run(decisionId);
   }
@@ -382,17 +730,37 @@ export class GameDatabase {
     return rows.map((row) => JSON.parse(row.memory_json) as Memory);
   }
 
-  createSave(snapshot: SaveSnapshot, playerId: string): void {
+  createSave(snapshot: SaveSnapshot, playerId: string, state: EngineState): void {
     this.raw.prepare(`
-      INSERT INTO saves(save_id, player_id, run_id, snapshot_json, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(snapshot.save_id, playerId, snapshot.run_id, JSON.stringify(snapshot), snapshot.created_at);
+      INSERT INTO saves(save_id, player_id, run_id, snapshot_json, engine_state_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      snapshot.save_id,
+      playerId,
+      snapshot.run_id,
+      JSON.stringify(snapshot),
+      JSON.stringify(state),
+      snapshot.created_at,
+    );
   }
 
   getSave(saveId: string, playerId: string): SaveSnapshot | undefined {
-    const row = this.raw.prepare("SELECT player_id, snapshot_json FROM saves WHERE save_id = ? AND player_id = ?")
+    const row = this.raw.prepare(`
+      SELECT player_id, snapshot_json, engine_state_json
+      FROM saves WHERE save_id = ? AND player_id = ?
+    `)
       .get(saveId, playerId) as SaveRow | undefined;
     return row === undefined ? undefined : JSON.parse(row.snapshot_json) as SaveSnapshot;
+  }
+
+  getSaveState(saveId: string, playerId: string): EngineState | undefined {
+    const row = this.raw.prepare(`
+      SELECT player_id, snapshot_json, engine_state_json
+      FROM saves WHERE save_id = ? AND player_id = ?
+    `).get(saveId, playerId) as SaveRow | undefined;
+    return row?.engine_state_json === null || row?.engine_state_json === undefined
+      ? undefined
+      : JSON.parse(row.engine_state_json) as EngineState;
   }
 
   loadSave(runId: string, state: EngineState, snapshot: SaveSnapshot): void {
@@ -417,7 +785,11 @@ export class GameDatabase {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
 
-      this.raw.prepare("UPDATE decisions SET status = 'resolved' WHERE run_id = ? AND status = 'open'")
+      this.raw.prepare(`
+        UPDATE decisions
+        SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
+        WHERE run_id = ? AND status = 'open'
+      `)
         .run(runId);
       const proposalRows = this.raw.prepare("SELECT proposal_id, result_json FROM proposals WHERE run_id = ?")
         .all(runId) as ProposalResultRow[];
@@ -455,7 +827,7 @@ export class GameDatabase {
       for (const memory of state.memories) {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
-      this.createSave(snapshot, playerId);
+      this.createSave(snapshot, playerId, state);
     });
     transaction();
   }
