@@ -21,10 +21,12 @@ import {
   BUILT_IN_WORLD_CONFIG,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
+  advance,
   apply,
   canonicalJson,
   issueDecision,
   nextEventChainHash,
+  runtimeWithPlanCompleteReset,
   utf8Bytes,
   withStateHash,
   type CanonicalJsonValue,
@@ -255,12 +257,13 @@ function queueDramatic(
   actorId: string,
   reason: PendingDecision["reason"] = "perceived_event",
   notBeforeTick?: number,
+  sourceActorId?: string,
 ): PendingDecision {
   const base = storedState(app, runId);
   const seq = base.world.last_event_seq + 1;
   const eventId = "evt_" + String(seq).padStart(6, "0");
   const stateVersion = base.world.state_version + 1;
-  const speakerId = base.world.characters.find((character) =>
+  const speakerId = sourceActorId ?? base.world.characters.find((character) =>
     character.character_id !== actorId)?.character_id ?? actorId;
   const event: CommittedEvent = {
     event_id: eventId,
@@ -302,12 +305,45 @@ function queueDramatic(
     source_event_id: eventId,
     not_before_tick: notBeforeTick ?? base.world.sim_tick,
   };
+  const starterPending = base.pendingDecisions.find((pending) =>
+    pending.actor_id === actorId &&
+    pending.reason === "addressed" &&
+    pending.source_event_id !== null) ?? base.pendingDecisions.find((pending) =>
+    pending.actor_id === actorId &&
+    (pending.reason === "interrupted" ||
+      pending.reason === "perceived_event" ||
+      pending.reason === "thread_beat") &&
+    pending.source_event_id !== null);
+  const starterEvent = starterPending?.source_event_id === undefined
+    ? undefined
+    : base.events.find((committed) => committed.event_id === starterPending.source_event_id);
+  const runtime = reason !== "plan_complete" || starterPending?.source_event_id === null ||
+      starterPending?.source_event_id === undefined
+    ? base.runtime
+    : {
+        ...base.runtime,
+        planCompleteChains: {
+          ...(base.runtime.planCompleteChains ?? {}),
+          [actorId]: {
+            count: 0,
+            deadlineUsed: false,
+            lastResetEventSeq: starterEvent?.seq ?? 0,
+            starterEventId: starterPending.source_event_id,
+            threadResetCauseEventIds: [],
+          },
+        },
+        planCompleteSourceOwners: {
+          ...(base.runtime.planCompleteSourceOwners ?? {}),
+          [eventId]: starterPending.source_event_id,
+        },
+      };
   const queued = withStateHash({
     ...base,
     world: { ...base.world, state_version: stateVersion, last_event_seq: seq },
     events: [...base.events, event],
     eventChainHead: nextEventChainHash(base.eventChainHead, event as unknown as CanonicalJsonValue),
     pendingDecisions: [...base.pendingDecisions, trigger],
+    runtime,
   });
   app.gameDatabase.commitState(
     runId,
@@ -555,9 +591,9 @@ describe("Milestone 3 HTTP API", () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client, "wld_m6_priority");
     const perceived = queueDramatic(app, runId, "chr_xiaoqing", "perceived_event");
-    const complete = queueDramatic(app, runId, "chr_xiaoqing", "plan_complete");
     const addressed = queueDramatic(app, runId, "chr_xiaoqing", "addressed");
     queueDramatic(app, runId, "chr_xiaoqing", "addressed");
+    const complete = queueDramatic(app, runId, "chr_xiaoqing", "plan_complete");
 
     const versionBeforeLease = storedState(app, runId).world.state_version;
     const context = await decision(client, runId, epoch, "chr_xiaoqing");
@@ -1574,6 +1610,354 @@ describe("Milestone 3 HTTP API", () => {
     expect(storedState(app, planImport.body.run_id).pendingDecisions).toEqual(planQueue);
   });
 
+  it("preserves a later addressed source when a leased earlier source commits before portable import", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_three_person_portable_queue");
+    const actorId = "chr_azhe";
+    const first = queueDramatic(
+      app,
+      runId,
+      actorId,
+      "addressed",
+      undefined,
+      "chr_xiaoqing",
+    );
+    const leased = await decision(client, runId, epoch, actorId);
+    expect(leased.trigger).toEqual({
+      reason: "addressed",
+      source_event_id: first.source_event_id,
+    });
+    const second = queueDramatic(
+      app,
+      runId,
+      actorId,
+      "addressed",
+      undefined,
+      "chr_wenwen",
+    );
+    const committed = await submit(
+      client,
+      runId,
+      epoch,
+      leased,
+      proposal(leased, "prp_threeperson01", waitOutput(1)),
+    );
+    expect(committed.response.status).toBe(200);
+    const livePending = storedState(app, runId).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "addressed");
+    expect(livePending).toEqual([second]);
+
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "three-person addressed interleaving" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(storedState(app, runId).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "addressed")).toEqual([second]);
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    const importedClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    expect(importedClaim.response.status).toBe(200);
+    expect(storedState(app, imported.body.run_id).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "addressed")).toEqual([second]);
+
+    const liveNext = await client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+      epoch,
+    );
+    const importedNext = await client.post<DecisionContext>(
+      "/v1/runs/" + imported.body.run_id + "/decisions",
+      { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+      importedClaim.body.run_lock_epoch,
+    );
+    expect(liveNext.response.status).toBe(201);
+    expect(importedNext.response.status).toBe(201);
+    expect(liveNext.body.trigger).toEqual({
+      reason: "addressed",
+      source_event_id: second.source_event_id,
+    });
+    expect(importedNext.body.trigger).toEqual(liveNext.body.trigger);
+  });
+
+  it("does not invent plan_complete slots when importing an rs_core.1 idle-only speaker", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_legacy_idle_without_starter");
+    const base = storedState(app, runId);
+    expect(base.events).toEqual([]);
+    const speakerId = "chr_xiaoqing";
+    const targetId = "chr_azhe";
+    const speaker = base.world.characters.find((character) =>
+      character.character_id === speakerId);
+    if (speaker === undefined) throw new Error("Missing legacy idle speaker.");
+    const started: CommittedEvent = {
+      event_id: "evt_000001",
+      run_id: runId,
+      seq: 1,
+      state_version: base.world.state_version + 1,
+      tick: base.world.sim_tick,
+      type: "action_started",
+      actor_id: speakerId,
+      payload: {
+        action_type: "talk_to",
+        target_id: targetId,
+        end_tick: base.world.sim_tick + 1,
+        path: [speaker.position],
+        reserved_object_ids: [],
+      },
+      source: "model",
+      decision_id: "dec_legacyidle01",
+      proposal_id: "prp_legacyidle01",
+      cause_event_ids: [],
+      perceived_by: [speakerId, targetId],
+      log_text: "小晴從舊版 idle 決策開始說話。",
+    };
+    const utterance: CommittedEvent = {
+      event_id: "evt_000002",
+      run_id: runId,
+      seq: 2,
+      state_version: base.world.state_version + 1,
+      tick: base.world.sim_tick,
+      type: "utterance",
+      actor_id: speakerId,
+      payload: {
+        conversation_id: "cnv_legacyidle01",
+        addressee_ids: [targetId],
+        text: "這是舊版 idle 產生的話。",
+        tone: "neutral",
+        shared_fact_id: null,
+      },
+      source: "model",
+      decision_id: started.decision_id,
+      proposal_id: started.proposal_id,
+      cause_event_ids: [started.event_id],
+      perceived_by: [speakerId, targetId],
+      log_text: "小晴說了一句話。",
+    };
+    const completionTick = base.world.sim_tick + 1;
+    const completed: CommittedEvent = {
+      event_id: "evt_000003",
+      run_id: runId,
+      seq: 3,
+      state_version: base.world.state_version + 2,
+      tick: completionTick,
+      type: "action_completed",
+      actor_id: speakerId,
+      payload: {
+        payload_version: "action_completed.m6e.v1",
+        action_type: "talk_to",
+        target_id: targetId,
+        plan_completed: true,
+      },
+      source: "model",
+      decision_id: started.decision_id,
+      proposal_id: started.proposal_id,
+      cause_event_ids: [started.event_id],
+      perceived_by: [speakerId, targetId],
+      log_text: "小晴說完了。",
+    };
+    const events = [started, utterance, completed];
+    let eventChainHead = EMPTY_EVENT_CHAIN_HASH;
+    for (const committedEvent of events) {
+      eventChainHead = nextEventChainHash(
+        eventChainHead,
+        committedEvent as unknown as CanonicalJsonValue,
+      );
+    }
+    const legacy = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        sim_tick: completionTick + 8,
+        state_version: completed.state_version,
+        last_event_seq: completed.seq,
+      },
+      events,
+      eventChainHead,
+      pendingDecisions: [],
+      runtime: {
+        ...base.runtime,
+        decisions: {},
+        inFlight: {},
+        awaitingReply: {},
+      },
+    });
+    app.gameDatabase.commitState(runId, legacy, base.events.length, base.memories.length);
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "rs_core.1 idle-only speaker" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    exported.body.versions.ruleset_version = "rs_core.1";
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    const importedClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    expect(importedClaim.response.status).toBe(200);
+    const importedState = storedState(app, imported.body.run_id);
+    expect(importedState.runtime.planCompleteChains?.[speakerId]).toBeUndefined();
+    expect(importedState.pendingDecisions.some((pending) =>
+      pending.actor_id === speakerId && pending.reason === "plan_complete")).toBe(false);
+    const noLease = await client.post<DecisionContext>(
+      "/v1/runs/" + imported.body.run_id + "/decisions",
+      { schema_version: "cog.v1", actor_id: speakerId, kind: "character_action" },
+      importedClaim.body.run_lock_epoch,
+    );
+    expect(noLease.response.status).toBe(204);
+  });
+
+  it("replays env_power_flicker as a reset and pending perception on load and portable import", async () => {
+    const { app, client } = await startServer();
+    const actorId = "chr_xiaoqing";
+    const { runId, epoch } = await createRun(client, "wld_power_flicker_restore");
+
+    const finishUntilPlanComplete = async (): Promise<void> => {
+      for (let tick = 0; tick < 30; tick += 1) {
+        const progressed = await client.post(
+          "/v1/runs/" + runId + "/advance",
+          { schema_version: "cog.v1", max_ticks: 1 },
+          epoch,
+        );
+        expect(progressed.response.status).toBe(200);
+        if (storedState(app, runId).pendingDecisions.some((pending) =>
+          pending.actor_id === actorId && pending.reason === "plan_complete")) return;
+      }
+      throw new Error("Expected the next plan_complete continuation.");
+    };
+
+    const starter = await decision(client, runId, epoch, actorId);
+    expect((await submit(
+      client,
+      runId,
+      epoch,
+      starter,
+      proposal(starter, "prp_flickerstarter", { ...waitOutput(1), intent: "處理停電前的安排" }),
+    )).response.status).toBe(200);
+    await finishUntilPlanComplete();
+
+    const first = await decision(client, runId, epoch, actorId);
+    expect(first.trigger.reason).toBe("plan_complete");
+    expect((await submit(
+      client,
+      runId,
+      epoch,
+      first,
+      proposal(first, "prp_flickerfirst01", { ...waitOutput(1), intent: "再處理一步" }),
+    )).response.status).toBe(200);
+    await finishUntilPlanComplete();
+
+    const second = await decision(client, runId, epoch, actorId);
+    expect(second.trigger.reason).toBe("plan_complete");
+    expect((await submit(
+      client,
+      runId,
+      epoch,
+      second,
+      proposal(second, "prp_flickersecond1", { ...waitOutput(1), intent: "最後一步" }),
+    )).response.status).toBe(200);
+    const capped = storedState(app, runId);
+    expect(capped.runtime.planCompleteChains?.[actorId]?.count).toBe(2);
+
+    const seq = capped.world.last_event_seq + 1;
+    const flicker: CommittedEvent = {
+      event_id: "evt_" + String(seq).padStart(6, "0"),
+      run_id: runId,
+      seq,
+      state_version: capped.world.state_version + 1,
+      tick: capped.world.sim_tick,
+      type: "environment_event",
+      actor_id: null,
+      payload: { kind: "env_power_flicker", template_id: "env_power_flicker" },
+      source: "director",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: [actorId],
+      log_text: "燈光忽然閃爍。",
+    };
+    const perception: PendingDecision = {
+      actor_id: actorId,
+      reason: "perceived_event",
+      source_event_id: flicker.event_id,
+      not_before_tick: flicker.tick,
+    };
+    const withFlicker: EngineState = {
+      ...capped,
+      world: {
+        ...capped.world,
+        state_version: flicker.state_version,
+        last_event_seq: flicker.seq,
+      },
+      events: [...capped.events, flicker],
+      eventChainHead: nextEventChainHash(
+        capped.eventChainHead,
+        flicker as unknown as CanonicalJsonValue,
+      ),
+      pendingDecisions: [...capped.pendingDecisions, perception],
+    };
+    const reset = withStateHash({
+      ...withFlicker,
+      runtime: runtimeWithPlanCompleteReset(withFlicker, perception),
+    });
+    expect(reset.runtime.planCompleteChains?.[actorId]).toMatchObject({
+      count: 0,
+      deadlineUsed: false,
+      starterEventId: flicker.event_id,
+    });
+    app.gameDatabase.commitState(
+      runId,
+      reset,
+      capped.events.length,
+      capped.memories.length,
+    );
+
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "power flicker reset" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const loadedState = storedState(app, runId);
+    expect(loadedState.runtime.planCompleteChains?.[actorId]).toMatchObject({
+      count: 0,
+      starterEventId: flicker.event_id,
+    });
+    expect(loadedState.pendingDecisions).toContainEqual(perception);
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    const importedState = storedState(app, imported.body.run_id);
+    expect(importedState.runtime.planCompleteChains?.[actorId]).toMatchObject({
+      count: 0,
+      starterEventId: flicker.event_id,
+    });
+    expect(importedState.pendingDecisions).toContainEqual(perception);
+  });
+
   it("caps plan_complete after two committed model actions across load and portable import", async () => {
     const { app, client } = await startServer();
     const actorId = "chr_xiaoqing";
@@ -1626,6 +2010,10 @@ describe("Milestone 3 HTTP API", () => {
     const expectedPending = beforeSave.pendingDecisions.find((pending) =>
       pending.actor_id === actorId && pending.reason === "plan_complete");
     expect(expectedPending).toBeDefined();
+    const expectedCompletion = beforeSave.events.find((event) =>
+      event.event_id === expectedPending?.source_event_id);
+    expect(expectedCompletion?.type).toBe("action_completed");
+    expect(expectedPending?.not_before_tick).toBe(expectedCompletion?.tick);
 
     const saved = await client.post<{ save_id: string }>(
       "/v1/runs/" + created.runId + "/saves",
@@ -2086,10 +2474,50 @@ describe("Milestone 3 HTTP API", () => {
   it("restores a reply wait across restart, protects it through its deadline, then resumes rules", async () => {
     const firstServer = await startServer();
     const { runId, epoch } = await createRun(firstServer.client, "wld_m6_restart_reply_wait");
-    const speakerId = "chr_azhe";
-    const cause = queueDramatic(firstServer.app, runId, speakerId);
-    if (cause.source_event_id === null) throw new Error("Expected a committed reply-wait cause.");
-    const causeEventId = cause.source_event_id;
+    const positioned = await firstServer.client.post(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 2 },
+      epoch,
+    );
+    expect(positioned.response.status).toBe(200);
+    const speakerId = "chr_xiaoqing";
+    const starter = queueDramatic(firstServer.app, runId, speakerId);
+    const triggered = storedState(firstServer.app, runId);
+    const issued = issueDecision(triggered, {
+      actorId: speakerId,
+      decisionId: "dec_replywait001",
+      turnId: 1,
+      leaseExpiresAt: "2030-01-01T00:00:00Z",
+      trigger: starter,
+    });
+    const started = apply(
+      issued.newState,
+      proposal(issued.context, "prp_replywaitstart", {
+        ...waitOutput(0),
+        action_type: "talk_to",
+        target_id: "chr_azhe",
+        utterance: "你等一下會回答嗎？",
+        tone: "warm",
+        intent: "等待回答",
+      }),
+      new SeededRng("restart-reply-wait-start"),
+    );
+    expect(started.ok, JSON.stringify(started.ok ? null : started.error)).toBe(true);
+    if (!started.ok) return;
+    const completed = advance(
+      started.newState,
+      30,
+      new SeededRng(started.newState.world.rng_state),
+      { stopWhen: (state) => state.runtime.awaitingReply?.[speakerId] !== undefined },
+    ).newState;
+    const causeEventId = completed.runtime.awaitingReply?.[speakerId]?.sourceEventId;
+    if (causeEventId === undefined) throw new Error("Expected a committed reply-wait completion.");
+    firstServer.app.gameDatabase.commitState(
+      runId,
+      completed,
+      triggered.events.length,
+      triggered.memories.length,
+    );
     const base = storedState(firstServer.app, runId);
     const untilTick = base.world.sim_tick + 3;
     const waiting = withStateHash({

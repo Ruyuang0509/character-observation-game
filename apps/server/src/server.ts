@@ -48,6 +48,7 @@ import {
   entityVersion,
   isDecisionStale,
   isDramaticPendingDecision,
+  isPerceivedEventStarter,
   linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
@@ -634,7 +635,9 @@ function storedDecisionHasCause(state: EngineState, decision: StoredDecision): b
     source_event_id: decision.context.trigger.source_event_id,
     not_before_tick: decision.issuedTick,
   };
-  return isDramaticPendingDecision(trigger) && hasCommittedSource(state, trigger);
+  return isDramaticPendingDecision(trigger) &&
+    hasCommittedSource(state, trigger) &&
+    planCompletePendingAllowed(state, trigger);
 }
 
 /** Put an invalidated lease's trigger back before removing its runtime record. */
@@ -996,7 +999,9 @@ function rebuiltPendingFromEvents(
   };
   const add = (pending: PendingDecision): void => {
     const existing = queue.find((entry) =>
-      entry.actor_id === pending.actor_id && entry.reason === pending.reason);
+      entry.actor_id === pending.actor_id &&
+      entry.reason === pending.reason &&
+      entry.source_event_id === pending.source_event_id);
     const actorBusy = busy.get(pending.actor_id);
     const deferred = actorBusy?.interruptible === false
       ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actorBusy.endTick) }
@@ -1074,8 +1079,7 @@ function rebuiltPendingFromEvents(
           actor_id: event.actor_id,
           reason: "plan_complete",
           source_event_id: event.event_id,
-          not_before_tick: event.tick +
-            (planReplay.deferredContinuationEventIds.has(event.event_id) ? 1 : 0),
+          not_before_tick: event.tick,
         });
       }
     }
@@ -1105,30 +1109,21 @@ function rebuiltPendingFromEvents(
       }
     }
 
-    if (event.type === "item_transferred") {
-      for (const actorId of event.perceived_by) {
-        if (actorId !== event.actor_id) {
-          add({
-            actor_id: actorId,
-            reason: "perceived_event",
-            source_event_id: event.event_id,
-            not_before_tick: event.tick,
-          });
-        }
-      }
-    }
-
-    if (event.type === "environment_event" && event.source === "director" &&
-        event.payload["kind"] === "env_package_arrives") {
-      [...event.perceived_by]
-        .sort((left, right) => left.localeCompare(right))
-        .forEach((actorId, witnessIndex) => add({
+    const perceivedActors = [...event.perceived_by]
+      .filter((actorId) => isPerceivedEventStarter(event, actorId))
+      .sort((left, right) => left.localeCompare(right));
+    perceivedActors.forEach((actorId, witnessIndex) => {
+      add({
           actor_id: actorId,
           reason: "perceived_event",
           source_event_id: event.event_id,
-          not_before_tick: event.tick + witnessIndex,
-        }));
-    }
+          not_before_tick: event.tick +
+            (event.type === "environment_event" &&
+              event.payload["kind"] === "env_package_arrives"
+              ? witnessIndex
+              : 0),
+        });
+    });
 
     if (event.type === "thread_opened" || event.type === "thread_progressed") {
       const threadId = event.payload["thread_id"];
@@ -1224,6 +1219,7 @@ function stateFromSnapshot(
       // Private saves persist the cache, but both same-run load and portable
       // import deliberately verify it from committed action causes in order.
       planCompleteChains: planReplay.state,
+      planCompleteSourceOwners: planReplay.sourceOwnerByEventId,
       awaitingReply: replyWaits.awaitingReply,
     },
   };
@@ -1690,6 +1686,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
+        });
+      }
+      if (!storedDecisionHasCause(run.state, decision)) {
+        throw new AppError("DECISION_EXPIRED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
       if (

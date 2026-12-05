@@ -1,5 +1,6 @@
 import type { CommittedEvent, PendingDecision } from "@cog/contracts";
 
+import { isPerceivedEventStarter } from "./perception.js";
 import type {
   EngineRuntime,
   EngineState,
@@ -13,6 +14,8 @@ const EMPTY_ENTRY: PlanCompleteChainEntry = {
   count: 0,
   deadlineUsed: false,
   lastResetEventSeq: 0,
+  starterEventId: null,
+  threadResetCauseEventIds: [],
 };
 
 type ThreadParticipants = readonly {
@@ -24,8 +27,8 @@ export interface PlanCompleteChainReplay {
   readonly state: PlanCompleteChainState;
   /** Completion events that still had a continuation slot at commit time. */
   readonly continuationAllowedEventIds: ReadonlySet<string>;
-  /** Continued chains wait one minute before their final available lease. */
-  readonly deferredContinuationEventIds: ReadonlySet<string>;
+  /** Completion event -> starter event, used to supersede work from an older chain. */
+  readonly sourceOwnerByEventId: Readonly<Record<string, string>>;
 }
 
 function normalizedEntry(entry: PlanCompleteChainEntry | undefined): PlanCompleteChainEntry {
@@ -38,6 +41,10 @@ function normalizedEntry(entry: PlanCompleteChainEntry | undefined): PlanComplet
     lastResetEventSeq: Number.isSafeInteger(entry.lastResetEventSeq) && entry.lastResetEventSeq > 0
       ? entry.lastResetEventSeq
       : 0,
+    starterEventId: typeof entry.starterEventId === "string" ? entry.starterEventId : null,
+    threadResetCauseEventIds: Array.isArray(entry.threadResetCauseEventIds)
+      ? [...new Set(entry.threadResetCauseEventIds.filter((eventId) => typeof eventId === "string"))]
+      : [],
   };
 }
 
@@ -53,7 +60,9 @@ export function planCompleteSlotAvailable(
   actorId: string,
 ): boolean {
   const chain = planCompleteChainFor(state, actorId);
-  return chain.count < PLAN_COMPLETE_CHAIN_LIMIT && !chain.deadlineUsed;
+  return chain.starterEventId !== null &&
+    chain.count < PLAN_COMPLETE_CHAIN_LIMIT &&
+    !chain.deadlineUsed;
 }
 
 export function isReplyDeadlineSource(event: CommittedEvent | undefined): boolean {
@@ -67,65 +76,148 @@ export function planCompletePendingAllowed(
   state: Pick<EngineState, "runtime">,
   pending: PendingDecision,
 ): boolean {
-  return pending.reason !== "plan_complete" || planCompleteSlotAvailable(state, pending.actor_id);
+  if (pending.reason !== "plan_complete") return true;
+  if (!planCompleteSlotAvailable(state, pending.actor_id) || pending.source_event_id === null) {
+    return false;
+  }
+  const chain = planCompleteChainFor(state, pending.actor_id);
+  return state.runtime.planCompleteSourceOwners?.[pending.source_event_id] === chain.starterEventId;
+}
+
+/** Records which starter owns a completion before its continuation is queued or leased. */
+export function runtimeWithPlanCompleteSourceOwner(
+  state: Pick<EngineState, "runtime">,
+  actorId: string,
+  sourceEventId: string,
+): EngineRuntime {
+  const chain = planCompleteChainFor(state, actorId);
+  if (chain.starterEventId === null) return state.runtime;
+  return {
+    ...state.runtime,
+    planCompleteSourceOwners: {
+      ...(state.runtime.planCompleteSourceOwners ?? {}),
+      [sourceEventId]: chain.starterEventId,
+    },
+  };
 }
 
 function eventMap(events: readonly CommittedEvent[]): ReadonlyMap<string, CommittedEvent> {
   return new Map(events.map((event) => [event.event_id, event]));
 }
 
-function resetEventForPending(
+function isThreadEvent(event: CommittedEvent): boolean {
+  return event.type === "thread_opened" || event.type === "thread_progressed";
+}
+
+function externalThreadCause(
   events: ReadonlyMap<string, CommittedEvent>,
-  pending: PendingDecision,
+  threadEvent: CommittedEvent,
 ): CommittedEvent | undefined {
+  const visited = new Set<string>();
+  const candidates: CommittedEvent[] = [];
+  const visit = (event: CommittedEvent): void => {
+    if (visited.has(event.event_id)) return;
+    visited.add(event.event_id);
+    for (const causeId of event.cause_event_ids) {
+      const cause = events.get(causeId);
+      if (cause === undefined) continue;
+      if (isThreadEvent(cause)) visit(cause);
+      else candidates.push(cause);
+    }
+  };
+  visit(threadEvent);
+  return candidates.sort((left, right) => right.seq - left.seq)[0];
+}
+
+interface ResetCause {
+  readonly event: CommittedEvent;
+  readonly fromThread: boolean;
+}
+
+function resetCauseForPending(
+  events: ReadonlyMap<string, CommittedEvent>,
+  threadParticipants: ThreadParticipants,
+  pending: PendingDecision,
+): ResetCause | undefined {
   if (pending.source_event_id === null) return undefined;
   const source = events.get(pending.source_event_id);
   if (source === undefined) return undefined;
-  if (pending.reason === "addressed" ||
-      pending.reason === "interrupted" ||
-      pending.reason === "perceived_event") return source;
-  if (pending.reason !== "thread_beat") return undefined;
-
-  // A thread event resets a chain only when a new external committed event
-  // caused that beat. Repeated thread updates from the same cause reset once.
-  return source.cause_event_ids
-    .map((eventId) => events.get(eventId))
-    .filter((event): event is CommittedEvent => event !== undefined)
-    .sort((left, right) => right.seq - left.seq)[0];
+  if (pending.reason === "addressed") {
+    const addressees = source.payload["addressee_ids"];
+    return source.type === "utterance" &&
+      Array.isArray(addressees) &&
+      addressees.includes(pending.actor_id)
+      ? { event: source, fromThread: false }
+      : undefined;
+  }
+  if (pending.reason === "interrupted") {
+    return source.type === "action_interrupted" && source.actor_id === pending.actor_id
+      ? { event: source, fromThread: false }
+      : undefined;
+  }
+  if (pending.reason === "perceived_event") {
+    return isPerceivedEventStarter(source, pending.actor_id)
+      ? { event: source, fromThread: false }
+      : undefined;
+  }
+  if (pending.reason !== "thread_beat" || !isThreadEvent(source)) return undefined;
+  const threadId = source.payload["thread_id"];
+  const thread = typeof threadId === "string"
+    ? threadParticipants.find((entry) => entry.thread_id === threadId)
+    : undefined;
+  if (thread?.participant_ids.includes(pending.actor_id) !== true) return undefined;
+  const external = externalThreadCause(events, source);
+  return external === undefined ? undefined : { event: external, fromThread: true };
 }
 
 function resetChainsForPending(
   chains: PlanCompleteChainState,
   events: ReadonlyMap<string, CommittedEvent>,
+  threadParticipants: ThreadParticipants,
   pending: PendingDecision,
 ): PlanCompleteChainState {
-  const resetEvent = resetEventForPending(events, pending);
-  if (resetEvent === undefined) return chains;
+  const cause = resetCauseForPending(events, threadParticipants, pending);
+  if (cause === undefined) return chains;
   const current = normalizedEntry(chains[pending.actor_id]);
-  if (resetEvent.seq <= current.lastResetEventSeq) return chains;
+  if (cause.fromThread) {
+    if (current.threadResetCauseEventIds.includes(cause.event.event_id)) return chains;
+  } else if (cause.event.seq <= current.lastResetEventSeq) {
+    return chains;
+  }
   return {
     ...chains,
     [pending.actor_id]: {
       count: 0,
       deadlineUsed: false,
-      lastResetEventSeq: resetEvent.seq,
+      lastResetEventSeq: Math.max(current.lastResetEventSeq, cause.event.seq),
+      starterEventId: cause.event.event_id,
+      threadResetCauseEventIds: cause.fromThread
+        ? [...current.threadResetCauseEventIds, cause.event.event_id]
+        : current.threadResetCauseEventIds,
     },
   };
 }
 
-/** Applies an idempotent external-cause reset while retaining the rest of runtime. */
+/** Applies an idempotent qualifying-starter reset while retaining the rest of runtime. */
 export function runtimeWithPlanCompleteReset(
-  state: Pick<EngineState, "runtime" | "events">,
+  state: Pick<EngineState, "runtime" | "events" | "world">,
   pending: PendingDecision,
 ): EngineRuntime {
   const chains = resetChainsForPending(
     state.runtime.planCompleteChains ?? {},
     eventMap(state.events),
+    state.world.threads,
     pending,
   );
-  return chains === state.runtime.planCompleteChains
-    ? state.runtime
-    : { ...state.runtime, planCompleteChains: chains };
+  if (chains === state.runtime.planCompleteChains) return state.runtime;
+  const runtime: EngineRuntime = { ...state.runtime, planCompleteChains: chains };
+  const decisions = Object.fromEntries(Object.entries(runtime.decisions).filter(([, decision]) =>
+    decision.actorId !== pending.actor_id ||
+    decision.trigger.reason !== "plan_complete" ||
+    planCompletePendingAllowed({ runtime }, decision.trigger)));
+  return Object.keys(decisions).length === Object.keys(runtime.decisions).length
+    ? runtime
+    : { ...runtime, decisions };
 }
 
 /** Counts only a successfully committed model action, never a lease or fallback. */
@@ -134,7 +226,9 @@ export function runtimeWithCommittedPlanComplete(
   trigger: PendingDecision,
   source: CommittedEvent["source"],
 ): EngineRuntime {
-  if (source !== "model" || trigger.reason !== "plan_complete") return state.runtime;
+  if (source !== "model" ||
+      trigger.reason !== "plan_complete" ||
+      !planCompletePendingAllowed(state, trigger)) return state.runtime;
   const current = planCompleteChainFor(state, trigger.actor_id);
   const triggerEvent = trigger.source_event_id === null
     ? undefined
@@ -199,14 +293,14 @@ function inferredTrigger(
   if (source.type === "action_interrupted" && source.actor_id === actorId) {
     return pendingForSource(source, actorId, "interrupted");
   }
-  if (source.type === "thread_opened" || source.type === "thread_progressed") {
+  if (isThreadEvent(source)) {
     const threadId = source.payload["thread_id"];
     const thread = threadParticipants.find((entry) => entry.thread_id === threadId);
     if (thread?.participant_ids.includes(actorId) === true) {
       return pendingForSource(source, actorId, "thread_beat");
     }
   }
-  if (source.perceived_by.some((candidate) => candidate === actorId) && source.actor_id !== actorId) {
+  if (isPerceivedEventStarter(source, actorId)) {
     return pendingForSource(source, actorId, "perceived_event");
   }
   return undefined;
@@ -224,19 +318,23 @@ export function replayPlanCompleteChains(
   const byId = eventMap(events);
   const replacedInterruptions = replacementInterruptions(events);
   const continuationAllowedEventIds = new Set<string>();
-  const deferredContinuationEventIds = new Set<string>();
+  const sourceOwnerByEventId: Record<string, string> = {};
   let chains: PlanCompleteChainState = {};
 
   const reset = (pending: PendingDecision): void => {
-    chains = resetChainsForPending(chains, byId, pending);
+    chains = resetChainsForPending(chains, byId, threadParticipants, pending);
   };
   const countPlanComplete = (actorId: string, source: CommittedEvent): void => {
     const current = normalizedEntry(chains[actorId]);
+    if (current.starterEventId === null ||
+        sourceOwnerByEventId[source.event_id] !== current.starterEventId ||
+        current.count >= PLAN_COMPLETE_CHAIN_LIMIT ||
+        current.deadlineUsed) return;
     chains = {
       ...chains,
       [actorId]: {
         ...current,
-        count: Math.min(PLAN_COMPLETE_CHAIN_LIMIT, current.count + 1),
+        count: current.count + 1,
         deadlineUsed: current.deadlineUsed || isReplyDeadlineSource(source),
       },
     };
@@ -252,18 +350,12 @@ export function replayPlanCompleteChains(
         !replacedInterruptions.has(event.event_id)) {
       reset(pendingForSource(event, event.actor_id, "interrupted"));
     }
-    if (event.type === "item_transferred") {
-      for (const actorId of event.perceived_by) {
-        if (actorId !== event.actor_id) reset(pendingForSource(event, actorId, "perceived_event"));
-      }
-    }
-    if (event.type === "environment_event" && event.source === "director" &&
-        event.payload["kind"] === "env_package_arrives") {
-      for (const actorId of event.perceived_by) {
+    for (const actorId of event.perceived_by) {
+      if (isPerceivedEventStarter(event, actorId)) {
         reset(pendingForSource(event, actorId, "perceived_event"));
       }
     }
-    if (event.type === "thread_opened" || event.type === "thread_progressed") {
+    if (isThreadEvent(event)) {
       const threadId = event.payload["thread_id"];
       const thread = threadParticipants.find((entry) => entry.thread_id === threadId);
       for (const actorId of thread?.participant_ids ?? []) {
@@ -294,14 +386,19 @@ export function replayPlanCompleteChains(
 
     if (event.type === "action_completed" && event.actor_id !== null) {
       const chain = normalizedEntry(chains[event.actor_id]);
-      if (chain.count < PLAN_COMPLETE_CHAIN_LIMIT && !chain.deadlineUsed) {
+      const canContinue = chain.starterEventId !== null &&
+        chain.count < PLAN_COMPLETE_CHAIN_LIMIT &&
+        !chain.deadlineUsed;
+      const suppliesPlanComplete = event.payload["plan_completed"] === true ||
+        isReplyDeadlineSource(event);
+      if (canContinue && suppliesPlanComplete && chain.starterEventId !== null) {
         continuationAllowedEventIds.add(event.event_id);
-        if (chain.count > 0) deferredContinuationEventIds.add(event.event_id);
+        sourceOwnerByEventId[event.event_id] = chain.starterEventId;
       }
     }
   }
 
-  return { state: chains, continuationAllowedEventIds, deferredContinuationEventIds };
+  return { state: chains, continuationAllowedEventIds, sourceOwnerByEventId };
 }
 
 export function rebuildPlanCompleteChains(

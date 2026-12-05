@@ -16,6 +16,7 @@ import {
   staticGridFor,
 } from "./movement.js";
 import { pathToRange, type GridMap } from "./pathfinding.js";
+import { planCompletePendingAllowed } from "./plan-chain.js";
 import {
   characterById,
   entityVersion,
@@ -175,6 +176,7 @@ export function validateProposal(state: EngineState, input: unknown): Validation
   const decision = state.runtime.decisions[proposal.decision_id];
   if (decision === undefined) return failure("DECISION_NOT_FOUND");
   if (proposal.context_digest !== decision.contextDigest) return failure("CONTEXT_DIGEST_MISMATCH");
+  if (!planCompletePendingAllowed(state, decision.trigger)) return failure("STALE_CONTEXT");
   if (isDecisionStale(state, decision, proposal.output.action_type) &&
       !isSameTickObjectContention(state, decision, proposal)) return failure("STALE_CONTEXT");
   const actor = characterById(state, decision.actorId);

@@ -3,6 +3,7 @@ import type {
   CommittedEvent,
   CurrentAction,
   NeedEffects,
+  PendingDecision,
   Position,
   WorldState,
 } from "@cog/contracts";
@@ -30,7 +31,10 @@ import {
   tileReservationOwner,
 } from "./movement.js";
 import { findPath } from "./pathfinding.js";
-import { planCompleteChainFor, planCompleteSlotAvailable } from "./plan-chain.js";
+import {
+  planCompletePendingAllowed,
+  runtimeWithPlanCompleteSourceOwner,
+} from "./plan-chain.js";
 import {
   addPending,
   beginBatch,
@@ -646,7 +650,16 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   clearAction(draft, actorId);
   const spokeToSomeone = output.action_type === "talk_to" &&
     perceivedBy.some((id) => id !== actorId);
-  const continuationAvailable = planCompleteSlotAvailable(draft, actorId);
+  const continuation: PendingDecision = {
+    actor_id: actorId,
+    reason: "plan_complete",
+    source_event_id: completion.event_id,
+    not_before_tick: draft.world.sim_tick,
+  };
+  if (spokeToSomeone || hadIntent) {
+    draft.runtime = runtimeWithPlanCompleteSourceOwner(draft, actorId, completion.event_id);
+  }
+  const continuationAvailable = planCompletePendingAllowed(draft, continuation);
   if (spokeToSomeone && continuationAvailable) {
     // Finishing a line is not finishing the plan: the speaker now waits for the
     // answer instead of racing the addressee for the next line (spec 5.2).
@@ -654,16 +667,7 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   } else if (hadIntent) {
     replaceCharacter(draft, actorId, (entry) => ({ ...entry, short_term_intent: null }));
     if (continuationAvailable) {
-      addPending(draft, {
-        actor_id: actorId,
-        reason: "plan_complete",
-        source_event_id: completion.event_id,
-        // Pace the final available continuation by one minute. The pending
-        // cause still blocks routines, while a same-tick recursive lease is
-        // avoided after a chain is already under way.
-        not_before_tick: draft.world.sim_tick +
-          (planCompleteChainFor(draft, actorId).count > 0 ? 1 : 0),
-      });
+      addPending(draft, continuation);
     }
   }
   return completion;
@@ -1075,13 +1079,14 @@ export function advance(
         ) === true) {
           replaceCharacter(draft, character.character_id, (entry) => ({ ...entry, short_term_intent: null }));
         }
-        if (planCompleteSlotAvailable(draft, character.character_id)) {
-          addPending(draft, {
-            actor_id: character.character_id,
-            reason: "plan_complete",
-            source_event_id: awaiting.sourceEventId,
-            not_before_tick: draft.world.sim_tick,
-          });
+        const deadline: PendingDecision = {
+          actor_id: character.character_id,
+          reason: "plan_complete",
+          source_event_id: awaiting.sourceEventId,
+          not_before_tick: draft.world.sim_tick,
+        };
+        if (planCompletePendingAllowed(draft, deadline)) {
+          addPending(draft, deadline);
           continue;
         }
       }

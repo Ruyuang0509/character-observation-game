@@ -8,6 +8,7 @@ import type {
 } from "@cog/contracts";
 
 import { nextEventChainHash, type CanonicalJsonValue } from "./hash.js";
+import { eventImportance, isPerceivedEventStarter } from "./perception.js";
 import {
   planCompletePendingAllowed,
   runtimeWithPlanCompleteReset,
@@ -87,6 +88,8 @@ export function replaceCharacter(
 
 export function addPending(draft: MutableEngineState, pending: PendingDecision): void {
   draft.runtime = runtimeWithPlanCompleteReset(draft, pending);
+  draft.pendingDecisions = draft.pendingDecisions.filter((queued) =>
+    planCompletePendingAllowed(draft, queued));
   if (!planCompletePendingAllowed(draft, pending)) return;
   const priorities: Record<PendingDecision["reason"], number> = {
     addressed: 7,
@@ -132,14 +135,6 @@ export function deferActorPendingDecisions(
       : pending);
 }
 
-export function eventImportance(event: CommittedEvent): number {
-  if (event.type === "knowledge_gained" || event.type === "relationship_changed") return 8;
-  if (event.type === "item_transferred" || event.type === "action_interrupted") return 6;
-  if (event.type === "utterance") return event.payload["shared_fact_id"] === null ? 4 : 8;
-  if (event.type === "environment_event") return 6;
-  return 3;
-}
-
 export function writeMemoriesForEvent(
   draft: MutableEngineState,
   event: CommittedEvent,
@@ -175,9 +170,8 @@ export function writeMemoriesForEvent(
 }
 
 export function emitPerceivedTriggers(draft: MutableEngineState, event: CommittedEvent): void {
-  if (eventImportance(event) < 6) return;
   for (const characterId of event.perceived_by) {
-    if (characterId !== event.actor_id) {
+    if (isPerceivedEventStarter(event, characterId)) {
       addPending(draft, {
         actor_id: characterId,
         reason: "perceived_event",

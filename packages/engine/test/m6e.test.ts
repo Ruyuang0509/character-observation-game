@@ -415,6 +415,21 @@ describe("M6-E rules-only routine selection", () => {
       },
       runtime: {
         ...delivered.runtime,
+        planCompleteChains: {
+          ...(delivered.runtime.planCompleteChains ?? {}),
+          chr_xiaoqing: {
+            count: 0,
+            deadlineUsed: false,
+            lastResetEventSeq: delivered.events.find((event) =>
+              event.event_id === deliveryId)?.seq ?? 0,
+            starterEventId: deliveryId,
+            threadResetCauseEventIds: [],
+          },
+        },
+        planCompleteSourceOwners: {
+          ...(delivered.runtime.planCompleteSourceOwners ?? {}),
+          [deliveryId]: deliveryId,
+        },
         awaitingReply: urgent
           ? {}
           : {

@@ -6,6 +6,7 @@ import {
   apply,
   issueDecision,
   planCompleteChainFor,
+  planCompleteSlotAvailable,
   rebuildPlanCompleteChains,
   runtimeWithPlanCompleteReset,
   withStateHash,
@@ -14,6 +15,7 @@ import {
   type EngineState,
   type ModelOutput,
   type PendingDecision,
+  type PlanCompleteChainEntry,
   type WorldState,
 } from "../src/index.js";
 import { REPLY_WAIT_TICKS } from "../src/mutations.js";
@@ -127,6 +129,19 @@ function event(
   } as CommittedEvent;
 }
 
+function chainEntry(
+  overrides: Partial<PlanCompleteChainEntry> = {},
+): PlanCompleteChainEntry {
+  return {
+    count: 0,
+    deadlineUsed: false,
+    lastResetEventSeq: 0,
+    starterEventId: "evt_starter_fixture",
+    threadResetCauseEventIds: [],
+    ...overrides,
+  };
+}
+
 describe("plan_complete chain cap", () => {
   it("lets two continued model actions finish, then opens no third decision and resumes routines", () => {
     let state = beginChain();
@@ -140,7 +155,11 @@ describe("plan_complete chain cap", () => {
     );
     expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({ count: 1, deadlineUsed: false });
     state = finishAction(state, "chr_xiaoqing");
-    expect(pendingFor(state, "chr_xiaoqing", "plan_complete")).toBeDefined();
+    const secondContinuation = pendingFor(state, "chr_xiaoqing", "plan_complete");
+    const firstContinuationCompletion = state.events.find((entry) =>
+      entry.event_id === secondContinuation.source_event_id);
+    expect(firstContinuationCompletion?.type).toBe("action_completed");
+    expect(secondContinuation.not_before_tick).toBe(firstContinuationCompletion?.tick);
 
     state = commitPending(
       state,
@@ -226,6 +245,12 @@ describe("plan_complete chain cap", () => {
       pending.actor_id === "chr_xiaoqing" && pending.reason === "plan_complete")).toBe(false);
     expect(character(completed, "chr_xiaoqing").short_term_intent?.text).toBe("舊打算");
   });
+
+  it("requires a qualifying starter before any plan_complete slot exists", () => {
+    const state = kitchenState();
+    expect(planCompleteSlotAvailable(state, "chr_xiaoqing")).toBe(false);
+    expect(rebuildPlanCompleteChains(state.events, state.world.threads)).toEqual({});
+  });
 });
 
 describe("plan_complete resets", () => {
@@ -233,11 +258,27 @@ describe("plan_complete resets", () => {
     "resets %s once per committed source without changing another character",
     (reason) => {
       const base = kitchenState();
-      const source = event(base, 1, reason === "addressed"
-        ? "utterance"
-        : reason === "interrupted"
-          ? "action_interrupted"
-          : "environment_event");
+      const source = event(
+        base,
+        1,
+        reason === "addressed"
+          ? "utterance"
+          : reason === "interrupted"
+            ? "action_interrupted"
+            : "environment_event",
+        reason === "addressed"
+          ? {
+              actor_id: "chr_azhe",
+              payload: { addressee_ids: ["chr_xiaoqing"] },
+              perceived_by: ["chr_azhe", "chr_xiaoqing"],
+            }
+          : reason === "interrupted"
+            ? { actor_id: "chr_xiaoqing" }
+            : {
+                payload: { kind: "env_power_flicker" },
+                perceived_by: ["chr_xiaoqing"],
+              },
+      );
       const pending: PendingDecision = {
         actor_id: "chr_xiaoqing",
         reason,
@@ -250,8 +291,8 @@ describe("plan_complete resets", () => {
         runtime: {
           ...base.runtime,
           planCompleteChains: {
-            chr_xiaoqing: { count: 2, deadlineUsed: true, lastResetEventSeq: 0 },
-            chr_azhe: { count: 2, deadlineUsed: true, lastResetEventSeq: 0 },
+            chr_xiaoqing: chainEntry({ count: 2, deadlineUsed: true }),
+            chr_azhe: chainEntry({ count: 2, deadlineUsed: true }),
           },
         },
       };
@@ -260,12 +301,11 @@ describe("plan_complete resets", () => {
         count: 0,
         deadlineUsed: false,
         lastResetEventSeq: 1,
+        starterEventId: source.event_id,
+        threadResetCauseEventIds: [],
       });
-      expect(resetRuntime.planCompleteChains?.["chr_azhe"]).toEqual({
-        count: 2,
-        deadlineUsed: true,
-        lastResetEventSeq: 0,
-      });
+      expect(resetRuntime.planCompleteChains?.["chr_azhe"])
+        .toEqual(chainEntry({ count: 2, deadlineUsed: true }));
 
       const afterOneDecision: EngineState = {
         ...capped,
@@ -273,7 +313,11 @@ describe("plan_complete resets", () => {
           ...resetRuntime,
           planCompleteChains: {
             ...resetRuntime.planCompleteChains,
-            chr_xiaoqing: { count: 1, deadlineUsed: false, lastResetEventSeq: 1 },
+            chr_xiaoqing: chainEntry({
+              count: 1,
+              lastResetEventSeq: 1,
+              starterEventId: source.event_id,
+            }),
           },
         },
       };
@@ -282,7 +326,7 @@ describe("plan_complete resets", () => {
     },
   );
 
-  it("resets a thread beat once for its new external cause", () => {
+  it("resets only a matching thread participant once per resolved external cause", () => {
     const base = kitchenState();
     const external = event(base, 1, "environment_event");
     const thread = event(base, 2, "thread_progressed", {
@@ -298,10 +342,31 @@ describe("plan_complete resets", () => {
     const capped: EngineState = {
       ...base,
       events: [external, thread],
+      world: {
+        ...base.world,
+        threads: [{
+          thread_id: "thr_fixture",
+          kind: "environment",
+          title: "測試故事線",
+          participant_ids: ["chr_xiaoqing"],
+          status: "escalating",
+          opened_event_id: thread.event_id,
+          opened_tick: base.world.sim_tick,
+          deadline_tick: base.world.sim_tick + 60,
+          conditions: [{
+            condition_id: "cond_fixture",
+            type: "event_type_occurred",
+            params: { event_type: "environment_event" },
+          }],
+          beat_event_ids: [thread.event_id],
+          escalation_level: 1,
+        }],
+      },
       runtime: {
         ...base.runtime,
         planCompleteChains: {
-          chr_xiaoqing: { count: 2, deadlineUsed: true, lastResetEventSeq: 0 },
+          chr_xiaoqing: chainEntry({ count: 2, deadlineUsed: true }),
+          chr_azhe: chainEntry({ count: 2, deadlineUsed: true }),
         },
       },
     };
@@ -310,6 +375,8 @@ describe("plan_complete resets", () => {
       count: 0,
       deadlineUsed: false,
       lastResetEventSeq: 1,
+      starterEventId: external.event_id,
+      threadResetCauseEventIds: [external.event_id],
     });
 
     const counted: EngineState = {
@@ -317,12 +384,98 @@ describe("plan_complete resets", () => {
       runtime: {
         ...resetRuntime,
         planCompleteChains: {
-          chr_xiaoqing: { count: 1, deadlineUsed: false, lastResetEventSeq: 1 },
+          ...resetRuntime.planCompleteChains,
+          chr_xiaoqing: chainEntry({
+            count: 1,
+            lastResetEventSeq: 1,
+            starterEventId: external.event_id,
+            threadResetCauseEventIds: [external.event_id],
+          }),
         },
       },
     };
     expect(runtimeWithPlanCompleteReset(counted, pending).planCompleteChains?.["chr_xiaoqing"]?.count)
       .toBe(1);
+
+    const nonParticipant = runtimeWithPlanCompleteReset(counted, {
+      ...pending,
+      actor_id: "chr_azhe",
+    });
+    expect(nonParticipant.planCompleteChains?.["chr_azhe"])
+      .toEqual(chainEntry({ count: 2, deadlineUsed: true }));
+
+    const repeatedBeat = event(base, 3, "thread_progressed", {
+      payload: { thread_id: "thr_fixture", status: "escalating" },
+      cause_event_ids: [thread.event_id],
+    });
+    const repeatedState: EngineState = {
+      ...counted,
+      events: [...counted.events, repeatedBeat],
+    };
+    expect(runtimeWithPlanCompleteReset(repeatedState, {
+      ...pending,
+      source_event_id: repeatedBeat.event_id,
+    }).planCompleteChains?.["chr_xiaoqing"]?.count).toBe(1);
+  });
+
+  it("accepts a distinct first-seen thread cause even when its sequence is older", () => {
+    const base = kitchenState();
+    const laterCause = event(base, 10, "environment_event");
+    const earlierCause = event(base, 5, "environment_event");
+    const laterBeat = event(base, 11, "thread_progressed", {
+      payload: { thread_id: "thr_fixture", status: "escalating" },
+      cause_event_ids: [laterCause.event_id],
+    });
+    const earlierBeat = event(base, 12, "thread_progressed", {
+      payload: { thread_id: "thr_fixture", status: "escalating" },
+      cause_event_ids: [earlierCause.event_id],
+    });
+    const state: EngineState = {
+      ...base,
+      events: [earlierCause, laterCause, laterBeat, earlierBeat],
+      world: {
+        ...base.world,
+        threads: [{
+          thread_id: "thr_fixture",
+          kind: "environment",
+          title: "測試故事線",
+          participant_ids: ["chr_xiaoqing"],
+          status: "escalating",
+          opened_event_id: laterBeat.event_id,
+          opened_tick: base.world.sim_tick,
+          deadline_tick: base.world.sim_tick + 60,
+          conditions: [{
+            condition_id: "cond_fixture",
+            type: "event_type_occurred",
+            params: { event_type: "environment_event" },
+          }],
+          beat_event_ids: [laterBeat.event_id, earlierBeat.event_id],
+          escalation_level: 1,
+        }],
+      },
+      runtime: {
+        ...base.runtime,
+        planCompleteChains: {
+          chr_xiaoqing: chainEntry({
+            count: 1,
+            lastResetEventSeq: laterCause.seq,
+            starterEventId: laterCause.event_id,
+            threadResetCauseEventIds: [laterCause.event_id],
+          }),
+        },
+      },
+    };
+    const reset = runtimeWithPlanCompleteReset(state, {
+      actor_id: "chr_xiaoqing",
+      reason: "thread_beat",
+      source_event_id: earlierBeat.event_id,
+      not_before_tick: base.world.sim_tick,
+    });
+    expect(reset.planCompleteChains?.["chr_xiaoqing"]).toEqual(chainEntry({
+      lastResetEventSeq: laterCause.seq,
+      starterEventId: earlierCause.event_id,
+      threadResetCauseEventIds: [laterCause.event_id, earlierCause.event_id],
+    }));
   });
 });
 
@@ -397,6 +550,78 @@ describe("reply deadlines in a plan_complete chain", () => {
       pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toBe(true);
     expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({ count: 0, deadlineUsed: false });
   });
+
+  it("supersedes an already-issued deadline when a fresh reply arrives at tick 1089", () => {
+    const base = kitchenState();
+    const at1080 = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        sim_tick: 1080,
+        environment: { ...base.world.environment, next_director_tick: 10_000 },
+      },
+    });
+    const prepared = withCommittedDramaticTrigger(at1080, "chr_xiaoqing");
+    let state = finishAction(commitPending(
+      prepared.state,
+      "chr_xiaoqing",
+      outputFor("talk_to", {
+        target_id: "chr_azhe",
+        utterance: "你等一下會回答我嗎？",
+        intent: "等待回答",
+      }),
+      "perceived_event",
+    ), "chr_xiaoqing");
+    const wait = state.runtime.awaitingReply?.["chr_xiaoqing"];
+    expect(wait?.untilTick).toBe(1089);
+    if (wait === undefined) return;
+    state = advance(
+      state,
+      wait.untilTick - state.world.sim_tick,
+      new SeededRng(state.world.rng_state),
+    ).newState;
+    expect(state.world.sim_tick).toBe(1089);
+
+    const staleDeadline = issuePending(state, "chr_xiaoqing", "plan_complete");
+    state = commitPending(
+      staleDeadline.state,
+      "chr_azhe",
+      outputFor("talk_to", {
+        target_id: "chr_xiaoqing",
+        utterance: "會，我現在回答。",
+        intent: "",
+      }),
+      "addressed",
+    );
+    expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({
+      count: 0,
+      deadlineUsed: false,
+    });
+    expect(state.pendingDecisions.some((pending) =>
+      pending.actor_id === "chr_xiaoqing" && pending.reason === "plan_complete")).toBe(false);
+
+    const staleCommit = apply(
+      state,
+      proposal(
+        staleDeadline.context,
+        outputFor("wait", { wait_minutes: 1, intent: "不應提交的舊截止工作" }),
+      ),
+      new SeededRng("stale-deadline-at-1089"),
+    );
+    expect(staleCommit.ok).toBe(false);
+
+    state = finishAction(commitPending(
+      state,
+      "chr_xiaoqing",
+      outputFor("wait", { wait_minutes: 1, intent: "處理剛收到的回答" }),
+      "addressed",
+    ), "chr_xiaoqing");
+    expect(pendingFor(state, "chr_xiaoqing", "plan_complete")).toBeDefined();
+    expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({
+      count: 0,
+      deadlineUsed: false,
+    });
+  });
 });
 
 describe("plan_complete event rebuild", () => {
@@ -411,5 +636,37 @@ describe("plan_complete event rebuild", () => {
 
     expect(rebuildPlanCompleteChains(state.events, state.world.threads))
       .toEqual(state.runtime.planCompleteChains);
+  });
+
+  it("replays env_power_flicker perception resets but excludes movement telemetry", () => {
+    let state = beginChain();
+    state = finishAction(commitPending(
+      state,
+      "chr_xiaoqing",
+      outputFor("wait", { wait_minutes: 1, intent: "先計一次" }),
+      "plan_complete",
+    ), "chr_xiaoqing");
+    const before = planCompleteChainFor(state, "chr_xiaoqing");
+    expect(before.count).toBe(1);
+
+    const flicker = event(state, state.world.last_event_seq + 1, "environment_event", {
+      payload: { kind: "env_power_flicker" },
+      source: "director",
+      perceived_by: ["chr_xiaoqing"],
+    });
+    const movement = event(state, flicker.seq + 1, "environment_event", {
+      payload: { kind: "movement_timing" },
+      actor_id: "chr_azhe",
+      perceived_by: ["chr_xiaoqing"],
+    });
+    const rebuilt = rebuildPlanCompleteChains(
+      [...state.events, flicker, movement],
+      state.world.threads,
+    );
+    expect(rebuilt["chr_xiaoqing"]).toMatchObject({
+      count: 0,
+      deadlineUsed: false,
+      starterEventId: flicker.event_id,
+    });
   });
 });

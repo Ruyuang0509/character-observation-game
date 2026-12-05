@@ -86,6 +86,10 @@ export interface PlanCompleteChainEntry {
   readonly deadlineUsed: boolean;
   /** Highest committed source-event sequence that reset this character. */
   readonly lastResetEventSeq: number;
+  /** The qualifying starter (or external thread cause) that owns this chain. */
+  readonly starterEventId: string | null;
+  /** External thread causes already applied for this character, regardless of delivery order. */
+  readonly threadResetCauseEventIds: readonly string[];
 }
 
 export type PlanCompleteChainState = Readonly<Record<string, PlanCompleteChainEntry>>;
@@ -99,6 +103,8 @@ export interface EngineRuntime {
   readonly entertainmentTolerance?: EntertainmentToleranceState;
   /** Per-character guard against self-perpetuating plan_complete decisions. */
   readonly planCompleteChains?: PlanCompleteChainState;
+  /** Completion event -> starter event for pending or leased plan_complete work. */
+  readonly planCompleteSourceOwners?: Readonly<Record<string, string>>;
   /**
    * Speakers waiting for an answer after a talk_to. Absent in older saves.
    * While waiting they start no routine and get no plan_complete decision,

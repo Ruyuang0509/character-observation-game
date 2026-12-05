@@ -64,6 +64,10 @@ export {
   type GridMap,
 } from "./pathfinding.js";
 export {
+  eventImportance,
+  isPerceivedEventStarter,
+} from "./perception.js";
+export {
   PLAN_COMPLETE_CHAIN_LIMIT,
   isReplyDeadlineSource,
   planCompleteChainFor,
@@ -73,6 +77,7 @@ export {
   replayPlanCompleteChains,
   runtimeWithCommittedPlanComplete,
   runtimeWithPlanCompleteReset,
+  runtimeWithPlanCompleteSourceOwner,
   type PlanCompleteChainReplay,
 } from "./plan-chain.js";
 export { SeededRng } from "./rng.js";
