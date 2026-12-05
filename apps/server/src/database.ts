@@ -1185,6 +1185,13 @@ export class GameDatabase {
       .all(runId) as DecisionRow[]).map(parseDecision);
   }
 
+  loadInvalidatedDecisions(runId: string): StoredDecision[] {
+    return (this.raw.prepare(`
+      SELECT * FROM decisions
+      WHERE run_id = ? AND status = 'resolved' AND outcome = 'load_invalidated'
+    `).all(runId) as DecisionRow[]).map(parseDecision);
+  }
+
   // Idempotency keys are scoped to a run so one player's proposal_id can never replay another run's result.
   getProposal(runId: string, proposalId: string): ProposalRow | undefined {
     return this.raw.prepare("SELECT proposal_hash, result_json FROM proposals WHERE run_id = ? AND proposal_id = ?")
@@ -1339,9 +1346,10 @@ export class GameDatabase {
       const proposalRows = this.raw.prepare("SELECT proposal_id, result_json FROM proposals WHERE run_id = ?")
         .all(runId) as ProposalResultRow[];
       const deleteProposal = this.raw.prepare("DELETE FROM proposals WHERE run_id = ? AND proposal_id = ?");
+      const restoredEvents = new Map(state.events.map((event) => [event.seq, JSON.stringify(event)]));
       for (const row of proposalRows) {
         const result = JSON.parse(row.result_json) as CommitResult;
-        if (result.events.some((event) => event.seq > snapshot.state.last_event_seq)) {
+        if (result.events.some((event) => restoredEvents.get(event.seq) !== JSON.stringify(event))) {
           deleteProposal.run(runId, row.proposal_id);
         }
       }

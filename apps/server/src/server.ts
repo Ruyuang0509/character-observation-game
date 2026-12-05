@@ -579,6 +579,7 @@ function hasCommittedSource(state: EngineState, pending: PendingDecision): boole
 function normalizedDramaticPending(
   state: EngineState,
   candidates: readonly PendingDecision[] = state.pendingDecisions,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
 ): PendingDecision[] {
   const seen = new Set<string>();
   const pending: PendingDecision[] = [];
@@ -589,7 +590,10 @@ function normalizedDramaticPending(
       left.not_before_tick - right.not_before_tick ||
       left.actor_id.localeCompare(right.actor_id));
   for (const candidate of legal) {
-    const key = candidate.actor_id + "\u0000" + candidate.reason;
+    const key = candidate.actor_id + "\u0000" + candidate.reason +
+      (candidate.source_event_id !== null && previouslyLeasedSources.has(candidate.source_event_id)
+        ? "\u0000" + candidate.source_event_id
+        : "");
     if (seen.has(key)) continue;
     seen.add(key);
     pending.push(candidate);
@@ -597,8 +601,15 @@ function normalizedDramaticPending(
   return pending;
 }
 
-function sanitizeDecisionState(state: EngineState): EngineState {
-  const pendingDecisions = normalizedDramaticPending(state);
+function sanitizeDecisionState(
+  state: EngineState,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+): EngineState {
+  const pendingDecisions = normalizedDramaticPending(
+    state,
+    state.pendingDecisions,
+    previouslyLeasedSources,
+  );
   return JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
     ? state
     : { ...state, pendingDecisions };
@@ -1161,17 +1172,19 @@ function stateFromSnapshot(
       ? []
       : [[profile.character_id, Math.max(...modelTicks)]];
   }));
-  const items = Object.fromEntries(snapshot.world_config.items.map((definition) => [
-    definition.item_id,
-    {
-      definition,
-      ownerId: privateState?.runtime.items[definition.item_id]?.ownerId ??
-        (() => {
-          const holder = snapshot.state.items.find((item) => item.item_id === definition.item_id)?.holder;
-          return holder?.kind === "character" ? holder.id : null;
-        })(),
-    },
-  ]));
+  const items = Object.fromEntries(snapshot.world_config.items.map((definition) => {
+    const privateItem = privateState?.runtime.items[definition.item_id];
+    const holder = snapshot.state.items.find((item) => item.item_id === definition.item_id)?.holder;
+    return [
+      definition.item_id,
+      {
+        definition,
+        ownerId: privateItem === undefined
+          ? (holder?.kind === "character" ? holder.id : null)
+          : privateItem.ownerId,
+      },
+    ];
+  }));
   const replyWaits = privateState === undefined
     ? rebuiltReplyWaits(snapshot)
     : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
@@ -1200,9 +1213,13 @@ function stateFromSnapshot(
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
       ];
+  const previouslyLeasedSources = new Set(privateState === undefined
+    ? []
+    : Object.values(privateState.runtime.decisions).flatMap((decision) =>
+        decision.trigger.source_event_id === null ? [] : [decision.trigger.source_event_id]));
   return deferBusyPendingDecisions({
     ...restored,
-    pendingDecisions: normalizedDramaticPending(restored, pendingCandidates),
+    pendingDecisions: normalizedDramaticPending(restored, pendingCandidates, previouslyLeasedSources),
   });
 }
 
@@ -1282,6 +1299,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       throw new AppError("RUN_LOCKED", { details: { run_id: runId, current_state_version: run.state.world.state_version } });
     }
     return run;
+  }
+
+  function loadInvalidatedSourcesOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
+    const currentEvents = new Map(run.state.events.map((event) => [event.event_id, JSON.stringify(event)]));
+    return new Set(database.loadInvalidatedDecisions(run.runId).flatMap((decision) =>
+      decision.sourceEventId !== null &&
+      decision.sourceEvent !== null &&
+      currentEvents.get(decision.sourceEventId) === JSON.stringify(decision.sourceEvent)
+        ? [decision.sourceEventId]
+        : []));
   }
 
   function verifyDecision(run: StoredRun, decisionId: string): StoredDecision {
@@ -1419,7 +1446,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       const now = clock.now().getTime();
-      let reconciledState = sanitizeDecisionState(deferBusyPendingDecisions(run.state));
+      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      let reconciledState = sanitizeDecisionState(
+        deferBusyPendingDecisions(run.state),
+        previouslyLeasedSources,
+      );
       const open: StoredDecision[] = [];
       const expiredDecisionIds: string[] = [];
       for (const decision of database.openDecisions(run.runId)) {
@@ -1437,8 +1468,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         reconciledState,
         new Set(open.map((decision) => decision.decisionId)),
       );
+      const leasedActorIds = new Set(open.map((decision) => decision.actorId));
       const hasActionableDramaticWork = readyPendingDecisions(reconciledState)
-        .some(isDramaticPendingDecision);
+        .some((pending) =>
+          isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id));
       const remaining = hasActionableDramaticWork
         ? 0
         : open.length === 0
@@ -1474,7 +1507,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         new SeededRng(reconciledState.world.rng_state),
         {
           stopWhen: (candidate) => readyPendingDecisions(candidate)
-            .some(isDramaticPendingDecision),
+            .some((pending) =>
+              isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id)),
         },
       );
       const advancedTicks = advanced.newState.world.sim_tick - reconciledState.world.sim_tick;
@@ -1507,7 +1541,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       if (body.kind !== "character_action") return reply.status(204).send();
       const existing = database.getOpenDecision(run.runId, body.actor_id);
-      let decisionState = sanitizeDecisionState(deferBusyPendingDecisions(run.state));
+      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      let decisionState = sanitizeDecisionState(
+        deferBusyPendingDecisions(run.state),
+        previouslyLeasedSources,
+      );
       const expiredDecisionIds: string[] = [];
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
@@ -1551,7 +1589,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       } else {
         decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
       }
-      decisionState = sanitizeDecisionState(deferBusyPendingDecisions(decisionState));
+      decisionState = sanitizeDecisionState(
+        deferBusyPendingDecisions(decisionState),
+        previouslyLeasedSources,
+      );
       const trigger = nextDramaticTrigger(decisionState, body.actor_id);
       if (trigger === undefined) {
         if (decisionState !== run.state || expiredDecisionIds.length > 0) {
