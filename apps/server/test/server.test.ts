@@ -12,6 +12,7 @@ import type {
   ErrorResponse,
   ModelOutput,
   SaveSnapshot,
+  WorldConfig,
 } from "@cog/contracts";
 import {
   BUILT_IN_PROFILES,
@@ -185,7 +186,9 @@ describe("Milestone 3 HTTP API", () => {
     const otherDevice = new Client(client.baseUrl);
     expect((await otherDevice.json<ErrorResponse>("/v1/runs/" + runId)).body.error.code).toBe("RUN_NOT_FOUND");
 
-    expect((await client.json("/v1/runs/" + runId)).response.status).toBe(200);
+    const summary = await client.json<{ world_config: WorldConfig }>("/v1/runs/" + runId);
+    expect(summary.response.status).toBe(200);
+    expect(summary.body.world_config).toEqual(BUILT_IN_WORLD_CONFIG);
     expect((await client.json("/v1/runs/" + runId + "/state")).response.status).toBe(200);
     const advanced = await client.post("/v1/runs/" + runId + "/advance", { schema_version: "cog.v1", max_ticks: 2 }, epoch);
     expect(advanced.response.status).toBe(200);

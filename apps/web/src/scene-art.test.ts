@@ -47,8 +47,8 @@ function key(tile: { readonly x: number; readonly y: number }): string {
   return `${tile.x},${tile.y}`;
 }
 
-function reachableCount(world: WorldConfig): number {
-  const blocked = new Set(world.scene.grid.blocked_tiles.map(key));
+function reachableTiles(world: WorldConfig, extraBlocked: readonly string[] = []): Set<string> {
+  const blocked = new Set([...world.scene.grid.blocked_tiles.map(key), ...extraBlocked]);
   const reached = new Set<string>(["0,5"]);
   const queue = [{ x: 0, y: 5 }];
   for (let cursor = 0; cursor < queue.length; cursor += 1) {
@@ -67,7 +67,11 @@ function reachableCount(world: WorldConfig): number {
       queue.push(next);
     }
   }
-  return reached.size;
+  return reached;
+}
+
+function reachableCount(world: WorldConfig): number {
+  return reachableTiles(world).size;
 }
 
 describe("apt4.0 built-in content", () => {
@@ -193,6 +197,27 @@ describe("scene-art structural parser", () => {
       expect(() => parse(art)).toThrow(SceneArtValidationError);
     }
   });
+
+  it.each([
+    ["fractional start", "north", 0.5, 20],
+    ["fractional end", "north", 0, 19.5],
+    ["empty span", "north", 4, 4],
+    ["reversed span", "north", 5, 4],
+    ["north span beyond width", "north", 0, 21],
+    ["south span beyond width", "south", 0, 21],
+    ["east span beyond height", "east", 0, 13],
+    ["west span beyond height", "west", 0, 13],
+  ] as const)("rejects an outer wall with %s", (_label, side, start, end) => {
+    const art = sceneArtDocument();
+    art["walls"]["outer"][0] = {
+      ...art["walls"]["outer"][0],
+      side,
+      start,
+      end,
+    };
+    const error = validationError(art);
+    expect(error.issues.some((issue) => issue.path.startsWith("$.walls.outer[0]"))).toBe(true);
+  });
 });
 
 const semanticCases: ReadonlyArray<readonly [string, number, SemanticMutation]> = [
@@ -235,6 +260,27 @@ describe("scene-art cross-data validators", () => {
       world as unknown as WorldConfig,
       [sceneArtDocument()],
     )).toThrow(/找不到 scene_id=.*content_version=apt9\.9/u);
+  });
+
+  it("rejects a later seat when an earlier occupied seat blocks its only route", () => {
+    const art = sceneArtDocument();
+    const world = worldConfigDocument();
+    const bench = art["object_art"].find((entry: MutableJson) => entry["object_id"] === "obj_entry_bench");
+    bench["stand_tiles"] = [{ x: 2, y: 8 }, { x: 1, y: 9 }];
+
+    const [firstSeat, laterSeat] = bench["stand_tiles"] as [
+      { x: number; y: number },
+      { x: number; y: number },
+    ];
+    expect(reachableTiles(world as unknown as WorldConfig).has(key(firstSeat))).toBe(true);
+    expect(reachableTiles(world as unknown as WorldConfig).has(key(laterSeat))).toBe(true);
+    expect(reachableTiles(world as unknown as WorldConfig, [key(firstSeat)]).has(key(laterSeat))).toBe(false);
+
+    const error = validationError(art, world);
+    expect(error.issues.every((issue) => issue.validator === 10)).toBe(true);
+    expect(error.issues.some((issue) =>
+      issue.validator === 10
+      && issue.path.endsWith("stand_tiles[1]"))).toBe(true);
   });
 
   it("allows animated rain only with the explicit performance-acceptance flag", () => {

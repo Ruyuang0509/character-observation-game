@@ -17,11 +17,11 @@ import type {
   Position,
   SaveSnapshot,
   UsageReport,
+  WorldConfig,
   WorldState,
 } from "@cog/contracts";
 
 import { ActiveProvider } from "./active-provider.js";
-import { assertAnimationsAvailable } from "./animation-registry.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
   BudgetGuard,
@@ -34,13 +34,17 @@ import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PrefixPlayer } from "./player.js";
 import { prepareReplay } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
-import { loadSceneArtForWorld } from "./scene-art.js";
 import {
   SimulationScheduler,
   type SchedulerStopState,
   type SimulationSpeed,
 } from "./scheduler.js";
 import { UsageReportQueue } from "./usage-report-queue.js";
+import {
+  assertWorldAssetsAvailable,
+  validatedRunWorldConfig,
+  validatedSnapshotWorldConfig,
+} from "./world-compatibility.js";
 
 const RUN_STORAGE = "cog.current-run";
 type ProviderKind = "mock" | "anthropic";
@@ -131,6 +135,7 @@ export function App(): React.JSX.Element {
   const [callsPerMinute, setCallsPerMinute] = useState(DEFAULT_CALLS_PER_MINUTE);
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
+  const [activeWorldConfig, setActiveWorldConfig] = useState<WorldConfig>(BUILT_IN_WORLD_CONFIG);
 
   const api = useRef(new ApiClient());
   const mockProvider = useRef(new MockProvider());
@@ -194,7 +199,7 @@ export function App(): React.JSX.Element {
   const activeUsageReports = usageReports.current;
 
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
-  const worldConfig = BUILT_IN_WORLD_CONFIG;
+  const builtInWorldConfig = BUILT_IN_WORLD_CONFIG;
 
   const queueUsageReport = useCallback(() => {
     if (providerKindRef.current !== "anthropic") return;
@@ -434,6 +439,7 @@ export function App(): React.JSX.Element {
     void (async () => {
       try {
         const summary = await api.current.attach(stored);
+        const attachedWorldConfig = validatedRunWorldConfig(summary);
         const restoredUsage = activeUsageReports.restore(
           { runId: summary.run_id, lockEpoch: api.current.lockEpoch },
           summary.usage,
@@ -441,6 +447,7 @@ export function App(): React.JSX.Element {
         restoreRunUsage(restoredUsage);
         const events = await api.current.events();
         initialState.current = summary.state;
+        setActiveWorldConfig(attachedWorldConfig);
         setWorld(summary.state);
         versionStates.current.set(summary.state.state_version, summary.state);
         player.current.reset(positionsFrom(summary.state), summary.state.sim_tick);
@@ -456,6 +463,8 @@ export function App(): React.JSX.Element {
         if (error instanceof HttpError && error.code === "RUN_LOCKED") {
           setLockLost(true);
           setStatus("另一個分頁已接手");
+        } else {
+          setStatus(error instanceof Error ? error.message : "接續上次的遊戲局失敗。");
         }
       }
     })();
@@ -465,10 +474,9 @@ export function App(): React.JSX.Element {
 
   const loadExample = useCallback(async () => {
     try {
-      loadSceneArtForWorld(worldConfig);
-      assertAnimationsAvailable(worldConfig);
+      assertWorldAssetsAvailable(builtInWorldConfig);
       scheduler.current?.pause();
-      const created = await api.current.createRun(worldConfig, profiles);
+      const created = await api.current.createRun(builtInWorldConfig, profiles);
       resetRunUsage();
       localStorage.setItem(RUN_STORAGE, created.run_id);
       initialState.current = created.state;
@@ -478,6 +486,7 @@ export function App(): React.JSX.Element {
       player.current.enqueue(created.events);
       setDisplayedEvents([]);
       setRenderedPositions(positionsFrom(created.state));
+      setActiveWorldConfig(builtInWorldConfig);
       setWorld(created.state);
       setLockLost(false);
       setLastSaveId(null);
@@ -492,7 +501,7 @@ export function App(): React.JSX.Element {
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "載入範例失敗。");
     }
-  }, [profiles, resetRunUsage, syncDebug, worldConfig]);
+  }, [builtInWorldConfig, profiles, resetRunUsage, syncDebug]);
 
   const save = useCallback(async () => {
     if (api.current.runId === null) return;
@@ -514,11 +523,10 @@ export function App(): React.JSX.Element {
       return;
     }
     try {
-      loadSceneArtForWorld(worldConfig);
-      assertAnimationsAvailable(worldConfig);
+      const snapshot = await api.current.exportSave(lastSaveId);
+      const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       scheduler.current?.pause();
       await api.current.load(lastSaveId);
-      const snapshot = await api.current.exportSave(lastSaveId);
       const base = initialState.current ?? snapshot.state;
       player.current.reset(positionsFrom(base), base.sim_tick);
       player.current.enqueue(snapshot.events);
@@ -528,6 +536,7 @@ export function App(): React.JSX.Element {
       const played = player.current.snapshot();
       setDisplayedEvents([...played.displayed]);
       setRenderedPositions({ ...played.renderedPositions });
+      setActiveWorldConfig(loadedWorldConfig);
       setWorld(snapshot.state);
       setStatus("已讀取存檔。");
     } catch (error) {
@@ -577,11 +586,13 @@ export function App(): React.JSX.Element {
   const importFile = useCallback(async (file: File) => {
     try {
       const snapshot = JSON.parse(await file.text()) as SaveSnapshot;
+      const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       const imported = await api.current.importSave(snapshot);
       resetRunUsage();
       localStorage.setItem(RUN_STORAGE, imported.run_id);
       initialState.current = snapshot.state;
       player.current.reset(positionsFrom(snapshot.state), snapshot.state.sim_tick);
+      setActiveWorldConfig(importedWorldConfig);
       setWorld(snapshot.state);
       setRenderedPositions(positionsFrom(snapshot.state));
       setLastSaveId(imported.save_id);
@@ -704,7 +715,7 @@ export function App(): React.JSX.Element {
             <div className="empty-scene">載入範例後，角色會出現在這裡。</div>
           ) : (
             <ApartmentScene
-              worldConfig={worldConfig}
+              worldConfig={activeWorldConfig}
               profiles={profiles}
               positions={renderedPositions}
               paused={paused && !replaying}
@@ -919,8 +930,8 @@ export function App(): React.JSX.Element {
 
           <section>
             <h2>世界與角色</h2>
-            <p><strong>{worldConfig.title}</strong>，{worldConfig.scene.grid.width}×{worldConfig.scene.grid.height} 格，{worldConfig.scene.locations.length} 個區域，{worldConfig.scene.objects.length} 個物件。</p>
-            <p>角色：{profiles.map((profile) => profile.name).join("、")}。物品：{worldConfig.items.map((item) => item.name).join("、")}。</p>
+            <p><strong>{activeWorldConfig.title}</strong>，{activeWorldConfig.scene.grid.width}×{activeWorldConfig.scene.grid.height} 格，{activeWorldConfig.scene.locations.length} 個區域，{activeWorldConfig.scene.objects.length} 個物件。</p>
+            <p>角色：{profiles.map((profile) => profile.name).join("、")}。物品：{activeWorldConfig.items.map((item) => item.name).join("、")}。</p>
             <button type="button" onClick={() => { void loadExample(); }}>載入範例</button>
           </section>
         </aside>

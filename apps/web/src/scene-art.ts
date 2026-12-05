@@ -433,8 +433,8 @@ function validateStructure(value: unknown, context: ValidationContext): void {
     ["width", "height", "tile_size_reference_px", "outer_wall_margin_px"],
     context,
   );
-  numberValue(grid["width"], "$.grid.width", context, { positive: true, integer: true });
-  numberValue(grid["height"], "$.grid.height", context, { positive: true, integer: true });
+  const gridWidth = numberValue(grid["width"], "$.grid.width", context, { positive: true, integer: true });
+  const gridHeight = numberValue(grid["height"], "$.grid.height", context, { positive: true, integer: true });
   numberValue(grid["tile_size_reference_px"], "$.grid.tile_size_reference_px", context, { positive: true });
   numberValue(grid["outer_wall_margin_px"], "$.grid.outer_wall_margin_px", context, { positive: true });
 
@@ -488,9 +488,19 @@ function validateStructure(value: unknown, context: ValidationContext): void {
   arrayValue(walls["outer"], "$.walls.outer", context).forEach((entry, index) => {
     const path = `$.walls.outer[${index}]`;
     const parsed = objectValue(entry, path, ["side", "start", "end", "thickness_px"], context);
-    enumValue(parsed["side"], `${path}.side`, ["north", "east", "south", "west"], context);
-    numberValue(parsed["start"], `${path}.start`, context, { min: 0 });
-    numberValue(parsed["end"], `${path}.end`, context, { min: 0 });
+    const side = enumValue(parsed["side"], `${path}.side`, ["north", "east", "south", "west"], context);
+    const sideLength = side === "north" || side === "south" ? gridWidth : gridHeight;
+    const start = numberValue(parsed["start"], `${path}.start`, context, {
+      min: 0,
+      max: sideLength,
+      integer: true,
+    });
+    const end = numberValue(parsed["end"], `${path}.end`, context, {
+      min: 0,
+      max: sideLength,
+      integer: true,
+    });
+    if (start >= end) addIssue(context, 1, path, "start 必須小於 end");
     numberValue(parsed["thickness_px"], `${path}.thickness_px`, context, { positive: true });
   });
   arrayValue(walls["interior_tiles"], "$.walls.interior_tiles", context).forEach((entry, index) => {

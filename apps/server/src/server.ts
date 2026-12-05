@@ -529,6 +529,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       sim_tick: run.state.world.sim_tick,
       state_hash: run.state.world.state_hash,
       event_count: run.state.events.length,
+      world_config: run.state.worldConfig,
       state: run.state.world,
       memory_counts: Object.fromEntries(run.state.profiles.map((profile) => [
         profile.character_id,

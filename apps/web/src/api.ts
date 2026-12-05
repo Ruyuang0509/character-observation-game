@@ -34,6 +34,7 @@ export interface RunSummary {
   readonly sim_tick: number;
   readonly state_hash: string;
   readonly event_count: number;
+  readonly world_config: WorldConfig;
   readonly state: WorldState;
   readonly usage: UsageReport;
 }
