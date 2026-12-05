@@ -14,6 +14,7 @@ import type {
   AnthropicMessagesClient,
   DetailedProviderResult,
   PriceTable,
+  ProviderRateLimits,
   ProviderResult,
   RepairInstruction,
   RequestOptions,
@@ -39,13 +40,28 @@ export const DEFAULT_KEY_TIMEOUT_MS = 20_000;
 export const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. Return only one complete JSON object matching the response format, keeping every text field short.";
 
+export const DEFAULT_CALLS_PER_MINUTE = 12;
+export const MIN_CALLS_PER_MINUTE = 6;
+export const MAX_CALLS_PER_MINUTE = 12;
+
 export class AnthropicProvider {
   readonly id = "anthropic";
-  readonly rateLimits = {
-    maxConcurrent: 2,
-    maxCallsPerMinute: 6,
-    minIntervalMs: 500,
-  } as const;
+  #callsPerMinute = DEFAULT_CALLS_PER_MINUTE;
+
+  /** Spec 10.3 (decided 2026-12-05): a token bucket, 12 calls/min by default, burst 2. */
+  get rateLimits(): ProviderRateLimits {
+    return { maxConcurrent: 2, maxCallsPerMinute: this.#callsPerMinute, minIntervalMs: 500, burst: 2 };
+  }
+
+  get callsPerMinute(): number {
+    return this.#callsPerMinute;
+  }
+
+  /** The player's setting, clamped to MIN..MAX_CALLS_PER_MINUTE. */
+  setCallsPerMinute(value: number): void {
+    const whole = Number.isFinite(value) ? Math.round(value) : DEFAULT_CALLS_PER_MINUTE;
+    this.#callsPerMinute = Math.min(MAX_CALLS_PER_MINUTE, Math.max(MIN_CALLS_PER_MINUTE, whole));
+  }
   readonly #client: AnthropicMessagesClient;
   readonly #config: Required<Omit<BuildRequestConfig, "keyReasons">> & {
     readonly keyReasons: ReadonlySet<string>;

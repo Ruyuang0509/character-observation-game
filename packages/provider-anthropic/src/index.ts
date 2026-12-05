@@ -14,6 +14,9 @@ export {
 } from "./request.ts";
 export {
   AnthropicProvider,
+  DEFAULT_CALLS_PER_MINUTE,
+  MAX_CALLS_PER_MINUTE,
+  MIN_CALLS_PER_MINUTE,
   DEFAULT_KEY_TIMEOUT_MS,
   DEFAULT_ROUTINE_TIMEOUT_MS,
   parseMessageOutput,

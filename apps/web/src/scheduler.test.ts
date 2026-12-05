@@ -565,7 +565,7 @@ describe("SimulationScheduler 錯誤處理", () => {
       if (!await acquireCallPermit()) return { kind: "bad_output", latencyMs: 1 };
       networkCalls += 1;
       return await normal.request(context, repair);
-    }, { maxConcurrent: 2, maxCallsPerMinute: 1, minIntervalMs: 0 });
+    }, { maxConcurrent: 2, maxCallsPerMinute: 1, minIntervalMs: 0, burst: 1 });
     const scheduler = new SimulationScheduler(backend, provider, {}, {
       now: () => now,
       delay: async (milliseconds) => {
@@ -582,7 +582,7 @@ describe("SimulationScheduler 錯誤處理", () => {
     scheduler.stop();
   });
 
-  it("真模型供應商套用 0.5 秒間隔與每分鐘六次，mock 不套用", async () => {
+  it("真模型供應商套用 0.5 秒間隔與平滑補充的每分鐘六次，mock 不套用", async () => {
     let now = 0;
     const waits: number[] = [];
     const backend = new FakeBackend();
@@ -602,8 +602,11 @@ describe("SimulationScheduler 錯誤處理", () => {
     for (let index = 0; index < 7; index += 1) await runOnce(scheduler);
     scheduler.stop();
     expect(provider.requestCount).toBe(7);
-    expect(waits.slice(0, 5)).toEqual([500, 500, 500, 500, 500]);
-    expect(waits.some((milliseconds) => milliseconds >= 57_000)).toBe(true);
+    // Burst of 2, then one call every 10 s: no near-minute stall.
+    expect(waits[0]).toBe(500);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(10_000);
+    expect(now).toBeGreaterThanOrEqual(49_000);
+    expect(now).toBeLessThanOrEqual(51_000);
 
     const mockWaits: number[] = [];
     const mockScheduler = new SimulationScheduler(new FakeBackend(), new MockProvider("normal"), {}, {

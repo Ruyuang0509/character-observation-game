@@ -612,3 +612,18 @@ describe("eval-batch dry run", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 });
+
+describe("rate limit setting (spec 10.3)", () => {
+  it("defaults to a 12-per-minute bucket with burst 2 and clamps the player's value to 6..12", () => {
+    const provider = new AnthropicProvider({ client: { messages: { create: async () => { throw new Error("unused"); } } } });
+    expect(provider.rateLimits).toEqual({ maxConcurrent: 2, maxCallsPerMinute: 12, minIntervalMs: 500, burst: 2 });
+    provider.setCallsPerMinute(3);
+    expect(provider.callsPerMinute).toBe(6);
+    provider.setCallsPerMinute(30);
+    expect(provider.callsPerMinute).toBe(12);
+    provider.setCallsPerMinute(8.6);
+    expect(provider.rateLimits.maxCallsPerMinute).toBe(9);
+    provider.setCallsPerMinute(Number.NaN);
+    expect(provider.callsPerMinute).toBe(12);
+  });
+});

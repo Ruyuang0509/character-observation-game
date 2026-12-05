@@ -31,7 +31,10 @@ export type ProviderResult =
 
 export interface ProviderRateLimits {
   readonly maxConcurrent: number;
+  /** Steady refill rate of the call token bucket (spec 10.3). */
   readonly maxCallsPerMinute: number;
+  /** Bucket size: how many calls may go out back to back. Default 2. */
+  readonly burst?: number;
   readonly minIntervalMs: number;
 }
 

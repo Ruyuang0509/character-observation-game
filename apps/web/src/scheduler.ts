@@ -131,7 +131,8 @@ export class SimulationScheduler {
   private flushCutoff: number | null = null;
   private providerCallsInFlight = 0;
   private proposalSubmissionsInFlight = 0;
-  private readonly providerCallTimes: number[] = [];
+  private callTokens: number | null = null;
+  private callTokensAt = 0;
   private lastProviderCallAt: number | null = null;
   private consecutiveNetworkDecisions = 0;
   private consecutiveTimeoutDecisions = 0;
@@ -618,19 +619,20 @@ export class SimulationScheduler {
         const limits = this.provider.rateLimits;
         const current = this.now();
         if (limits !== undefined) {
-          while (
-            this.providerCallTimes.length > 0 &&
-            (this.providerCallTimes[0] ?? current) <= current - 60_000
-          ) {
-            this.providerCallTimes.shift();
-          }
+          // Spec 10.3: a smoothly refilled token bucket, so calls spread out
+          // instead of bursting a whole minute's worth and then stalling.
+          const burst = Math.max(1, limits.burst ?? 2);
+          const perMs = limits.maxCallsPerMinute / 60_000;
+          const tokens = this.callTokens === null
+            ? burst
+            : Math.min(burst, this.callTokens + (current - this.callTokensAt) * perMs);
+          this.callTokens = tokens;
+          this.callTokensAt = current;
           const intervalWait = this.lastProviderCallAt === null
             ? 0
             : Math.max(0, this.lastProviderCallAt + limits.minIntervalMs - current);
-          const minuteWait = this.providerCallTimes.length < limits.maxCallsPerMinute
-            ? 0
-            : Math.max(0, (this.providerCallTimes[0] ?? current) + 60_000 - current);
-          const waitMs = Math.max(intervalWait, minuteWait);
+          const bucketWait = tokens >= 1 ? 0 : Math.ceil((1 - tokens) / perMs);
+          const waitMs = Math.max(intervalWait, bucketWait);
           if (waitMs > 0) {
             await this.delay(waitMs);
             continue;
@@ -653,7 +655,8 @@ export class SimulationScheduler {
         this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
         if (limits !== undefined) {
           const reservedAt = this.now();
-          this.providerCallTimes.push(reservedAt);
+          this.callTokens = (this.callTokens ?? 1) - 1;
+          this.callTokensAt = reservedAt;
           this.lastProviderCallAt = reservedAt;
         }
         return true;

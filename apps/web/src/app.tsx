@@ -2,6 +2,9 @@ import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 import {
   AnthropicFetchClient,
   AnthropicProvider,
+  DEFAULT_CALLS_PER_MINUTE,
+  MAX_CALLS_PER_MINUTE,
+  MIN_CALLS_PER_MINUTE,
   UsageMeter,
   estimateCost,
   type UsageTotals,
@@ -124,6 +127,7 @@ export function App(): React.JSX.Element {
   const [maxCalls, setMaxCalls] = useState(Number.POSITIVE_INFINITY);
   const [maxTokens, setMaxTokens] = useState(Number.POSITIVE_INFINITY);
   const [maxUsd, setMaxUsd] = useState(Number.POSITIVE_INFINITY);
+  const [callsPerMinute, setCallsPerMinute] = useState(DEFAULT_CALLS_PER_MINUTE);
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
 
@@ -825,6 +829,23 @@ export function App(): React.JSX.Element {
               </label>
             )}
 
+            {providerKind === "anthropic" && (
+              <label>
+                每分鐘最多呼叫（{MIN_CALLS_PER_MINUTE}～{MAX_CALLS_PER_MINUTE}）
+                <input
+                  type="number"
+                  min={MIN_CALLS_PER_MINUTE}
+                  max={MAX_CALLS_PER_MINUTE}
+                  step="1"
+                  value={callsPerMinute}
+                  onChange={(event) => {
+                    anthropicProvider.current?.setCallsPerMinute(event.currentTarget.valueAsNumber);
+                    setCallsPerMinute(anthropicProvider.current?.callsPerMinute ?? DEFAULT_CALLS_PER_MINUTE);
+                  }}
+                />
+              </label>
+            )}
+
             <div className="budget-fields" aria-label="單局預算上限">
               <label>
                 呼叫次數
@@ -865,6 +886,15 @@ export function App(): React.JSX.Element {
               <div><dt>目前呼叫</dt><dd>{budgetUsage.calls}／{limitText(maxCalls)}</dd></div>
               <div><dt>目前 token</dt><dd>{budgetUsage.tokens.toLocaleString("zh-TW")}／{limitText(maxTokens)}</dd></div>
               <div><dt>目前費用</dt><dd>US${budgetUsage.usd.toFixed(4)}／{Number.isFinite(maxUsd) ? "US$" + maxUsd.toFixed(2) : "不限"}</dd></div>
+              {providerKind === "anthropic" && Number.isFinite(maxCalls) && (
+                <div>
+                  <dt>剩餘呼叫</dt>
+                  <dd>
+                    {Math.max(0, maxCalls - budgetUsage.calls)} 次，
+                    以每分鐘上限計至少還能玩約 {Math.floor(Math.max(0, maxCalls - budgetUsage.calls) / callsPerMinute)} 分鐘
+                  </dd>
+                </div>
+              )}
               <div><dt>快取命中率</dt><dd>{(usageTotals.cacheHitRate * 100).toFixed(1)}%</dd></div>
             </dl>
 
