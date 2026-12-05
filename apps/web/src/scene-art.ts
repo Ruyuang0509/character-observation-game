@@ -237,6 +237,21 @@ export const SCENE_LAYER_ORDER = [
 ] as const satisfies readonly SceneLayer[];
 export const STATIC_CACHE_LAYERS = SCENE_LAYER_ORDER.slice(0, 4);
 export const STATIC_CACHE_TEXTURE_COUNT = 1;
+export const SCENE_DYNAMIC_GRAPHICS_LIMIT = 30;
+
+/**
+ * Keep this in lockstep with the Graphics nodes composed by scene.tsx:
+ * one life-trace batch, three global lighting shapes, one per lamp and room,
+ * three per character (outline, fill, action plus prop), and one focus marker.
+ */
+export function sceneDynamicGraphicsCount(
+  art: SceneArtV1,
+  worldConfig: WorldConfig,
+  characterCount: number,
+): number {
+  return 1 + 3 + art.lamps.length + worldConfig.scene.locations.length
+    + characterCount * 3 + 1;
+}
 
 export interface SceneTickerLike {
   readonly start: () => void;
@@ -1787,12 +1802,41 @@ export function sceneRelativeLuminance(color: string): number {
     + linear(channels[2]) * 0.0722;
 }
 
+/** CIELAB L* for an sRGB colour using the D65 relative luminance above. */
+export function sceneLightnessLstar(color: string): number {
+  const y = sceneRelativeLuminance(color);
+  return y <= 216 / 24_389
+    ? y * (24_389 / 27)
+    : 116 * Math.cbrt(y) - 16;
+}
+
 export function sceneContrastRatio(left: string, right: string): number {
   const leftLuminance = sceneRelativeLuminance(left);
   const rightLuminance = sceneRelativeLuminance(right);
   const lighter = Math.max(leftLuminance, rightLuminance);
   const darker = Math.min(leftLuminance, rightLuminance);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function sceneCharacterClothingColor(
+  art: SceneArtV1,
+  characterId: string,
+): HexColor {
+  if (characterId === "chr_xiaoqing") return art.palette.xiaoqing;
+  if (characterId === "chr_azhe") return art.palette.azhe;
+  return art.palette.wenwen;
+}
+
+export interface SceneNameTagColors {
+  readonly foreground: HexColor;
+  readonly outline: HexColor;
+}
+
+export function sceneNameTagColors(art: SceneArtV1): SceneNameTagColors {
+  return {
+    foreground: art.palette.ink,
+    outline: art.palette.surface_deep,
+  };
 }
 
 export interface SceneFocusTarget {
@@ -2374,4 +2418,21 @@ export function reduceLifeTraces(
       visual: state.visual,
     };
   });
+}
+
+/** Stable FNV-1a hash of the pure, authored trace state in scene-art order. */
+export function sceneTraceStateHash(
+  art: SceneArtV1,
+  projection: DisplayProjection,
+  eventPrefix: readonly CommittedEvent[],
+): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(
+    reduceLifeTraces(art, projection, eventPrefix),
+  ));
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
 }

@@ -1,3 +1,5 @@
+import type { Position, SaveSnapshot, WorldState } from "@cog/contracts";
+
 export interface EventShape {
   event_id: string;
   seq: number;
@@ -6,16 +8,24 @@ export interface EventShape {
   type: string;
   actor_id: string | null;
   payload: Record<string, unknown>;
+  cause_event_ids: string[];
   log_text: string;
 }
 
-export interface SnapshotShape {
-  state: {
-    state_version: number;
-    sim_tick: number;
-    state_hash: string;
-  };
-  events: EventShape[];
+export type SnapshotShape = SaveSnapshot;
+
+export interface SceneFixtureShape {
+  readonly simTick: number;
+  readonly weather: WorldState["environment"]["weather"];
+  readonly renderedPositions?: Readonly<Record<string, Position>>;
+  readonly focusTargetId?: string;
+  readonly focusActorId?: string;
+}
+
+export interface SceneTraceHashShape {
+  readonly prefixLength: number;
+  readonly seq: number;
+  readonly hash: string;
 }
 
 export interface DebugSurface {
@@ -32,6 +42,11 @@ export interface DebugSurface {
   lastExport: SnapshotShape | null;
   advanceForTest: (ticks: number) => Promise<void>;
   flushDecisions: () => Promise<void>;
+  traceHashesForTest: (
+    snapshot: SnapshotShape,
+    prefixLengths?: readonly number[],
+  ) => SceneTraceHashShape[];
+  setSceneFixtureForTest: (fixture: SceneFixtureShape) => void;
 }
 
 declare global {

@@ -25,6 +25,8 @@ import type {
 import type { DisplayProjection } from "./player.js";
 import {
   applySceneTickerState,
+  SCENE_DYNAMIC_GRAPHICS_LIMIT,
+  STATIC_CACHE_TEXTURE_COUNT,
   characterPoseForAnimation,
   characterPoseMotion,
   compensatedCharacterOutlineColor,
@@ -39,10 +41,14 @@ import {
   resolveSceneLightingRenderTargets,
   resolveSceneFloorPixelColor,
   rgbMultiplierTint,
+  sceneCharacterClothingColor,
+  sceneDynamicGraphicsCount,
   sceneAnimationRenderPosition,
   sceneCharacterStagePosition,
   sceneEventReferenceAttributes,
   sceneLocationAt,
+  sceneNameTagColors,
+  resolveSceneLighting,
   type ActiveSceneAnimation,
   type CharacterActionLayer,
   type ResolvedLifeTrace,
@@ -461,6 +467,9 @@ function drawDecorEntries(
       });
       graphics.roundRect(x, y, width, height, 3);
       graphics.fill();
+    } else if (kind === "towel") {
+      fillRect(graphics, hexNumber(art.palette.ink), x, y, width, height, 0.82);
+      strokeRect(graphics, hexNumber(art.palette.border), 1, x, y, width, height);
     } else if (kind.includes("photo") || kind.includes("paper") || kind === "drawing") {
       fillRect(graphics, hexNumber(art.palette.ink), x, y, width, height, 0.82);
       strokeRect(graphics, SCENE_WOOD_DARK, 1, x, y, width, height);
@@ -1046,11 +1055,7 @@ function drawCharacterSilhouette(
   animationKey: ActiveSceneAnimation["key"],
 ): void {
   graphics.clear();
-  const clothes = id === "chr_xiaoqing"
-    ? hexNumber(art.palette.xiaoqing)
-    : id === "chr_azhe"
-      ? hexNumber(art.palette.azhe)
-      : hexNumber(art.palette.wenwen);
+  const clothes = hexNumber(sceneCharacterClothingColor(art, id));
   const outline = layer === "outline";
   if (!outline && animationKey !== "sleep") {
     graphics.setFillStyle({ color: hexNumber(art.palette.surface_deep), alpha: 0.7 });
@@ -1143,7 +1148,6 @@ function drawCharacterProp(
   art: SceneArtV1,
   objectId: string | undefined,
 ): void {
-  graphics.clear();
   if (objectId === "obj_desk_xiaoqing") {
     graphics.setStrokeStyle({ color: hexNumber(art.palette.xiaoqing), width: 3 });
     graphics.moveTo(-7, 0);
@@ -1315,14 +1319,13 @@ function AnimatedCharacter({
   }, [animation.key, art, id]);
   const drawAction = useCallback((graphics: GraphicsType) => {
     drawCharacterAction(graphics, pose.actionLayer);
-  }, [pose.actionLayer]);
-  const drawProp = useCallback((graphics: GraphicsType) => {
     drawCharacterProp(
       graphics,
       art,
       animation.key === "work_desk" ? animation.objectId : undefined,
     );
-  }, [animation.key, animation.objectId, art]);
+  }, [animation.key, animation.objectId, art, pose.actionLayer]);
+  const nameTagColors = useMemo(() => sceneNameTagColors(art), [art]);
 
   useEffect(() => {
     target.current = { ...sceneCharacterStagePosition(art, position, sharedTileOffset) };
@@ -1438,7 +1441,6 @@ function AnimatedCharacter({
           <pixiGraphics draw={drawFill} />
           <pixiContainer ref={actionMotionRef} y={-2}>
             <pixiGraphics draw={drawAction} />
-            <pixiGraphics draw={drawProp} />
           </pixiContainer>
         </pixiContainer>
       </pixiContainer>
@@ -1448,11 +1450,11 @@ function AnimatedCharacter({
           y={-48}
           anchor={{ x: 0.5, y: 1 }}
           style={{
-            fill: hexNumber(art.palette.ink),
+            fill: hexNumber(nameTagColors.foreground),
             fontFamily: "system-ui, sans-serif",
             fontSize: 12,
             fontWeight: "600",
-            stroke: { color: hexNumber(art.palette.surface_deep), width: 4 },
+            stroke: { color: hexNumber(nameTagColors.outline), width: 4 },
           }}
         />
       )}
@@ -1717,6 +1719,16 @@ export function ApartmentScene({
   const resolution = typeof window === "undefined"
     ? 1
     : Math.min(2, window.devicePixelRatio || 1);
+  const lighting = resolveSceneLighting(
+    art,
+    projection.simTick,
+    projection.environment.weather,
+  );
+  const dynamicGraphicsCount = sceneDynamicGraphicsCount(
+    art,
+    worldConfig,
+    Object.keys(projection.renderedPositions).length,
+  );
   const revision = [
     art.content_version,
     projection.simTick,
@@ -1731,6 +1743,13 @@ export function ApartmentScene({
       className="scene-canvas"
       role="img"
       aria-label="20×12 三房公寓觀察舞台，角色、燈光與生活痕跡依目前回放事件顯示"
+      data-scene-band={lighting.band}
+      data-scene-weather={lighting.weather}
+      data-scene-focus={focus?.locationId ?? "none"}
+      data-scene-reduced-motion={reducedMotion ? "true" : "false"}
+      data-scene-dynamic-graphics={dynamicGraphicsCount}
+      data-scene-dynamic-graphics-limit={SCENE_DYNAMIC_GRAPHICS_LIMIT}
+      data-scene-static-cache-textures={STATIC_CACHE_TEXTURE_COUNT}
     >
       <Application
         className="scene-pixi-canvas"

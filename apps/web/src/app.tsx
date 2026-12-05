@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CharacterProfile,
   CommittedEvent,
+  Position,
   SaveSnapshot,
   UsageReport,
   WorldConfig,
@@ -30,10 +31,14 @@ import {
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
 import { MockProvider, type MockMode } from "./mock-provider.js";
-import { PrefixPlayer, type PlayerSnapshot } from "./player.js";
+import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
-import { formatCommittedEventText } from "./scene-art.js";
+import {
+  formatCommittedEventText,
+  loadSceneArtForWorld,
+  sceneTraceStateHash,
+} from "./scene-art.js";
 import {
   SimulationScheduler,
   type SchedulerStopState,
@@ -56,6 +61,47 @@ const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
   use_item: "使用物品",
   wait: "等待",
 };
+
+interface SceneFixtureForTest {
+  readonly simTick: number;
+  readonly weather: WorldState["environment"]["weather"];
+  readonly renderedPositions?: Readonly<Record<string, Position>>;
+  readonly focusTargetId?: string;
+  readonly focusActorId?: string;
+}
+
+interface SceneTraceHashEntry {
+  readonly prefixLength: number;
+  readonly seq: number;
+  readonly hash: string;
+}
+
+function traceHashesForSnapshot(
+  snapshot: SaveSnapshot,
+  requestedPrefixLengths?: readonly number[],
+): SceneTraceHashEntry[] {
+  const worldConfig = validatedSnapshotWorldConfig(snapshot);
+  const art = loadSceneArtForWorld(worldConfig);
+  const initial = reconstructReplayInitialState(snapshot);
+  const prefixLengths = requestedPrefixLengths ?? Array.from(
+    { length: snapshot.events.length + 1 },
+    (_, index) => index,
+  );
+  return prefixLengths.map((prefixLength) => {
+    if (!Number.isSafeInteger(prefixLength)
+        || prefixLength < 0
+        || prefixLength > snapshot.events.length) {
+      throw new Error("回放生活痕跡 prefix 長度超出範圍。");
+    }
+    const prefix = snapshot.events.slice(0, prefixLength);
+    const projection = projectDisplayState(initial, prefix);
+    return {
+      prefixLength,
+      seq: prefix.at(-1)?.seq ?? 0,
+      hash: sceneTraceStateHash(art, projection, prefix),
+    };
+  });
+}
 
 async function allCommittedEvents(client: ApiClient): Promise<CommittedEvent[]> {
   const events: CommittedEvent[] = [];
@@ -279,7 +325,7 @@ export function App(): React.JSX.Element {
   const syncDebug = useCallback(() => {
     if (!import.meta.env.DEV) return;
     const replayComparisons = window.__cog?.replayComparisons ?? [];
-    window.__cog = {
+    const debugSurface = {
       get providerRequestCount() { return mockProvider.current.requestCount; },
       get schedulerErrorResponseCount() { return scheduler.current?.errorResponseCount ?? 0; },
       replayHashMatches: replayMatches,
@@ -317,7 +363,60 @@ export function App(): React.JSX.Element {
         if (wasPaused) current.pause();
       },
       flushDecisions: async () => { await scheduler.current?.flush(); },
+      traceHashesForTest: (
+        snapshot: SaveSnapshot,
+        prefixLengths?: readonly number[],
+      ) => traceHashesForSnapshot(snapshot, prefixLengths),
+      setSceneFixtureForTest: (fixture: SceneFixtureForTest) => {
+        player.current.pause();
+        const current = player.current.snapshot();
+        const renderedPositions = {
+          ...current.renderedPositions,
+          ...fixture.renderedPositions,
+        };
+        const focusActorId = fixture.focusActorId ?? Object.keys(renderedPositions)[0] ?? null;
+        const focusPosition = focusActorId === null
+          ? undefined
+          : renderedPositions[focusActorId];
+        const previous = current.displayed.at(-1);
+        const focusEvent: CommittedEvent | undefined = fixture.focusTargetId === undefined
+          ? undefined
+          : {
+              event_id: `evt_mapfixture_${fixture.simTick}_${fixture.focusTargetId}`,
+              run_id: previous?.run_id ?? api.current.runId ?? "run_mapfixture",
+              seq: (previous?.seq ?? 0) + 1,
+              state_version: previous?.state_version ?? 0,
+              tick: fixture.simTick,
+              type: "action_started",
+              actor_id: focusActorId,
+              payload: {
+                action_type: "move_to",
+                target_id: fixture.focusTargetId,
+                ...(focusPosition === undefined ? {} : {
+                  path: [{ ...focusPosition }],
+                  end_tick: fixture.simTick,
+                }),
+              },
+              source: "system",
+              decision_id: null,
+              proposal_id: null,
+              cause_event_ids: [],
+              perceived_by: [],
+              log_text: "",
+            };
+        setDisplaySnapshot({
+          ...current,
+          simTick: fixture.simTick,
+          displayTick: fixture.simTick,
+          renderedPositions,
+          environment: { weather: fixture.weather },
+          displayed: focusEvent === undefined
+            ? current.displayed
+            : [...current.displayed, focusEvent],
+        });
+      },
     };
+    window.__cog = debugSurface;
   }, [lastExport, replayMatches, replaying]);
 
   const captureState = useCallback(async () => {
