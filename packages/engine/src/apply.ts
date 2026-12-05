@@ -9,7 +9,7 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
-import { actionStartedText } from "./activity-text.js";
+import { actionStartedText, movementTimingText } from "./activity-text.js";
 import {
   addPending,
   beginBatch,
@@ -453,7 +453,7 @@ export function apply(
       proposalId: committedProposalId,
       causeEventIds: [started.event_id],
       perceivedBy,
-      logText: "",
+      logText: movementTimingText(draft, actorId, output),
     });
   }
   const currentAction: CurrentAction = {

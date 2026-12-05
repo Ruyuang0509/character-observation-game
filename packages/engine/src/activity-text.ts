@@ -14,6 +14,31 @@ function targetName(state: EngineState, targetId: string): string {
     targetId;
 }
 
+function affordanceLabel(state: EngineState, output: ModelOutput): string {
+  const object = state.worldConfig.scene.objects.find((entry) =>
+    entry.object_id === output.target_id);
+  return object?.affordances.find((entry) =>
+    entry.affordance_id === output.affordance_id)?.label ?? "使用物件";
+}
+
+function completedActivityPhrase(activity: string): string {
+  const phrases: Readonly<Record<string, string>> = {
+    "睡一下": "睡了一會兒",
+    "畫稿": "畫完了稿",
+    "寫程式": "寫完了程式",
+    "讀論文": "讀完了論文",
+    "梳洗": "梳洗好了",
+    "坐著換鞋": "換好了鞋",
+    "拿點心": "拿好了點心",
+    "煮東西": "煮好了東西",
+    "一起吃東西": "一起吃完了東西",
+    "坐著休息": "休息了一會兒",
+    "看電視": "看完了電視",
+    "靠窗看雨": "看了一會兒雨",
+  };
+  return phrases[activity] ?? "完成了「" + activity + "」";
+}
+
 export function actionStartedText(
   state: EngineState,
   actorId: string,
@@ -22,10 +47,7 @@ export function actionStartedText(
   const actorName = profileName(state, actorId);
   const target = targetName(state, output.target_id);
   if (output.action_type === "interact_with") {
-    const object = state.worldConfig.scene.objects.find((entry) =>
-      entry.object_id === output.target_id);
-    const activity = object?.affordances.find((entry) =>
-      entry.affordance_id === output.affordance_id)?.label ?? "使用物件";
+    const activity = affordanceLabel(state, output);
     return actorName + "開始在" + target + activity + "。";
   }
   if (output.action_type === "move_to") return actorName + "開始前往" + target + "。";
@@ -42,4 +64,44 @@ export function actionStartedText(
   const location = characterById(state, actorId)?.location_id ?? "原地";
   return actorName + "開始在" + targetName(state, location) + "等待" +
     output.wait_minutes + "分鐘。";
+}
+
+export function movementTimingText(
+  state: EngineState,
+  actorId: string,
+  output: ModelOutput,
+): string {
+  return profileName(state, actorId) + "正在前往" + targetName(state, output.target_id) + "。";
+}
+
+export function actionCompletedText(
+  state: EngineState,
+  actorId: string,
+  output: ModelOutput,
+): string {
+  const actorName = profileName(state, actorId);
+  const target = targetName(state, output.target_id);
+
+  if (output.action_type === "move_to") {
+    const isObject = state.worldConfig.scene.objects.some((entry) =>
+      entry.object_id === output.target_id);
+    return actorName + "到了" + target + (isObject ? "旁。" : "。");
+  }
+  if (output.action_type === "interact_with") {
+    return actorName + completedActivityPhrase(affordanceLabel(state, output)) + "。";
+  }
+  if (output.action_type === "talk_to") {
+    return actorName + "對" + target + "說完了話。";
+  }
+  if (output.action_type === "use_item") {
+    const item = targetName(state, output.item_id);
+    if (output.item_mode === "give") {
+      return actorName + "把" + item + "交給" + target + "了。";
+    }
+    if (output.item_mode === "place") {
+      return actorName + "把" + item + "放到" + target + "了。";
+    }
+    return actorName + "用完了" + item + "。";
+  }
+  return actorName + "等了" + output.wait_minutes + "分鐘。";
 }

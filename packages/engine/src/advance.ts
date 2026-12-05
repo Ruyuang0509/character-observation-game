@@ -7,6 +7,7 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
+import { actionCompletedText, movementTimingText } from "./activity-text.js";
 import { isDramaticPendingDecision } from "./decision-reasons.js";
 import {
   ACTION_COMPLETED_PAYLOAD_VERSION,
@@ -595,7 +596,7 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
     proposalId: action.proposalId,
     causeEventIds: [character.current_action.started_event_id, ...extraCause],
     perceivedBy,
-    logText: profileName(draft, actorId) + "完成了" + output.action_type + "。",
+    logText: actionCompletedText(draft, actorId, output),
   });
   writeMemoriesForEvent(draft, completion);
   emitPerceivedTriggers(draft, completion);
@@ -740,7 +741,7 @@ function startSelectedRoutine(
       source: "rule",
       causeEventIds: [started.event_id],
       perceivedBy: charactersInLocation(draft, actor.location_id),
-      logText: "",
+      logText: movementTimingText(draft, actorId, selected.output),
     });
   }
   const current: CurrentAction = {
