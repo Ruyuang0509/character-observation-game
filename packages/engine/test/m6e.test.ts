@@ -19,6 +19,7 @@ import {
   issueDecision,
   movementReservationSnapshot,
   nextEventChainHash,
+  readyPendingDecisions,
   rebuildEntertainmentTolerance,
   selectRoutine,
   sha256,
@@ -268,6 +269,7 @@ describe("M6-E rules-only routine selection", () => {
     const triggers = new Map<string, typeof state.pendingDecisions[number]>();
     let firstPackageTrigger: typeof state.pendingDecisions[number] | undefined;
     let firstPackageTriggerTick: number | undefined;
+    let firstPackageWasReady = false;
     for (let tick = 0; tick < 1_500; tick += 1) {
       const stepped = advance(state, 1, new SeededRng(state.world.rng_state));
       state = stepped.newState;
@@ -289,6 +291,11 @@ describe("M6-E rules-only routine selection", () => {
             source.perceived_by.some((actorId) => actorId === pending.actor_id)) {
           firstPackageTrigger = pending;
           firstPackageTriggerTick = state.world.sim_tick;
+          firstPackageWasReady = readyPendingDecisions(state).some((ready) =>
+            ready.actor_id === pending.actor_id &&
+            ready.reason === pending.reason &&
+            ready.source_event_id === pending.source_event_id &&
+            ready.not_before_tick === pending.not_before_tick);
         }
       }
     }
@@ -302,6 +309,7 @@ describe("M6-E rules-only routine selection", () => {
     }
     expect(firstPackageTrigger).toBeDefined();
     expect(firstPackageTriggerTick).toBeLessThanOrEqual(initialTick + 600);
+    expect(firstPackageWasReady).toBe(true);
     const witnessed = state.events.find((event) =>
       event.event_id === firstPackageTrigger?.source_event_id);
     expect(witnessed).toMatchObject({
@@ -356,6 +364,8 @@ describe("M6-E rules-only routine selection", () => {
     });
     expect(dealt.newState.world.environment.flags["package_waiting_event_id"])
       .toBe(packageEvent?.event_id);
+    expect(dealt.newState.pendingDecisions.filter(isDramaticPendingDecision)).toEqual([]);
+    expect(Object.keys(dealt.newState.runtime.decisions)).toEqual([]);
 
     const stayedEmpty = advance(
       dealt.newState,
@@ -370,6 +380,67 @@ describe("M6-E rules-only routine selection", () => {
       .toBe(packageEvent?.event_id);
     expect(stayedEmpty.newState.pendingDecisions.filter(isDramaticPendingDecision)).toEqual([]);
     expect(Object.keys(stayedEmpty.newState.runtime.decisions)).toEqual([]);
+  });
+
+  it("lets reply deadlines and urgent needs outrank waiting for a co-witness", () => {
+    const base = createBuiltInSample("m6e-package-priority");
+    const allAway = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((actor) => ({ ...actor, status: "away" as const })) as WorldState["characters"],
+        environment: { ...base.world.environment, next_director_tick: base.world.sim_tick + 1 },
+      },
+    });
+    const delivered = advance(allAway, 1, new SeededRng(allAway.world.rng_state)).newState;
+    const deliveryId = delivered.world.environment.flags["package_waiting_event_id"];
+    expect(typeof deliveryId).toBe("string");
+    if (typeof deliveryId !== "string") return;
+
+    const activeAtGenkan = (urgent: boolean): EngineState => withStateHash({
+      ...delivered,
+      world: {
+        ...delivered.world,
+        characters: delivered.world.characters.map((actor) => actor.character_id === "chr_xiaoqing"
+          ? {
+              ...actor,
+              status: "active" as const,
+              location_id: "loc_genkan",
+              position: { x: 1, y: 8 },
+              needs: { ...actor.needs, hunger: urgent ? 86 : actor.needs.hunger },
+            }
+          : actor.character_id === "chr_azhe"
+            ? { ...actor, status: "active" as const }
+            : actor) as WorldState["characters"],
+      },
+      runtime: {
+        ...delivered.runtime,
+        awaitingReply: urgent
+          ? {}
+          : {
+              chr_xiaoqing: {
+                untilTick: delivered.world.sim_tick + 1,
+                sourceEventId: deliveryId,
+              },
+            },
+      },
+    });
+
+    const replyState = activeAtGenkan(false);
+    const replyProgress = advance(replyState, 1, new SeededRng(replyState.world.rng_state)).newState;
+    expect(replyProgress.pendingDecisions).toContainEqual({
+      actor_id: "chr_xiaoqing",
+      reason: "plan_complete",
+      source_event_id: deliveryId,
+      not_before_tick: replyProgress.world.sim_tick,
+    });
+    expect(replyProgress.world.characters.find((actor) =>
+      actor.character_id === "chr_xiaoqing")?.current_action).toBeNull();
+
+    const urgentState = activeAtGenkan(true);
+    const urgentProgress = advance(urgentState, 1, new SeededRng(urgentState.world.rng_state)).newState;
+    expect(urgentProgress.world.characters.find((actor) =>
+      actor.character_id === "chr_xiaoqing")?.current_action).not.toBeNull();
   });
 
   it("treats hunger 85 as scheduled routine work and hunger 86 as urgent", () => {
@@ -827,5 +898,36 @@ describe("M6-E nod and deterministic stepping", () => {
       expect(reservationAndHolderSnapshot(path))
         .toEqual(reservationAndHolderSnapshot(whole));
     }
+  });
+
+  it("moves a fresh sample identically in one 240-tick batch and 240 single ticks", () => {
+    const initial = createBuiltInSample();
+    const startingPositions = Object.fromEntries(initial.world.characters.map((actor) => [
+      actor.character_id,
+      actor.position,
+    ]));
+    const whole = advance(initial, 240, new SeededRng(initial.world.rng_state)).newState;
+    let single = initial;
+    for (let tick = 0; tick < 240; tick += 1) {
+      single = advance(single, 1, new SeededRng(single.world.rng_state)).newState;
+    }
+
+    for (const actor of whole.world.characters) {
+      expect(actor.position).not.toEqual(startingPositions[actor.character_id]);
+    }
+    expect(single.world.characters.map((actor) => ({
+      actor_id: actor.character_id,
+      position: actor.position,
+      current_action: actor.current_action,
+    }))).toEqual(whole.world.characters.map((actor) => ({
+      actor_id: actor.character_id,
+      position: actor.position,
+      current_action: actor.current_action,
+    })));
+    expect(eventsWithoutStateVersion(single.events)).toEqual(eventsWithoutStateVersion(whole.events));
+    expect(worldHash(single.world)).toBe(worldHash(whole.world));
+    expect(single.world.rng_state).toBe(whole.world.rng_state);
+    expect(single.pendingDecisions).toEqual(whole.pendingDecisions);
+    expect(reservationAndHolderSnapshot(single)).toEqual(reservationAndHolderSnapshot(whole));
   });
 });

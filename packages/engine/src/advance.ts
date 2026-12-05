@@ -57,6 +57,7 @@ import {
   profileName,
 } from "./state.js";
 import type {
+  AdvanceOptions,
   AdvanceResult,
   EngineState,
   InFlightAction,
@@ -490,6 +491,7 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   const action = draft.runtime.inFlight[actorId];
   if (character === undefined || character.current_action === null || action === undefined) return null;
   const output = action.output;
+  const hadIntent = character.short_term_intent !== null;
   const perceivedBy = charactersInLocation(draft, character.location_id);
   let extraCause: string[] = [];
   let entertainmentKind: EntertainmentKind | null = null;
@@ -586,6 +588,7 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
             entertainment_kind: entertainmentKind,
             actual_fun_reduction: actualFunReduction,
           }),
+      ...(hadIntent ? { plan_completed: true } : {}),
     },
     source: action.source,
     decisionId: action.decisionId,
@@ -637,7 +640,6 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
       };
     }
   }
-  const hadIntent = character.short_term_intent !== null;
   clearAction(draft, actorId);
   const spokeToSomeone = output.action_type === "talk_to" &&
     perceivedBy.some((id) => id !== actorId);
@@ -685,6 +687,7 @@ function startSelectedRoutine(
 ): void {
   const actor = characterById(draft, actorId);
   if (actor === undefined || actor.current_action !== null) return;
+  const occupiedAtCommit = occupiedTilesAtCommit(draft, actorId);
 
   for (const objectId of selected.reservedObjectIds) {
     draft.world = {
@@ -775,7 +778,7 @@ function startSelectedRoutine(
         originalDestination: { ...selected.destination },
         reservedTile: { ...selected.destination },
         reservationStartedTick: draft.world.sim_tick,
-        occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
+        occupiedTilesAtCommit: occupiedAtCommit,
         rerouteAttempted: false,
         destinationWaitTicks: 0,
         lastExclusivePosition: { ...actor.position },
@@ -1014,6 +1017,7 @@ export function advance(
   state: EngineState,
   ticks: number,
   rng: SeededRng,
+  options: AdvanceOptions = {},
 ): AdvanceResult {
   if (!Number.isInteger(ticks) || ticks < 0) throw new Error("ticks must be a non-negative integer.");
   if (ticks === 0) return { events: [], newState: deferBusyPendingDecisions(state) };
@@ -1048,7 +1052,6 @@ export function advance(
         isDramaticPendingDecision(pending)) ||
           Object.values(draft.runtime.decisions).some((decision) =>
             decision.actorId === character.character_id)) continue;
-      if (isHoldingForPackageWitness(draft, character.character_id)) continue;
       const awaiting = draft.runtime.awaitingReply?.[character.character_id];
       if (awaiting !== undefined) {
         if (draft.world.sim_tick < awaiting.untilTick) continue;
@@ -1065,9 +1068,14 @@ export function advance(
         });
         continue;
       }
+      // A waiting co-witness is below reply deadlines and urgent needs in the
+      // behaviour tree. It may hold only otherwise-scheduled routine work.
+      if (isHoldingForPackageWitness(draft, character.character_id) &&
+          Object.values(character.needs).every((need) => need <= 85)) continue;
       currentRng = startRoutine(draft, character.character_id, currentRng);
     }
     reconcileReservations(draft);
+    if (options.stopWhen?.(draft) === true) break;
   }
   const nextState = finalizeBatch(draft, currentRng.serialize());
   return { events: nextState.events.slice(oldEventCount), newState: nextState };

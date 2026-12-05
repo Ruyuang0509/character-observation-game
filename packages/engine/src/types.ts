@@ -141,6 +141,11 @@ export interface AdvanceResult {
   readonly newState: EngineState;
 }
 
+export interface AdvanceOptions {
+  /** Stop after the first completed tick whose resulting state matches. */
+  readonly stopWhen?: (state: EngineState) => boolean;
+}
+
 export interface CreateStateOptions {
   readonly worldConfig: WorldConfig;
   readonly profiles: CharacterProfile[];

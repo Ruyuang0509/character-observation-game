@@ -386,4 +386,25 @@ describe("M2-E fixed-seed engine liveness", () => {
       event.type === "action_started" && event.payload["action_type"] === "move_to"),
     ).toBe(true);
   });
+
+  it("keeps a quiet fixture silent while rules continue to move the household", () => {
+    const initial = createBuiltInSample("m2e-quiet-liveness");
+    const quiet = withStateHash({
+      ...initial,
+      worldConfig: { ...initial.worldConfig, event_deck: [] },
+      world: {
+        ...initial.world,
+        environment: {
+          ...initial.world.environment,
+          next_director_tick: initial.world.sim_tick + 10_000,
+        },
+      },
+    });
+    const progressed = advance(quiet, 600, new SeededRng(quiet.world.rng_state));
+
+    expect(progressed.newState.world.sim_tick).toBe(quiet.world.sim_tick + 600);
+    expect(progressed.newState.events.filter((event) => event.type === "utterance")).toEqual([]);
+    expect(progressed.newState.events.some((event) => event.type === "action_started")).toBe(true);
+    expect(progressed.newState.pendingDecisions).toEqual([]);
+  });
 });

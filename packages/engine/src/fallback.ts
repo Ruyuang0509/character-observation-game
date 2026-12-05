@@ -91,6 +91,7 @@ export function applyFallback(
       payload: {
         reason: "routine_protected",
         trigger_reason: decision.trigger.reason,
+        trigger_not_before_tick: decision.trigger.not_before_tick,
       },
       source: "fallback",
       decisionId,

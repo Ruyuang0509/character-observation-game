@@ -409,6 +409,10 @@ export function apply(
     };
   }
   const perceivedBy = charactersInLocation(draft, validated.actor.location_id);
+  const occupiedAtCommit = occupiedTilesAtCommit(draft, actorId);
+  const itemOwnerAtStart = output.item_id === "none"
+    ? null
+    : draft.runtime.items[output.item_id]?.ownerId ?? null;
   const started = emit(draft, {
     type: "action_started",
     actorId,
@@ -474,9 +478,6 @@ export function apply(
   if (!currentAction.interruptible) {
     deferActorPendingDecisions(draft, actorId, currentAction.end_tick);
   }
-  const itemOwnerAtStart = output.item_id === "none"
-    ? null
-    : draft.runtime.items[output.item_id]?.ownerId ?? null;
   const inFlight: InFlightAction = {
     output,
     proposalId: committedProposalId,
@@ -490,7 +491,7 @@ export function apply(
     originalDestination: { ...validated.destination },
     reservedTile: { ...validated.destination },
     reservationStartedTick: draft.world.sim_tick,
-    occupiedTilesAtCommit: occupiedTilesAtCommit(draft, actorId),
+    occupiedTilesAtCommit: occupiedAtCommit,
     rerouteAttempted: false,
     destinationWaitTicks: 0,
     lastExclusivePosition: { ...validated.actor.position },

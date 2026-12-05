@@ -100,6 +100,7 @@ export {
 } from "./state.js";
 export { computePendingDecisions } from "./triggers.js";
 export type {
+  AdvanceOptions,
   AdvanceResult,
   AppliedResult,
   ApplyResult,
