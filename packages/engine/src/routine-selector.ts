@@ -384,6 +384,40 @@ function isProtected(
     decision.actorId === actor.character_id && decisionId !== options.ignoreDecisionId);
 }
 
+/**
+ * Builds a deterministic rule movement to one specific location. Director
+ * beats use this to bring one eligible witness to a waiting event without
+ * creating model work before the witness is physically present.
+ */
+export function selectRoutineToLocation(
+  state: EngineState,
+  actorId: string,
+  locationId: string,
+  rng: SeededRng,
+): SelectedRoutine | null {
+  const actor = characterById(state, actorId);
+  const location = state.worldConfig.scene.locations.find((entry) =>
+    entry.location_id === locationId);
+  if (actor === undefined || location === undefined ||
+      actor.location_id === locationId || isProtected(state, actor, {})) return null;
+  const path = pathToAvailableLocation(state, actor, locationId);
+  if (path === null) return null;
+  const destination = path[path.length - 1] ?? actor.position;
+  return {
+    kind: "stroll",
+    output: routineOutput("move_to", locationId),
+    rng,
+    path,
+    destination: { ...destination },
+    targetLocationId: locationId,
+    duration: pathDuration(state, path),
+    reservedObjectIds: [],
+    interruptible: true,
+    activityLabel: "前往查看動靜",
+    targetLabel: location.name,
+  };
+}
+
 export function selectRoutine(
   state: EngineState,
   actorId: string,

@@ -262,9 +262,12 @@ describe("M6-E rules-only routine selection", () => {
       .toBe(false);
   });
 
-  it("reaches a committed dramatic trigger in 1,500 single-tick advances", () => {
+  it("reaches a witnessed, cause-backed dramatic trigger within 600 ticks", () => {
     let state = createBuiltInSample();
+    const initialTick = state.world.sim_tick;
     const triggers = new Map<string, typeof state.pendingDecisions[number]>();
+    let firstPackageTrigger: typeof state.pendingDecisions[number] | undefined;
+    let firstPackageTriggerTick: number | undefined;
     for (let tick = 0; tick < 1_500; tick += 1) {
       const stepped = advance(state, 1, new SeededRng(state.world.rng_state));
       state = stepped.newState;
@@ -276,20 +279,57 @@ describe("M6-E rules-only routine selection", () => {
           pending.source_event_id,
           pending.not_before_tick,
         ].join("::"), pending);
+        const source = state.events.find((event) =>
+          event.event_id === pending.source_event_id &&
+          event.run_id === state.world.run_id);
+        if (firstPackageTrigger === undefined &&
+            pending.reason === "perceived_event" &&
+            source?.type === "environment_event" &&
+            source.payload["kind"] === "env_package_arrives" &&
+            source.perceived_by.some((actorId) => actorId === pending.actor_id)) {
+          firstPackageTrigger = pending;
+          firstPackageTriggerTick = state.world.sim_tick;
+        }
       }
     }
 
-    expect(triggers.size).toBeGreaterThan(0);
+    expect(triggers.size).toBe(2);
     for (const pending of triggers.values()) {
       const source = state.events.find((event) =>
         event.event_id === pending.source_event_id &&
         event.run_id === state.world.run_id);
       expect(source).toBeDefined();
     }
+    expect(firstPackageTrigger).toBeDefined();
+    expect(firstPackageTriggerTick).toBeLessThanOrEqual(initialTick + 600);
+    const witnessed = state.events.find((event) =>
+      event.event_id === firstPackageTrigger?.source_event_id);
+    expect(witnessed).toMatchObject({
+      type: "environment_event",
+      source: "director",
+      payload: {
+        kind: "env_package_arrives",
+        phase: "noticed",
+      },
+    });
+    expect(witnessed?.perceived_by).toContain(firstPackageTrigger?.actor_id);
+    expect(witnessed?.cause_event_ids).toHaveLength(1);
+    const delivery = state.events.find((event) =>
+      event.event_id === witnessed?.cause_event_ids[0]);
+    expect(delivery).toMatchObject({
+      type: "environment_event",
+      source: "director",
+      payload: { kind: "env_package_arrives" },
+      perceived_by: [],
+    });
   });
 
-  it("commits an unwitnessed package without creating dramatic work", () => {
+  it("keeps one unwitnessed package across multiple cooldowns without dramatic work", () => {
     const base = createBuiltInSample("m6e-empty-genkan");
+    const packageTemplate = base.worldConfig.event_deck.find((entry) =>
+      entry.template_id === "env_package_arrives");
+    expect(packageTemplate).toBeDefined();
+    if (packageTemplate === undefined) return;
     const empty = withStateHash({
       ...base,
       world: {
@@ -309,9 +349,27 @@ describe("M6-E rules-only routine selection", () => {
       event.type === "environment_event" &&
       event.payload["kind"] === "env_package_arrives");
 
-    expect(packageEvent).toMatchObject({ actor_id: null, perceived_by: [] });
-    expect(dealt.newState.pendingDecisions.filter(isDramaticPendingDecision)).toEqual([]);
-    expect(Object.keys(dealt.newState.runtime.decisions)).toEqual([]);
+    expect(packageEvent).toMatchObject({
+      actor_id: null,
+      source: "director",
+      perceived_by: [],
+    });
+    expect(dealt.newState.world.environment.flags["package_waiting_event_id"])
+      .toBe(packageEvent?.event_id);
+
+    const stayedEmpty = advance(
+      dealt.newState,
+      packageTemplate.cooldown_ticks * 3,
+      new SeededRng(dealt.newState.world.rng_state),
+    );
+    const packageEvents = stayedEmpty.newState.events.filter((event) =>
+      event.type === "environment_event" &&
+      event.payload["kind"] === "env_package_arrives");
+    expect(packageEvents).toHaveLength(1);
+    expect(stayedEmpty.newState.world.environment.flags["package_waiting_event_id"])
+      .toBe(packageEvent?.event_id);
+    expect(stayedEmpty.newState.pendingDecisions.filter(isDramaticPendingDecision)).toEqual([]);
+    expect(Object.keys(stayedEmpty.newState.runtime.decisions)).toEqual([]);
   });
 
   it("treats hunger 85 as scheduled routine work and hunger 86 as urgent", () => {

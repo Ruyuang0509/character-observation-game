@@ -380,7 +380,7 @@ describe("M2-E fixed-seed engine liveness", () => {
     expect(state.world.sim_tick).toBe(initialTick + 600);
     expect(rejected).toBe(0);
     expect(state.events.length).toBeGreaterThan(100);
-    expect(state.events.some((event) => event.type === "utterance")).toBe(false);
+    expect(state.events.some((event) => event.type === "utterance")).toBe(true);
     expect(state.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
     expect(state.events.some((event) =>
       event.type === "action_started" && event.payload["action_type"] === "move_to"),
