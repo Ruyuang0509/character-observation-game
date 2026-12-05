@@ -16,6 +16,10 @@ const progressScale = Math.min(1, RUN_DURATION_MS / DEFAULT_DURATION_MS);
 const MIN_TICK_ADVANCE = Math.max(1, Math.floor(1_500 * progressScale));
 const MIN_COMMITTED_EVENTS = Math.max(1, Math.floor(100 * progressScale));
 const MIN_PROVIDER_CALLS = Math.max(1, Math.floor(10 * progressScale));
+const MIN_DRAMATIC_REQUESTS = Math.max(1, Math.floor(10 * progressScale));
+const DRAMATIC_REASONS = new Set(["addressed", "interrupted", "perceived_event", "thread_beat", "plan_complete"]);
+const DECISIONS_PATH = /^\/v1\/runs\/[^/]+\/decisions$/u;
+const PROPOSAL_PATH = /^\/v1\/runs\/[^/]+\/decisions\/([^/]+)\/proposals$/u;
 
 const APP_ERROR_STATUSES = [
   "伺服器暫時無法完成請求。",
@@ -98,6 +102,10 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   const clientErrorCounts = new Map<string, number>();
   const handled4xxResponses = new Map<string, number>();
   const responseInspections: Array<Promise<void>> = [];
+  // decision_id -> the trigger the server recorded when it issued the lease.
+  const leaseTriggers = new Map<string, { reason: string; sourceEventId: string | null }>();
+  // One entry per proposal POST, i.e. per provider request whose output reached the server.
+  const proposalDecisionIds: string[] = [];
 
   await context.route("**/*", async (route) => {
     const host = new URL(route.request().url()).hostname;
@@ -115,9 +123,28 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
       consoleErrors.push({ text: message.text(), url: message.location().url });
     }
   });
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    const proposal = PROPOSAL_PATH.exec(url.pathname);
+    if (request.method() === "POST" && proposal !== null) {
+      proposalDecisionIds.push(decodeURIComponent(proposal[1] ?? ""));
+    }
+  });
   page.on("response", (response) => {
     const url = new URL(response.url());
     if (!isV1Url(url)) return;
+    if (response.request().method() === "POST" && DECISIONS_PATH.test(url.pathname) && response.status() >= 200 && response.status() < 300 && response.status() !== 204) {
+      responseInspections.push(response.json()
+        .then((body: unknown) => {
+          if (!isRecord(body) || typeof body["decision_id"] !== "string") return;
+          const trigger = isRecord(body["trigger"]) ? body["trigger"] : null;
+          leaseTriggers.set(body["decision_id"], {
+            reason: typeof trigger?.["reason"] === "string" ? trigger["reason"] : "(none)",
+            sourceEventId: typeof trigger?.["source_event_id"] === "string" ? trigger["source_event_id"] : null,
+          });
+        })
+        .catch(() => undefined));
+    }
     if (response.status() >= 500) {
       serverErrors.push(`${response.status()} ${url.pathname}`);
       return;
@@ -198,6 +225,29 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
     event.type === "action_started" && event.payload["action_type"] === "move_to"),
   ).toBe(true);
   expect(providerCalls).toBeGreaterThanOrEqual(MIN_PROVIDER_CALLS);
+
+  // Hard count of model requests with a real dramatic cause: every proposal is attributed to the
+  // trigger the server recorded for its lease, and the cause must be an event the server committed.
+  await Promise.all(responseInspections);
+  const committedIds = new Set(events.map((event) => event.event_id));
+  const byReason = new Map<string, number>();
+  let dramaticWithCommittedSource = 0;
+  let unattributed = 0;
+  for (const decisionId of proposalDecisionIds) {
+    const trigger = leaseTriggers.get(decisionId);
+    if (trigger === undefined) {
+      unattributed += 1;
+      continue;
+    }
+    const committedSource = trigger.sourceEventId !== null && committedIds.has(trigger.sourceEventId);
+    const key = `${trigger.reason}${committedSource ? "" : "（來源未提交）"}`;
+    byReason.set(key, (byReason.get(key) ?? 0) + 1);
+    if (DRAMATIC_REASONS.has(trigger.reason) && committedSource) dramaticWithCommittedSource += 1;
+  }
+  const reasonCounts = Object.fromEntries([...byReason.entries()].sort(([left], [right]) => left.localeCompare(right)));
+  console.info(`[驗收 1] 提案 ${proposalDecisionIds.length} 筆（供應商請求 ${providerCalls} 次），依租約起因：${JSON.stringify(reasonCounts)}，無法對應租約 ${unattributed} 筆`);
+  console.info(`[驗收 1] 有已提交來源事件的戲劇起因請求：${dramaticWithCommittedSource}`);
+  expect(dramaticWithCommittedSource).toBeGreaterThanOrEqual(MIN_DRAMATIC_REQUESTS);
 
   await page.getByRole("button", { name: "儲存" }).click();
   await expect(page.getByText("已儲存目前進度。")).toBeVisible();
