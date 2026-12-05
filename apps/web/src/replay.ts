@@ -17,7 +17,7 @@ export interface PreparedReplay extends PlayerSnapshot {
 
 export function prepareReplay(
   snapshot: SaveSnapshot,
-  initialPositions: Readonly<Record<string, Position>>,
+  initialState: WorldState | Readonly<Record<string, Position>>,
   checkpoints: ReadonlyMap<number, WorldState>,
 ): PreparedReplay {
   // Verify every saved state version before creating the playback prefix. The
@@ -38,7 +38,7 @@ export function prepareReplay(
     comparisons.push({ stateVersion: version, expected, actual, matches: expected === actual });
   }
 
-  const player = new PrefixPlayer(initialPositions);
+  const player = new PrefixPlayer(initialState);
   player.enqueue(snapshot.events);
   const displayed = player.playAvailable();
   const isCompletePrefix = displayed.length === snapshot.events.length;

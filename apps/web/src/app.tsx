@@ -1,4 +1,4 @@
-import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG } from "@cog/engine";
+import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG, createBuiltInSample } from "@cog/engine";
 import {
   AnthropicFetchClient,
   AnthropicProvider,
@@ -14,7 +14,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CharacterProfile,
   CommittedEvent,
-  Position,
   SaveSnapshot,
   UsageReport,
   WorldConfig,
@@ -31,7 +30,7 @@ import {
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
 import { MockProvider, type MockMode } from "./mock-provider.js";
-import { PrefixPlayer } from "./player.js";
+import { PrefixPlayer, type PlayerSnapshot } from "./player.js";
 import { prepareReplay } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
 import {
@@ -49,6 +48,35 @@ import {
 const RUN_STORAGE = "cog.current-run";
 type ProviderKind = "mock" | "anthropic";
 
+async function allCommittedEvents(client: ApiClient): Promise<CommittedEvent[]> {
+  const events: CommittedEvent[] = [];
+  let afterSeq = 0;
+  while (true) {
+    const page = await client.events(afterSeq, 500);
+    events.push(...page.events);
+    if (page.events.length < 500 || page.next_after_seq <= afterSeq) return events;
+    afterSeq = page.next_after_seq;
+  }
+}
+
+function replayInitialState(
+  worldConfig: WorldConfig,
+  currentState: WorldState,
+  seed = "5f2c9a7e13b40d68",
+): WorldState {
+  if (worldConfig.world_id !== BUILT_IN_WORLD_CONFIG.world_id ||
+      worldConfig.scene.scene_id !== BUILT_IN_WORLD_CONFIG.scene.scene_id ||
+      worldConfig.content_version !== BUILT_IN_WORLD_CONFIG.content_version) {
+    return currentState;
+  }
+  const initial = createBuiltInSample(seed).world;
+  const initialCharacterIds = initial.characters.map((entry) => entry.character_id).sort();
+  const currentCharacterIds = currentState.characters.map((entry) => entry.character_id).sort();
+  return JSON.stringify(initialCharacterIds) === JSON.stringify(currentCharacterIds)
+    ? initial
+    : currentState;
+}
+
 const EMPTY_USAGE_TOTALS: UsageTotals = {
   inputTokens: 0,
   cacheCreationInputTokens: 0,
@@ -57,13 +85,6 @@ const EMPTY_USAGE_TOTALS: UsageTotals = {
   estimatedUsd: 0,
   cacheHitRate: 0,
 };
-
-function positionsFrom(state: WorldState): Record<string, Position> {
-  return Object.fromEntries(state.characters.map((character) => [
-    character.character_id,
-    { ...character.position },
-  ]));
-}
 
 function actionLabel(type: string | undefined): string {
   const labels: Record<string, string> = {
@@ -113,8 +134,11 @@ function limitText(value: number): string {
 
 export function App(): React.JSX.Element {
   const [world, setWorld] = useState<WorldState | null>(null);
-  const [displayedEvents, setDisplayedEvents] = useState<CommittedEvent[]>([]);
-  const [renderedPositions, setRenderedPositions] = useState<Record<string, Position>>({});
+  const [displaySnapshot, setDisplaySnapshot] = useState<PlayerSnapshot>(
+    () => new PrefixPlayer().snapshot(),
+  );
+  const displayedEvents = displaySnapshot.displayed;
+  const renderedPositions = displaySnapshot.renderedPositions;
   const [paused, setPaused] = useState(true);
   const [speed, setSpeed] = useState<SimulationSpeed>(1);
   const [mode, setMode] = useState<MockMode>("normal");
@@ -304,8 +328,7 @@ export function App(): React.JSX.Element {
         }
         player.current.playAvailable();
         const played = player.current.snapshot();
-        setDisplayedEvents([...played.displayed]);
-        setRenderedPositions({ ...played.renderedPositions });
+        setDisplaySnapshot(played);
         if (wasPaused) current.pause();
       },
       flushDecisions: async () => { await scheduler.current?.flush(); },
@@ -384,8 +407,7 @@ export function App(): React.JSX.Element {
         return;
       }
       const snapshot = player.current.snapshot();
-      setDisplayedEvents([...snapshot.displayed]);
-      setRenderedPositions({ ...snapshot.renderedPositions });
+      setDisplaySnapshot(snapshot);
       syncDebug();
       if (replaying && !player.current.isAnimating) finishReplay();
     }, Math.max(16, 120 / speed));
@@ -445,17 +467,14 @@ export function App(): React.JSX.Element {
           summary.usage,
         );
         restoreRunUsage(restoredUsage);
-        const events = await api.current.events();
-        initialState.current = summary.state;
+        const events = await allCommittedEvents(api.current);
+        initialState.current = replayInitialState(attachedWorldConfig, summary.state);
         setActiveWorldConfig(attachedWorldConfig);
         setWorld(summary.state);
         versionStates.current.set(summary.state.state_version, summary.state);
-        player.current.reset(positionsFrom(summary.state), summary.state.sim_tick);
-        player.current.enqueue(events.events);
-        player.current.playAvailable();
+        player.current.restoreCheckpoint(summary.state, events);
         const snapshot = player.current.snapshot();
-        setDisplayedEvents([...snapshot.displayed]);
-        setRenderedPositions({ ...snapshot.renderedPositions });
+        setDisplaySnapshot(snapshot);
         setStatus("已接續上次的遊戲局。");
         syncDebug();
       } catch (error) {
@@ -482,10 +501,9 @@ export function App(): React.JSX.Element {
       initialState.current = created.state;
       versionStates.current.clear();
       versionStates.current.set(created.state.state_version, created.state);
-      player.current.reset(positionsFrom(created.state), created.state.sim_tick);
+      player.current.reset(created.state);
       player.current.enqueue(created.events);
-      setDisplayedEvents([]);
-      setRenderedPositions(positionsFrom(created.state));
+      setDisplaySnapshot(player.current.snapshot());
       setActiveWorldConfig(builtInWorldConfig);
       setWorld(created.state);
       setLockLost(false);
@@ -527,15 +545,10 @@ export function App(): React.JSX.Element {
       const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       scheduler.current?.pause();
       await api.current.load(lastSaveId);
-      const base = initialState.current ?? snapshot.state;
-      player.current.reset(positionsFrom(base), base.sim_tick);
-      player.current.enqueue(snapshot.events);
-      player.current.resume();
-      player.current.playAvailable();
+      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       player.current.pause();
       const played = player.current.snapshot();
-      setDisplayedEvents([...played.displayed]);
-      setRenderedPositions({ ...played.renderedPositions });
+      setDisplaySnapshot(played);
       setActiveWorldConfig(loadedWorldConfig);
       setWorld(snapshot.state);
       setStatus("已讀取存檔。");
@@ -555,18 +568,17 @@ export function App(): React.JSX.Element {
     replayResult.current = null;
     setStatus("正在驗證回放狀態雜湊。");
     const base = initialState.current ?? lastExport.state;
-    const prepared = prepareReplay(lastExport, positionsFrom(base), versionStates.current);
+    const prepared = prepareReplay(lastExport, base, versionStates.current);
     replayResult.current = prepared.matches;
     setReplayMatches(prepared.matches);
     if (import.meta.env.DEV && window.__cog !== undefined) {
       window.__cog.replayComparisons = [...prepared.comparisons];
     }
-    player.current.reset(positionsFrom(base), base.sim_tick);
+    player.current.reset(base);
     player.current.enqueue(prepared.displayed);
     player.current.resume();
     const replayStart = player.current.snapshot();
-    setDisplayedEvents([]);
-    setRenderedPositions({ ...replayStart.renderedPositions });
+    setDisplaySnapshot(replayStart);
     setStatus(prepared.matches
       ? "雜湊驗證完成，正從第一個事件依序回放。"
       : "回放偵測到狀態雜湊不一致。");
@@ -578,8 +590,7 @@ export function App(): React.JSX.Element {
     player.current.resume();
     player.current.playAvailable();
     const played = player.current.snapshot();
-    setDisplayedEvents([...played.displayed]);
-    setRenderedPositions({ ...played.renderedPositions });
+    setDisplaySnapshot(played);
     finishReplay();
   }, [finishReplay, replaying]);
 
@@ -590,11 +601,11 @@ export function App(): React.JSX.Element {
       const imported = await api.current.importSave(snapshot);
       resetRunUsage();
       localStorage.setItem(RUN_STORAGE, imported.run_id);
-      initialState.current = snapshot.state;
-      player.current.reset(positionsFrom(snapshot.state), snapshot.state.sim_tick);
+      initialState.current = replayInitialState(importedWorldConfig, snapshot.state, snapshot.seed);
+      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       setActiveWorldConfig(importedWorldConfig);
       setWorld(snapshot.state);
-      setRenderedPositions(positionsFrom(snapshot.state));
+      setDisplaySnapshot(player.current.snapshot());
       setLastSaveId(imported.save_id);
       setLastExport(snapshot);
       setStatus("存檔已匯入成新的遊戲局。");

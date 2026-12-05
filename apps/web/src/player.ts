@@ -1,12 +1,34 @@
-import type { CommittedEvent, Position } from "@cog/contracts";
+import type { CommittedEvent, Position, WorldState } from "@cog/contracts";
 import { pathIndexAtTick } from "@cog/engine";
 
 export { pathIndexAtTick } from "@cog/engine";
 
-export interface PlayerSnapshot {
+export interface DisplayObjectState {
+  readonly object_id: string;
+  readonly occupied_by: readonly string[];
+}
+
+export interface DisplayItemState {
+  readonly item_id: string;
+  readonly holder: {
+    readonly kind: "character" | "object" | "location" | "consumed";
+    readonly id: string;
+  };
+}
+
+export interface DisplayProjection {
+  readonly simTick: number;
+  readonly renderedPositions: Readonly<Record<string, Position>>;
+  readonly objects: readonly DisplayObjectState[];
+  readonly items: readonly DisplayItemState[];
+  readonly environment: {
+    readonly weather: WorldState["environment"]["weather"];
+  };
+}
+
+export interface PlayerSnapshot extends DisplayProjection {
   readonly displayed: readonly CommittedEvent[];
   readonly displayTick: number;
-  readonly renderedPositions: Readonly<Record<string, Position>>;
 }
 
 interface MovementPath {
@@ -15,6 +37,21 @@ interface MovementPath {
   readonly endTick: number;
   readonly ticksPerTile?: number;
 }
+
+interface MutableDisplayProjection {
+  simTick: number;
+  readonly positions: Record<string, Position>;
+  readonly objects: Map<string, string[]>;
+  readonly items: Map<string, DisplayItemState["holder"]>;
+  weather: WorldState["environment"]["weather"];
+  readonly latestMovement: Map<string, MovementPath>;
+}
+
+type InitialDisplayState = WorldState | Readonly<Record<string, Position>>;
+
+const WEATHER_VALUES = new Set<WorldState["environment"]["weather"]>([
+  "clear", "cloudy", "rain", "storm", "hot", "cold",
+]);
 
 function movementPath(event: CommittedEvent): MovementPath | null {
   const rawPath = event.payload["path"];
@@ -35,20 +72,169 @@ function movementPath(event: CommittedEvent): MovementPath | null {
   };
 }
 
+function isWorldState(value: InitialDisplayState): value is WorldState {
+  return "sim_tick" in value && "characters" in value && Array.isArray(value.characters);
+}
+
+function createMutableProjection(
+  initial: InitialDisplayState,
+  initialTick: number,
+): MutableDisplayProjection {
+  if (!isWorldState(initial)) {
+    return {
+      simTick: initialTick,
+      positions: Object.fromEntries(
+        Object.entries(initial).map(([id, position]) => [id, { ...position }]),
+      ),
+      objects: new Map(),
+      items: new Map(),
+      weather: "clear",
+      latestMovement: new Map(),
+    };
+  }
+  return {
+    simTick: initial.sim_tick,
+    positions: Object.fromEntries(initial.characters.map((character) => [
+      character.character_id,
+      { ...character.position },
+    ])),
+    objects: new Map(initial.objects.map((object) => [
+      object.object_id,
+      [...object.occupied_by],
+    ])),
+    items: new Map(initial.items.map((item) => [
+      item.item_id,
+      { ...item.holder },
+    ])),
+    weather: initial.environment.weather,
+    latestMovement: new Map(),
+  };
+}
+
+function snapshotProjection(projection: MutableDisplayProjection): DisplayProjection {
+  return {
+    simTick: projection.simTick,
+    renderedPositions: Object.fromEntries(
+      Object.entries(projection.positions).map(([id, position]) => [id, { ...position }]),
+    ),
+    objects: [...projection.objects].map(([objectId, occupiedBy]) => ({
+      object_id: objectId,
+      occupied_by: [...occupiedBy],
+    })),
+    items: [...projection.items].map(([itemId, holder]) => ({
+      item_id: itemId,
+      holder: { ...holder },
+    })),
+    environment: { weather: projection.weather },
+  };
+}
+
+function updateRenderedPositions(projection: MutableDisplayProjection): void {
+  for (const [actorId, movement] of projection.latestMovement) {
+    const index = pathIndexAtTick(
+      movement.path.length,
+      movement.startedTick,
+      movement.endTick,
+      projection.simTick,
+      movement.ticksPerTile,
+    );
+    const position = index === null ? undefined : movement.path[index];
+    if (position !== undefined) projection.positions[actorId] = { ...position };
+  }
+}
+
+function reserveObjects(projection: MutableDisplayProjection, event: CommittedEvent): void {
+  if (event.type !== "action_started" || event.actor_id === null) return;
+  const rawObjectIds = event.payload["reserved_object_ids"];
+  if (!Array.isArray(rawObjectIds)) return;
+  for (const objectId of rawObjectIds) {
+    if (typeof objectId !== "string") continue;
+    const occupiedBy = projection.objects.get(objectId);
+    if (occupiedBy === undefined || occupiedBy.includes(event.actor_id)) continue;
+    occupiedBy.push(event.actor_id);
+  }
+}
+
+function releaseObjects(projection: MutableDisplayProjection, event: CommittedEvent): void {
+  if ((event.type !== "action_completed" && event.type !== "action_interrupted") ||
+      event.actor_id === null) return;
+  for (const [objectId, occupiedBy] of projection.objects) {
+    if (!occupiedBy.includes(event.actor_id)) continue;
+    projection.objects.set(objectId, occupiedBy.filter((actorId) => actorId !== event.actor_id));
+  }
+}
+
+function updateItemHolder(projection: MutableDisplayProjection, event: CommittedEvent): void {
+  const itemId = event.payload["item_id"];
+  if (typeof itemId !== "string" || !projection.items.has(itemId)) return;
+  if (event.type === "item_transferred") {
+    const targetId = event.payload["to_id"];
+    if (typeof targetId === "string") {
+      projection.items.set(itemId, { kind: "character", id: targetId });
+    }
+    return;
+  }
+  if (event.type !== "action_completed" || event.payload["action_type"] !== "use_item") return;
+  const actorId = event.actor_id;
+  const targetId = event.payload["target_id"];
+  const itemMode = event.payload["item_mode"];
+  if (itemMode === "consume" && actorId !== null) {
+    projection.items.set(itemId, { kind: "consumed", id: actorId });
+  } else if (itemMode === "give" && typeof targetId === "string") {
+    projection.items.set(itemId, { kind: "character", id: targetId });
+  } else if (typeof targetId === "string") {
+    projection.items.set(itemId, {
+      kind: projection.objects.has(targetId) ? "object" : "location",
+      id: targetId,
+    });
+  }
+}
+
+function updateWeather(projection: MutableDisplayProjection, event: CommittedEvent): void {
+  if (event.type !== "environment_event") return;
+  const weather = event.payload["weather"];
+  if (typeof weather === "string" &&
+      WEATHER_VALUES.has(weather as WorldState["environment"]["weather"])) {
+    projection.weather = weather as WorldState["environment"]["weather"];
+  }
+}
+
+function applyDisplayEvent(projection: MutableDisplayProjection, event: CommittedEvent): void {
+  projection.simTick = Math.max(projection.simTick, event.tick);
+  if (event.actor_id !== null) {
+    const movement = movementPath(event);
+    if (movement !== null) projection.latestMovement.set(event.actor_id, movement);
+  }
+  updateRenderedPositions(projection);
+  reserveObjects(projection, event);
+  releaseObjects(projection, event);
+  updateItemHolder(projection, event);
+  updateWeather(projection, event);
+  if (event.actor_id !== null &&
+      (event.type === "action_completed" || event.type === "action_interrupted")) {
+    projection.latestMovement.delete(event.actor_id);
+  }
+}
+
+/** Deterministic projection shared by live playback, seek/rebuild, and replay. */
+export function projectDisplayState(
+  initialState: WorldState,
+  eventPrefix: readonly CommittedEvent[],
+): DisplayProjection {
+  const projection = createMutableProjection(initialState, initialState.sim_tick);
+  for (const event of eventPrefix) applyDisplayEvent(projection, event);
+  return snapshotProjection(projection);
+}
+
 export class PrefixPlayer {
   private readonly committed = new Map<number, CommittedEvent>();
   private readonly displayedEvents: CommittedEvent[] = [];
-  private readonly positions: Record<string, Position> = {};
-  private readonly latestMovement = new Map<string, MovementPath>();
+  private projection: MutableDisplayProjection;
   private nextSeq = 1;
-  private currentDisplayTick = 0;
   private paused = false;
 
-  constructor(initialPositions: Readonly<Record<string, Position>> = {}, initialTick = 0) {
-    this.currentDisplayTick = initialTick;
-    for (const [id, position] of Object.entries(initialPositions)) {
-      this.positions[id] = { ...position };
-    }
+  constructor(initial: InitialDisplayState = {}, initialTick = 0) {
+    this.projection = createMutableProjection(initial, initialTick);
   }
 
   get isAnimating(): boolean {
@@ -66,25 +252,7 @@ export class PrefixPlayer {
     this.committed.delete(this.nextSeq);
     this.displayedEvents.push(event);
     this.nextSeq += 1;
-    this.currentDisplayTick = Math.max(this.currentDisplayTick, event.tick);
-    if (event.actor_id !== null) {
-      const movement = movementPath(event);
-      if (movement !== null) this.latestMovement.set(event.actor_id, movement);
-    }
-    for (const [actorId, movement] of this.latestMovement) {
-      const index = pathIndexAtTick(
-        movement.path.length,
-        movement.startedTick,
-        movement.endTick,
-        this.currentDisplayTick,
-        movement.ticksPerTile,
-      );
-      const position = index === null ? undefined : movement.path[index];
-      if (position !== undefined) this.positions[actorId] = { ...position };
-    }
-    if (event.actor_id !== null && event.type === "action_interrupted") {
-      this.latestMovement.delete(event.actor_id);
-    }
+    applyDisplayEvent(this.projection, event);
     return event;
   }
 
@@ -105,23 +273,27 @@ export class PrefixPlayer {
     this.paused = false;
   }
 
-  reset(initialPositions: Readonly<Record<string, Position>> = {}, initialTick = 0): void {
+  reset(initial: InitialDisplayState = {}, initialTick = 0): void {
     this.committed.clear();
     this.displayedEvents.splice(0);
-    this.latestMovement.clear();
-    for (const key of Object.keys(this.positions)) delete this.positions[key];
-    for (const [id, position] of Object.entries(initialPositions)) this.positions[id] = { ...position };
+    this.projection = createMutableProjection(initial, initialTick);
     this.nextSeq = 1;
-    this.currentDisplayTick = initialTick;
+  }
+
+  /** Restore a save/server checkpoint without folding its older log over newer state. */
+  restoreCheckpoint(state: WorldState, displayedPrefix: readonly CommittedEvent[]): void {
+    this.committed.clear();
+    this.displayedEvents.splice(0, this.displayedEvents.length, ...displayedPrefix);
+    this.projection = createMutableProjection(state, state.sim_tick);
+    this.nextSeq = state.last_event_seq + 1;
   }
 
   snapshot(): PlayerSnapshot {
+    const projection = snapshotProjection(this.projection);
     return {
+      ...projection,
       displayed: [...this.displayedEvents],
-      displayTick: this.currentDisplayTick,
-      renderedPositions: Object.fromEntries(
-        Object.entries(this.positions).map(([id, position]) => [id, { ...position }]),
-      ),
+      displayTick: projection.simTick,
     };
   }
 }
