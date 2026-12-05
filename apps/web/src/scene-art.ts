@@ -1,4 +1,4 @@
-import type { CommittedEvent, WorldConfig } from "@cog/contracts";
+import type { CommittedEvent, Position, WorldConfig } from "@cog/contracts";
 
 import bundledSceneArt from "./scene-art.v1.json" with { type: "json" };
 import type { DisplayProjection } from "./player.js";
@@ -231,10 +231,63 @@ const FACING_VALUES = [
   "north", "east", "south", "west",
   "north_west", "north_east", "south_west", "south_east",
 ] as const;
-const LAYER_ORDER = [
+export const SCENE_LAYER_ORDER = [
   "floor", "wall_shadow", "furniture", "decor", "life_traces",
   "lamp_pools_dim_overlay", "characters", "focus_marker", "dom_bubbles",
 ] as const satisfies readonly SceneLayer[];
+export const STATIC_CACHE_LAYERS = SCENE_LAYER_ORDER.slice(0, 4);
+export const STATIC_CACHE_TEXTURE_COUNT = 1;
+
+export interface SceneTickerLike {
+  readonly start: () => void;
+  readonly stop: () => void;
+}
+
+export interface SceneTickerApplicationLike {
+  readonly ticker?: SceneTickerLike;
+  readonly render: () => void;
+}
+
+/**
+ * Apply the paused/running state only after Pixi has installed its ticker.
+ * Returning false lets the caller retry after the asynchronous Application
+ * initialisation finishes instead of dereferencing a missing ticker.
+ */
+export function applySceneTickerState(
+  app: SceneTickerApplicationLike | null | undefined,
+  isInitialised: boolean,
+  paused: boolean,
+): boolean {
+  if (!isInitialised || app?.ticker === undefined) return false;
+  if (paused) {
+    app.ticker.stop();
+    app.render();
+  } else {
+    app.ticker.start();
+  }
+  return true;
+}
+
+/** Event rows are a replay surface, so the engine-authored text is never rewritten here. */
+export function formatCommittedEventText(event: CommittedEvent): string {
+  return event.log_text;
+}
+
+export interface SceneEventReferenceAttributes {
+  readonly "data-scene-event-id": string;
+}
+
+/**
+ * Scene bubbles remain correlated with their committed event without joining
+ * the chronological `[data-event-id]` stream owned by the event log.
+ */
+export function sceneEventReferenceAttributes(
+  eventId: string,
+): SceneEventReferenceAttributes {
+  return { "data-scene-event-id": eventId };
+}
+
+const LAYER_ORDER = SCENE_LAYER_ORDER;
 const BANDS = ["day", "dusk", "night", "late_night"] as const;
 const WEATHER_GROUPS = ["clear", "rain"] as const;
 const PALETTE_VALUES = {
@@ -1420,7 +1473,11 @@ export function countCompletedAffordance(
   return count;
 }
 
-function timeBandAt(art: SceneArtV1, simTick: number): string {
+export type SceneTimeBand = SceneArtV1["lighting"]["time_bands"][number]["band"];
+export type SceneWeatherGroup = SceneArtV1["lighting"]["states"][number]["weather"];
+export type SceneLightingState = SceneArtV1["lighting"]["states"][number];
+
+export function sceneTimeBandAt(art: SceneArtV1, simTick: number): SceneTimeBand {
   const minute = ((simTick % 1440) + 1440) % 1440;
   const band = art.lighting.time_bands.find((entry) =>
     entry.start_minute < entry.end_minute
@@ -1430,6 +1487,835 @@ function timeBandAt(art: SceneArtV1, simTick: number): string {
     throw new Error("生活痕跡無法解析 sim_tick=" + simTick + " 的時段");
   }
   return band.band;
+}
+
+export function sceneWeatherGroup(weather: string): SceneWeatherGroup {
+  return weather === "rain" || weather === "storm" ? "rain" : "clear";
+}
+
+/** Resolve the exact, data-authored entry in the four-times-of-day by weather matrix. */
+export function resolveSceneLighting(
+  art: SceneArtV1,
+  simTick: number,
+  weather: string,
+): SceneLightingState {
+  const band = sceneTimeBandAt(art, simTick);
+  const weatherGroup = sceneWeatherGroup(weather);
+  const state = art.lighting.states.find((entry) =>
+    entry.band === band && entry.weather === weatherGroup);
+  if (state === undefined) {
+    throw new Error(`場景燈光缺少 ${band} × ${weatherGroup} 狀態`);
+  }
+  return state;
+}
+
+export const SCENE_ANIMATION_KEYS = [
+  "cook",
+  "open_fridge",
+  "sit",
+  "watch_screen",
+  "talk_gesture",
+  "walk",
+  "idle",
+  "sleep",
+  "work_desk",
+  "wash",
+] as const;
+
+export type SceneAnimationKey = typeof SCENE_ANIMATION_KEYS[number];
+
+export interface ActiveSceneAnimation {
+  readonly key: SceneAnimationKey;
+  readonly startedEventId?: string;
+  readonly objectId?: string;
+  readonly destination?: ScenePosition;
+}
+
+function isSceneAnimationKey(value: string): value is SceneAnimationKey {
+  return (SCENE_ANIMATION_KEYS as readonly string[]).includes(value);
+}
+
+function eventPosition(value: unknown): ScenePosition | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const position = value as Record<string, unknown>;
+  return Number.isInteger(position["x"]) && Number.isInteger(position["y"])
+    ? { x: position["x"] as number, y: position["y"] as number }
+    : undefined;
+}
+
+function animationFromStartedEvent(
+  worldConfig: WorldConfig,
+  event: CommittedEvent,
+): ActiveSceneAnimation {
+  const rawPath = event.payload["path"];
+  const destination = eventPosition(Array.isArray(rawPath) ? rawPath.at(-1) : undefined);
+  const affordanceId = event.payload["affordance_id"];
+  if (typeof affordanceId === "string") {
+    for (const object of worldConfig.scene.objects) {
+      const affordance = object.affordances.find((entry) =>
+        entry.affordance_id === affordanceId);
+      if (affordance !== undefined && isSceneAnimationKey(affordance.animation_key)) {
+        return {
+          key: affordance.animation_key,
+          startedEventId: event.event_id,
+          objectId: object.object_id,
+          ...(destination === undefined ? {} : { destination }),
+        };
+      }
+    }
+  }
+  const actionType = event.payload["action_type"];
+  if (actionType === "move_to") {
+    return {
+      key: "walk",
+      startedEventId: event.event_id,
+      ...(destination === undefined ? {} : { destination }),
+    };
+  }
+  if (actionType === "talk_to") {
+    return { key: "talk_gesture", startedEventId: event.event_id };
+  }
+  return { key: "idle", startedEventId: event.event_id };
+}
+
+/**
+ * Rebuild the visible action pose from the committed prefix and its matching
+ * display projection. It never reads the newer server WorldState.
+ */
+export function deriveActiveSceneAnimations(
+  worldConfig: WorldConfig,
+  eventPrefix: readonly CommittedEvent[],
+  projection?: DisplayProjection,
+): Readonly<Record<string, ActiveSceneAnimation>> {
+  const active = new Map<string, ActiveSceneAnimation>();
+  for (const event of eventPrefix) {
+    if (event.actor_id === null) continue;
+    if (event.type === "action_started") {
+      active.set(event.actor_id, animationFromStartedEvent(worldConfig, event));
+      continue;
+    }
+    if (event.type !== "action_completed" && event.type !== "action_interrupted") continue;
+    const current = active.get(event.actor_id);
+    if (current === undefined) continue;
+    if (event.cause_event_ids.length === 0
+        || current.startedEventId === undefined
+        || event.cause_event_ids.includes(current.startedEventId)) {
+      active.delete(event.actor_id);
+    }
+  }
+  return Object.fromEntries([...active].map(([actorId, animation]) => {
+    const position = projection?.renderedPositions[actorId];
+    if (position === undefined || animation.destination === undefined
+        || (position.x === animation.destination.x && position.y === animation.destination.y)) {
+      return [actorId, animation];
+    }
+    return [actorId, { ...animation, key: "walk" as const }];
+  }));
+}
+
+export type CharacterActionLayer =
+  | "none"
+  | "stride"
+  | "reach"
+  | "seated"
+  | "sleeping"
+  | "desk_hands"
+  | "wash_hands"
+  | "cook_hands"
+  | "talk_hand";
+
+export interface CharacterPoseSpec {
+  readonly animationKey: SceneAnimationKey;
+  readonly bodyRotation: number;
+  readonly bodyScaleX: number;
+  readonly bodyScaleY: number;
+  readonly bodyOffsetY: number;
+  readonly actionLayer: CharacterActionLayer;
+  readonly motionAxis: "none" | "x" | "y" | "rotation";
+  readonly motionAmplitude: number;
+}
+
+const CHARACTER_POSE_SPECS: Readonly<Record<SceneAnimationKey, CharacterPoseSpec>> = {
+  idle: {
+    animationKey: "idle", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 1, bodyOffsetY: 0,
+    actionLayer: "none", motionAxis: "none", motionAmplitude: 0,
+  },
+  walk: {
+    animationKey: "walk", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 1, bodyOffsetY: 0,
+    actionLayer: "stride", motionAxis: "rotation", motionAmplitude: 0.08,
+  },
+  talk_gesture: {
+    animationKey: "talk_gesture", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 1, bodyOffsetY: 0,
+    actionLayer: "talk_hand", motionAxis: "rotation", motionAmplitude: 0.18,
+  },
+  sleep: {
+    animationKey: "sleep", bodyRotation: 0, bodyScaleX: 0.78, bodyScaleY: 1.05, bodyOffsetY: 1,
+    actionLayer: "sleeping", motionAxis: "none", motionAmplitude: 0,
+  },
+  sit: {
+    animationKey: "sit", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.72, bodyOffsetY: 8,
+    actionLayer: "seated", motionAxis: "none", motionAmplitude: 0,
+  },
+  watch_screen: {
+    animationKey: "watch_screen", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.76, bodyOffsetY: 7,
+    actionLayer: "seated", motionAxis: "none", motionAmplitude: 0,
+  },
+  open_fridge: {
+    animationKey: "open_fridge", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.94, bodyOffsetY: 2,
+    actionLayer: "reach", motionAxis: "x", motionAmplitude: 2,
+  },
+  cook: {
+    animationKey: "cook", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.92, bodyOffsetY: 2,
+    actionLayer: "cook_hands", motionAxis: "x", motionAmplitude: 2,
+  },
+  work_desk: {
+    animationKey: "work_desk", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.9, bodyOffsetY: 3,
+    actionLayer: "desk_hands", motionAxis: "x", motionAmplitude: 0,
+  },
+  wash: {
+    animationKey: "wash", bodyRotation: 0, bodyScaleX: 1, bodyScaleY: 0.9, bodyOffsetY: 3,
+    actionLayer: "wash_hands", motionAxis: "y", motionAmplitude: 3,
+  },
+};
+
+export function characterPoseForAnimation(
+  animation: ActiveSceneAnimation,
+): CharacterPoseSpec {
+  const base = CHARACTER_POSE_SPECS[animation.key];
+  if (animation.key !== "work_desk") return base;
+  const motionAmplitude = animation.objectId === "obj_desk_xiaoqing"
+    ? 4
+    : animation.objectId === "obj_desk_azhe"
+      ? 3
+      : animation.objectId === "obj_desk_wenwen"
+        ? 3.5
+        : 0;
+  return { ...base, motionAmplitude };
+}
+
+export function sceneAnimationRenderPosition(
+  worldConfig: WorldConfig,
+  animation: ActiveSceneAnimation,
+  projectedPosition: Position,
+): Position {
+  if (animation.key !== "sleep" || animation.objectId === undefined) {
+    return projectedPosition;
+  }
+  const bed = worldConfig.scene.objects.find((object) =>
+    object.object_id === animation.objectId);
+  return bed === undefined ? projectedPosition : { ...bed.tile };
+}
+
+export interface CharacterPoseMotion {
+  readonly x: number;
+  readonly y: number;
+  readonly rotation: number;
+}
+
+export function characterPoseMotion(
+  pose: CharacterPoseSpec,
+  elapsedMs: number,
+  reducedMotion: boolean,
+): CharacterPoseMotion {
+  if (reducedMotion || pose.motionAxis === "none" || pose.motionAmplitude === 0) {
+    return { x: 0, y: 0, rotation: 0 };
+  }
+  const amount = Math.sin((elapsedMs / 700) * Math.PI * 2) * pose.motionAmplitude;
+  return {
+    x: pose.motionAxis === "x" ? amount : 0,
+    y: pose.motionAxis === "y" ? amount : 0,
+    rotation: pose.motionAxis === "rotation" ? amount : 0,
+  };
+}
+
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function colorChannels(value: string): readonly [number, number, number] {
+  const raw = Number.parseInt(value.slice(1), 16);
+  return [(raw >> 16) & 0xff, (raw >> 8) & 0xff, raw & 0xff];
+}
+
+function channelsToHex(channels: readonly [number, number, number]): HexColor {
+  return ("#" + channels
+    .map((channel) => Math.round(Math.max(0, Math.min(255, channel)))
+      .toString(16).padStart(2, "0"))
+    .join("").toUpperCase()) as HexColor;
+}
+
+export function compositeSceneColor(
+  base: string,
+  overlay: string,
+  alpha: number,
+): HexColor {
+  const baseChannels = colorChannels(base);
+  const overlayChannels = colorChannels(overlay);
+  const amount = clampUnit(alpha);
+  return channelsToHex([
+    baseChannels[0] * (1 - amount) + overlayChannels[0] * amount,
+    baseChannels[1] * (1 - amount) + overlayChannels[1] * amount,
+    baseChannels[2] * (1 - amount) + overlayChannels[2] * amount,
+  ]);
+}
+
+export function multiplySceneColor(color: string, multiplier: number): HexColor {
+  const channels = colorChannels(color);
+  const amount = clampUnit(multiplier);
+  return channelsToHex([
+    channels[0] * amount,
+    channels[1] * amount,
+    channels[2] * amount,
+  ]);
+}
+
+export function rgbMultiplierTint(multiplier: number): number {
+  const channel = Math.round(clampUnit(multiplier) * 255);
+  return (channel << 16) | (channel << 8) | channel;
+}
+
+export function sceneRelativeLuminance(color: string): number {
+  const channels = colorChannels(color);
+  const linear = (channel: number): number => {
+    const sample = channel / 255;
+    return sample <= 0.04045
+      ? sample / 12.92
+      : ((sample + 0.055) / 1.055) ** 2.4;
+  };
+  return linear(channels[0]) * 0.2126
+    + linear(channels[1]) * 0.7152
+    + linear(channels[2]) * 0.0722;
+}
+
+export function sceneContrastRatio(left: string, right: string): number {
+  const leftLuminance = sceneRelativeLuminance(left);
+  const rightLuminance = sceneRelativeLuminance(right);
+  const lighter = Math.max(leftLuminance, rightLuminance);
+  const darker = Math.min(leftLuminance, rightLuminance);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export interface SceneFocusTarget {
+  readonly locationId: string;
+  readonly actorId?: string;
+  readonly eventId?: string;
+  /** World-space marker target captured when this focus is accepted. */
+  readonly markerPosition?: ScenePosition;
+}
+
+export interface SceneFocusDecision {
+  readonly target: SceneFocusTarget | undefined;
+  readonly changed: boolean;
+}
+
+function sameSceneFocus(
+  left: SceneFocusTarget | undefined,
+  right: SceneFocusTarget | undefined,
+): boolean {
+  return left?.locationId === right?.locationId
+    && left?.actorId === right?.actorId
+    && left?.markerPosition?.x === right?.markerPosition?.x
+    && left?.markerPosition?.y === right?.markerPosition?.y;
+}
+
+function snapshotSceneFocus(target: SceneFocusTarget): SceneFocusTarget {
+  return {
+    ...target,
+    ...(target.markerPosition === undefined
+      ? {}
+      : { markerPosition: { ...target.markerPosition } }),
+  };
+}
+
+export class SceneFocusController {
+  private current: SceneFocusTarget | undefined;
+  private lastChangeAt = Number.NEGATIVE_INFINITY;
+
+  public constructor(private readonly minimumChangeIntervalMs: number) {}
+
+  public update(candidate: SceneFocusTarget | undefined, now = Date.now()): SceneFocusDecision {
+    if (candidate === undefined) return { target: this.current, changed: false };
+    if (this.current === undefined) {
+      this.current = snapshotSceneFocus(candidate);
+      this.lastChangeAt = now;
+      return { target: this.current, changed: true };
+    }
+    if (sameSceneFocus(this.current, candidate)) return { target: this.current, changed: false };
+    if (now - this.lastChangeAt < this.minimumChangeIntervalMs) {
+      return { target: this.current, changed: false };
+    }
+    this.current = snapshotSceneFocus(candidate);
+    this.lastChangeAt = now;
+    return { target: this.current, changed: true };
+  }
+}
+
+export function sceneLocationAt(
+  worldConfig: WorldConfig,
+  position: Position,
+): WorldConfig["scene"]["locations"][number] | undefined {
+  return locationAt(worldConfig, position);
+}
+
+function projectionObjectIsOccupied(
+  projection: DisplayProjection,
+  objectId: string,
+): boolean {
+  return (projection.objects.find((object) =>
+    object.object_id === objectId)?.occupied_by.length ?? 0) > 0;
+}
+
+function projectionRoomContainsCharacter(
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+  locationId: string,
+): boolean {
+  return Object.values(projection.renderedPositions).some((position) =>
+    sceneLocationAt(worldConfig, position)?.location_id === locationId);
+}
+
+/** Resolve the authored lamp condition without changing its fixed geometry. */
+export function sceneLampConditionMultiplier(
+  lamp: SceneArtV1["lamps"][number],
+  focusLocationId: string | undefined,
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+): number {
+  if (lamp.occupied_by_object_id !== undefined) {
+    return projectionObjectIsOccupied(projection, lamp.occupied_by_object_id) ? 1 : 0;
+  }
+  if (lamp.lamp_id === "lamp_bath") {
+    return focusLocationId === lamp.location_id
+      || projectionRoomContainsCharacter(worldConfig, projection, lamp.location_id) ? 1 : 0;
+  }
+  if (lamp.lamp_id === "lamp_kitchen") {
+    return focusLocationId === lamp.location_id ? 1 : 0;
+  }
+  if (lamp.lamp_id === "lamp_living") {
+    return focusLocationId === lamp.location_id
+      || projectionObjectIsOccupied(projection, "obj_sofa")
+      || projectionObjectIsOccupied(projection, "obj_tv") ? 1 : 0;
+  }
+  return 1;
+}
+
+export function resolveSceneLampAlpha(
+  lamp: SceneArtV1["lamps"][number],
+  lighting: SceneLightingState,
+  focusLocationId: string | undefined,
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+): number {
+  const condition = sceneLampConditionMultiplier(
+    lamp,
+    focusLocationId,
+    worldConfig,
+    projection,
+  );
+  return Math.min(1, lamp.max_opacity * lighting.lamp_multiplier * condition);
+}
+
+export function sceneNonFocusMultiplier(
+  art: SceneArtV1,
+  locationId: string | undefined,
+  focusLocationId: string | undefined,
+): number {
+  return focusLocationId === undefined || locationId === focusLocationId
+    ? 1
+    : art.lighting.focus.non_focus_luminance;
+}
+
+export interface SceneLightingRenderTargets {
+  readonly lighting: SceneLightingState;
+  readonly roomMultipliers: Readonly<Record<string, number>>;
+  readonly lampAlphas: Readonly<Record<string, number>>;
+}
+
+/** Values that must already be present on the very first Pixi frame. */
+export function resolveSceneLightingRenderTargets(
+  art: SceneArtV1,
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+  focusLocationId: string | undefined,
+): SceneLightingRenderTargets {
+  const lighting = resolveSceneLighting(
+    art,
+    projection.simTick,
+    projection.environment.weather,
+  );
+  return {
+    lighting,
+    roomMultipliers: Object.fromEntries(worldConfig.scene.locations.map((location) => [
+      location.location_id,
+      sceneNonFocusMultiplier(art, location.location_id, focusLocationId),
+    ])),
+    lampAlphas: Object.fromEntries(art.lamps.map((lamp) => [
+      lamp.lamp_id,
+      resolveSceneLampAlpha(lamp, lighting, focusLocationId, worldConfig, projection),
+    ])),
+  };
+}
+
+function floorColorAtPosition(
+  art: SceneArtV1,
+  worldConfig: WorldConfig,
+  position: Position,
+): HexColor {
+  const locationId = sceneLocationAt(worldConfig, position)?.location_id;
+  const floor = art.floors.find((entry) => entry.location_id === locationId);
+  if (floor !== undefined) return floor.base_color;
+  const door = art.doors.find((entry) =>
+    entry.tile.x === position.x && entry.tile.y === position.y);
+  if (door === undefined) return art.walls.shadow_color;
+  const adjoining = door.connects
+    .map((entry) => art.floors.find((floorEntry) =>
+      floorEntry.location_id === entry)?.base_color)
+    .filter((entry): entry is HexColor => entry !== undefined);
+  return adjoining.reduce<HexColor>(
+    (darkest, color) =>
+      sceneRelativeLuminance(color) < sceneRelativeLuminance(darkest) ? color : darkest,
+    adjoining[0] ?? art.walls.shadow_color,
+  );
+}
+
+function pointInsidePolygon(
+  point: { readonly x: number; readonly y: number },
+  polygon: readonly { readonly x: number; readonly y: number }[],
+): boolean {
+  let inside = false;
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index++) {
+    const currentPoint = polygon[index];
+    const previousPoint = polygon[previous];
+    if (currentPoint === undefined || previousPoint === undefined) continue;
+    const crosses = (currentPoint.y > point.y) !== (previousPoint.y > point.y)
+      && point.x < (previousPoint.x - currentPoint.x)
+        * (point.y - currentPoint.y)
+        / (previousPoint.y - currentPoint.y)
+        + currentPoint.x;
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInsideDaylight(position: Position): boolean {
+  const point = { x: position.x + 0.5, y: position.y + 0.5 };
+  return [
+    [
+      { x: 12.5, y: 12 }, { x: 15, y: 12 },
+      { x: 13.8, y: 8 }, { x: 13, y: 8 },
+    ],
+    [
+      { x: 16, y: 12 }, { x: 19.5, y: 12 },
+      { x: 18.2, y: 8 }, { x: 17, y: 8 },
+    ],
+  ].some((polygon) => pointInsidePolygon(point, polygon));
+}
+
+function pointInsideLamp(
+  art: SceneArtV1,
+  lamp: SceneArtV1["lamps"][number],
+  position: Position,
+): boolean {
+  const tile = art.grid.tile_size_reference_px;
+  const centerX = lamp.center_tile.x + lamp.offset_px.x / tile;
+  const centerY = lamp.center_tile.y + lamp.offset_px.y / tile;
+  const radiusX = lamp.radius_px.x / tile;
+  const radiusY = lamp.radius_px.y / tile;
+  const dx = (position.x + 0.5 - centerX) / radiusX;
+  const dy = (position.y + 0.5 - centerY) / radiusY;
+  return dx * dx + dy * dy <= 1;
+}
+
+/**
+ * CPU mirror of the authored Pixi colour stack at a character's tile centre.
+ * Unit tests use this in place of rendered-pixel sampling in the browser sandbox.
+ */
+export function resolveSceneFloorPixelColor(
+  art: SceneArtV1,
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+  focusLocationId: string | undefined,
+  position: Position,
+): HexColor {
+  const lighting = resolveSceneLighting(
+    art,
+    projection.simTick,
+    projection.environment.weather,
+  );
+  let color = compositeSceneColor(
+    floorColorAtPosition(art, worldConfig, position),
+    lighting.ambient_tint,
+    lighting.ambient_opacity,
+  );
+  if (lighting.band === "day" && pointInsideDaylight(position)) {
+    color = compositeSceneColor(color, art.palette.ink, art.window.daylight_wash.opacity);
+  }
+  for (const lamp of art.lamps) {
+    if (!pointInsideLamp(art, lamp, position)) continue;
+    const alpha = resolveSceneLampAlpha(
+      lamp,
+      lighting,
+      focusLocationId,
+      worldConfig,
+      projection,
+    );
+    color = compositeSceneColor(color, lamp.color, alpha);
+  }
+  const locationId = sceneLocationAt(worldConfig, position)?.location_id;
+  const door = art.doors.find((entry) =>
+    entry.tile.x === position.x && entry.tile.y === position.y);
+  const touchesFocus = focusLocationId !== undefined && door?.connects.includes(focusLocationId);
+  const multiplier = touchesFocus
+    ? 1
+    : sceneNonFocusMultiplier(art, locationId, focusLocationId);
+  return multiplySceneColor(color, multiplier);
+}
+
+export function compensatedCharacterOutlineColor(
+  art: SceneArtV1,
+  floorPixel: string,
+): HexColor {
+  return sceneContrastRatio(art.palette.ink, floorPixel)
+    >= sceneContrastRatio(art.palette.surface_deep, floorPixel)
+    ? art.palette.ink
+    : art.palette.surface_deep;
+}
+
+export function deriveSceneFocusTarget(
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+  event: CommittedEvent | undefined,
+): SceneFocusTarget | undefined {
+  if (event === undefined) return undefined;
+  const objectLocations = new Map(worldConfig.scene.objects.map((object) => [
+    object.object_id,
+    object.location_id,
+  ]));
+  const locationIds = new Set(worldConfig.scene.locations.map((location) => location.location_id));
+  const explicitIds = [
+    event.payload["object_id"],
+    event.payload["location_id"],
+    event.payload["target_id"],
+  ];
+  const actorMarker = event.actor_id === null
+    ? undefined
+    : projection.renderedPositions[event.actor_id];
+  for (const rawId of explicitIds) {
+    if (typeof rawId !== "string") continue;
+    const objectLocation = objectLocations.get(rawId);
+    if (objectLocation !== undefined) {
+      return {
+        locationId: objectLocation,
+        ...(event.actor_id === null ? {} : { actorId: event.actor_id }),
+        eventId: event.event_id,
+        ...(actorMarker === undefined ? {} : { markerPosition: { ...actorMarker } }),
+      };
+    }
+    if (locationIds.has(rawId)) {
+      return {
+        locationId: rawId,
+        ...(event.actor_id === null ? {} : { actorId: event.actor_id }),
+        eventId: event.event_id,
+        ...(actorMarker === undefined ? {} : { markerPosition: { ...actorMarker } }),
+      };
+    }
+    const targetPosition = projection.renderedPositions[rawId];
+    const targetLocation = targetPosition === undefined
+      ? undefined
+      : sceneLocationAt(worldConfig, targetPosition);
+    if (targetPosition !== undefined && targetLocation !== undefined) {
+      return {
+        locationId: targetLocation.location_id,
+        actorId: rawId,
+        eventId: event.event_id,
+        markerPosition: { ...targetPosition },
+      };
+    }
+  }
+  if (event.actor_id === null) return undefined;
+  const actorPosition = projection.renderedPositions[event.actor_id];
+  const actorLocation = actorPosition === undefined
+    ? undefined
+    : sceneLocationAt(worldConfig, actorPosition);
+  return actorPosition === undefined || actorLocation === undefined ? undefined : {
+    locationId: actorLocation.location_id,
+    actorId: event.actor_id,
+    eventId: event.event_id,
+    markerPosition: { ...actorPosition },
+  };
+}
+
+export function focusTransitionDurationMs(art: SceneArtV1, reducedMotion: boolean): number {
+  return reducedMotion
+    ? art.lighting.focus.reduced_motion_fade_ms
+    : art.lighting.focus.fade_ms;
+}
+
+export function characterTileOffsets(
+  positions: Readonly<Record<string, Position>>,
+): Readonly<Record<string, number>> {
+  const groups = new Map<string, string[]>();
+  for (const [id, position] of Object.entries(positions)) {
+    const key = String(position.x) + "," + String(position.y);
+    const group = groups.get(key) ?? [];
+    group.push(id);
+    groups.set(key, group);
+  }
+  const offsets: Record<string, number> = {};
+  for (const ids of groups.values()) {
+    ids.sort((left, right) => left.localeCompare(right));
+    if (ids.length === 1) {
+      const only = ids[0];
+      if (only !== undefined) offsets[only] = 0;
+      continue;
+    }
+    const spacing = Math.min(10, 14 / (ids.length - 1));
+    ids.forEach((id, index) => {
+      offsets[id] = (index - (ids.length - 1) / 2) * spacing;
+    });
+  }
+  return offsets;
+}
+
+/**
+ * Worst-case outline/ponytail/action extents of the authored silhouettes.
+ * The padding keeps antialiasing off the renderer's clipping boundary.
+ */
+export const SCENE_CHARACTER_VISUAL_EXTENTS = {
+  left: 28,
+  right: 28,
+  top: 34,
+  bottom: 21,
+  padding: 2,
+} as const;
+
+export function sceneCharacterStagePosition(
+  art: SceneArtV1,
+  position: Position,
+  sharedTileOffset = 0,
+): Readonly<{ x: number; y: number }> {
+  const tile = art.grid.tile_size_reference_px;
+  const margin = art.grid.outer_wall_margin_px;
+  const stageWidth = art.grid.width * tile + margin * 2;
+  const stageHeight = art.grid.height * tile + margin * 2;
+  const rawX = margin + (position.x + 0.5) * tile + sharedTileOffset;
+  const rawY = margin + (position.y + 0.5) * tile;
+  return {
+    x: Math.max(
+      SCENE_CHARACTER_VISUAL_EXTENTS.left + SCENE_CHARACTER_VISUAL_EXTENTS.padding,
+      Math.min(
+        stageWidth - SCENE_CHARACTER_VISUAL_EXTENTS.right
+          - SCENE_CHARACTER_VISUAL_EXTENTS.padding,
+        rawX,
+      ),
+    ),
+    y: Math.max(
+      SCENE_CHARACTER_VISUAL_EXTENTS.top + SCENE_CHARACTER_VISUAL_EXTENTS.padding,
+      Math.min(
+        stageHeight - SCENE_CHARACTER_VISUAL_EXTENTS.bottom
+          - SCENE_CHARACTER_VISUAL_EXTENTS.padding,
+        rawY,
+      ),
+    ),
+  };
+}
+
+export function sceneBubblePosition(
+  art: SceneArtV1,
+  position: Position,
+): { readonly leftPercent: number; readonly topPercent: number; readonly below: boolean } {
+  const tile = art.grid.tile_size_reference_px;
+  const margin = art.grid.outer_wall_margin_px;
+  const width = art.grid.width * tile + margin * 2;
+  const height = art.grid.height * tile + margin * 2;
+  const left = ((margin + (position.x + 0.5) * tile) / width) * 100;
+  const top = ((margin + (position.y + 0.5) * tile) / height) * 100;
+  return {
+    leftPercent: Math.max(12, Math.min(88, left)),
+    topPercent: Math.max(10, Math.min(92, top)),
+    below: position.y < 2,
+  };
+}
+
+export interface SceneBubbleCandidate {
+  readonly eventId: string;
+  readonly position: Position;
+}
+
+export interface SceneBubblePlacement {
+  readonly eventId: string;
+  readonly leftPercent: number;
+  readonly topPercent: number;
+  readonly below: boolean;
+  readonly mode: "bubble" | "marker";
+}
+
+interface BubbleRect {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+function estimatedBubbleRect(
+  art: SceneArtV1,
+  placement: ReturnType<typeof sceneBubblePosition>,
+  stageWidth: number,
+): BubbleRect {
+  const worldWidth = art.grid.width * art.grid.tile_size_reference_px
+    + art.grid.outer_wall_margin_px * 2;
+  const worldHeight = art.grid.height * art.grid.tile_size_reference_px
+    + art.grid.outer_wall_margin_px * 2;
+  const stageHeight = stageWidth * worldHeight / worldWidth;
+  const width = Math.min(256, stageWidth * 0.42);
+  const height = 64;
+  const centerX = stageWidth * placement.leftPercent / 100;
+  const anchorY = stageHeight * placement.topPercent / 100;
+  const top = placement.below ? anchorY + 16 : anchorY - height - 8;
+  return {
+    left: centerX - width / 2,
+    right: centerX + width / 2,
+    top,
+    bottom: top + height,
+  };
+}
+
+function bubbleRectsOverlap(left: BubbleRect, right: BubbleRect): boolean {
+  const clearance = 8;
+  return left.left < right.right + clearance
+    && left.right + clearance > right.left
+    && left.top < right.bottom + clearance
+    && left.bottom + clearance > right.top;
+}
+
+/**
+ * Keep at most two dialogue cues. If their measured authored boxes collide,
+ * collapse the older one to the event marker allowed by the visual direction.
+ */
+export function resolveSceneBubblePlacements(
+  art: SceneArtV1,
+  candidates: readonly SceneBubbleCandidate[],
+  stageWidth: number,
+): readonly SceneBubblePlacement[] {
+  const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
+    + art.grid.outer_wall_margin_px * 2;
+  const measuredWidth = stageWidth > 0 ? stageWidth : logicalWidth;
+  const recent = candidates.slice(-2);
+  const placements = recent.map((candidate) => ({
+    eventId: candidate.eventId,
+    ...sceneBubblePosition(art, candidate.position),
+    mode: "bubble" as const,
+  }));
+  const older = placements[0];
+  const newer = placements[1];
+  if (older === undefined || newer === undefined) return placements;
+  const olderRect = estimatedBubbleRect(art, older, measuredWidth);
+  const newerRect = estimatedBubbleRect(art, newer, measuredWidth);
+  if (!bubbleRectsOverlap(olderRect, newerRect)) return placements;
+  return [
+    { ...older, mode: "marker" },
+    newer,
+  ];
 }
 
 function itemHolderState(trace: SceneTrace, projection: DisplayProjection): string {
@@ -1460,7 +2346,7 @@ function traceStateKey(
       ? "rain|storm"
       : "other";
   }
-  if (trace.source.kind === "sim_tick_band") return timeBandAt(art, projection.simTick);
+  if (trace.source.kind === "sim_tick_band") return sceneTimeBandAt(art, projection.simTick);
   return String(countCompletedAffordance(
     eventPrefix,
     trace.source.affordance_id,

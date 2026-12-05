@@ -33,6 +33,7 @@ import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PrefixPlayer, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
+import { formatCommittedEventText } from "./scene-art.js";
 import {
   SimulationScheduler,
   type SchedulerStopState,
@@ -47,6 +48,14 @@ import {
 
 const RUN_STORAGE = "cog.current-run";
 type ProviderKind = "mock" | "anthropic";
+
+const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
+  move_to: "移動",
+  talk_to: "交談",
+  interact_with: "使用物件",
+  use_item: "使用物品",
+  wait: "等待",
+};
 
 async function allCommittedEvents(client: ApiClient): Promise<CommittedEvent[]> {
   const events: CommittedEvent[] = [];
@@ -69,14 +78,9 @@ const EMPTY_USAGE_TOTALS: UsageTotals = {
 };
 
 function actionLabel(type: string | undefined): string {
-  const labels: Record<string, string> = {
-    move_to: "移動中",
-    talk_to: "交談中",
-    interact_with: "使用物件",
-    use_item: "使用物品",
-    wait: "等待",
-  };
-  return type === undefined ? "無" : labels[type] ?? type;
+  if (type === undefined) return "無";
+  const label = ACTION_ACTIVITY_LABELS[type];
+  return label === undefined ? "進行活動" : label + (label.endsWith("中") ? "" : "中");
 }
 
 function moodLabel(value: string): string {
@@ -611,14 +615,16 @@ export function App(): React.JSX.Element {
     }
     return result;
   }, [displayedEvents]);
-  const currentUtterance = useMemo(() => {
-    const event = displayedEvents.at(-1);
-    const text = event?.payload["text"];
-    return event?.type === "utterance" && event.actor_id !== null && typeof text === "string"
-      ? { actorId: event.actor_id, text }
-      : undefined;
+  const sceneUtterances = useMemo(() => {
+    const result: { eventId: string; actorId: string; text: string }[] = [];
+    for (const event of displayedEvents.slice(-2)) {
+      const text = event.payload["text"];
+      if (event.type === "utterance" && event.actor_id !== null && typeof text === "string") {
+        result.push({ eventId: event.event_id, actorId: event.actor_id, text });
+      }
+    }
+    return result.slice(-2);
   }, [displayedEvents]);
-
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
     // An empty field means no limit (the mock provider's default).
     const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
@@ -713,9 +719,13 @@ export function App(): React.JSX.Element {
             <ApartmentScene
               worldConfig={activeWorldConfig}
               profiles={profiles}
-              positions={renderedPositions}
+              projection={displaySnapshot}
+              eventPrefix={displayedEvents}
               paused={paused && !replaying}
-              {...(currentUtterance === undefined ? {} : { utterance: currentUtterance })}
+              utterances={sceneUtterances}
+              {...(displayedEvents.at(-1) === undefined
+                ? {}
+                : { focusEvent: displayedEvents.at(-1) as CommittedEvent })}
             />
           )}
         </section>
@@ -755,7 +765,7 @@ export function App(): React.JSX.Element {
             {displayedEvents.map((event) => (
               <li key={event.event_id} data-event-id={event.event_id}>
                 <span className="event-seq">#{event.seq}</span>
-                <span>{event.log_text}</span>
+                <span>{formatCommittedEventText(event)}</span>
                 {event.type === "utterance" && typeof event.payload["text"] === "string" && (
                   <blockquote className="speech-bubble" data-event-id={event.event_id}>
                     {event.payload["text"]}
