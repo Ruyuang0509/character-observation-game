@@ -1,7 +1,9 @@
 param([string[]]$Roles = @('product','spec','behaviour','roadmap','qa'), [string]$Extra = '', [string]$Tag = 'r1')
 $ErrorActionPreference = 'Continue'
 $c = Get-ChildItem "C:\Program Files\WindowsApps" -Directory -Filter "OpenAI.Codex_*" | Sort-Object Name | Select-Object -Last 1
+if (-not $c) { throw 'Codex App not found under C:\Program Files\WindowsApps' }
 $codex = Join-Path $c.FullName "app\resources\codex.exe"
+if (-not (Test-Path -LiteralPath $codex)) { throw "codex.exe missing: $codex" }
 $here = $PSScriptRoot
 $repo = (Resolve-Path "$here\..\..\..").Path
 $logs = Join-Path $here "..\_runs\$Tag"
