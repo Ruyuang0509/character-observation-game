@@ -15,7 +15,7 @@ import {
   profileName,
   relationshipFor,
 } from "./state.js";
-import type { EngineState } from "./types.js";
+import type { DecisionRecord, EngineState } from "./types.js";
 
 export interface DecisionContextOptions {
   readonly actorId: string;
@@ -308,6 +308,7 @@ export function buildDecisionContext(
       "utterance is speech only: no narration, no actions in brackets or asterisks.",
       "Use only persona, memories, recent_perceptions, conversation and known_facts as knowledge.",
       "Stay consistent with persona.hard_limits and world_rules.",
+      "Others may speak while you decide; your line should still work as an interjection or as a reply to something said a moment earlier.",
     ],
     read_set: readSet,
   };
@@ -320,7 +321,14 @@ export function issueDecision(
   options: DecisionContextOptions,
 ): { readonly context: DecisionContext; readonly newState: EngineState } {
   const context = buildDecisionContext(state, options);
-  const record = {
+  const actor = characterById(state, context.actor_id);
+  const conversation = actor?.conversation_id === null || actor === undefined
+    ? undefined
+    : state.world.conversations.find((entry) => entry.conversation_id === actor.conversation_id);
+  const record: DecisionRecord = {
+    ...(conversation === undefined
+      ? {}
+      : { conversationSnapshot: { conversationId: conversation.conversation_id, turnCount: conversation.turn_count } }),
     actorId: context.actor_id,
     legalActions: context.legal_actions,
     readSet: context.read_set,

@@ -13,7 +13,7 @@ import {
 import { findPath, pathToRange, type GridMap } from "./pathfinding.js";
 import {
   characterById,
-  isReadSetStale,
+  isDecisionStale,
   manhattan,
 } from "./state.js";
 import type {
@@ -175,7 +175,7 @@ export function validateProposal(state: EngineState, input: unknown): Validation
   const decision = state.runtime.decisions[proposal.decision_id];
   if (decision === undefined) return failure("DECISION_NOT_FOUND");
   if (proposal.context_digest !== decision.contextDigest) return failure("CONTEXT_DIGEST_MISMATCH");
-  if (isReadSetStale(state, decision.readSet)) return failure("STALE_CONTEXT");
+  if (isDecisionStale(state, decision, proposal.output.action_type)) return failure("STALE_CONTEXT");
   const actor = characterById(state, decision.actorId);
   if (actor === undefined) return failure("RUN_NOT_FOUND");
   if (actor.status === "asleep") {

@@ -127,8 +127,54 @@ export function entityVersion(state: EngineState, entityId: string): number | un
   const item = state.world.items.find((entry) => entry.item_id === entityId);
   if (item !== undefined) return item.entity_version;
   const conversation = state.world.conversations.find((entry) => entry.conversation_id === entityId);
-  if (conversation !== undefined) return conversation.turn_count;
+  if (conversation !== undefined) return conversationStructureVersion(conversation);
   return undefined;
+}
+
+/**
+ * A conversation's structure_version (spec 5.8). Participants and location are
+ * fixed for a conversation object (a different group gets a new one), so only
+ * the open/closed state can change. New lines do not change it: they are
+ * limited by MAX_LINES_SINCE_SNAPSHOT instead.
+ */
+export function conversationStructureVersion(conversation: { readonly status: string }): number {
+  return conversation.status === "open" ? 1 : 2;
+}
+
+/**
+ * How many lines others may add to the actor's conversation between the
+ * snapshot and the commit of a talk proposal. One round of three people
+ * talking over each other still lands; older proposals are stale.
+ */
+export const MAX_LINES_SINCE_SNAPSHOT = 3;
+
+export function linesSinceSnapshot(
+  state: EngineState,
+  snapshot: { readonly conversationId: string; readonly turnCount: number } | undefined,
+): number {
+  if (snapshot === undefined) return 0;
+  const conversation = state.world.conversations.find((entry) =>
+    entry.conversation_id === snapshot.conversationId);
+  return conversation === undefined ? 0 : conversation.turn_count - snapshot.turnCount;
+}
+
+/**
+ * The one stale check shared by lease reuse, server commit, abandon and
+ * validateProposal (spec 5.8). Pass the proposal's action type when there is
+ * one: the line limit only applies to talk_to. Without an action type (lease
+ * reuse) the limit always applies, so an outdated context is never re-issued.
+ */
+export function isDecisionStale(
+  state: EngineState,
+  decision: {
+    readonly readSet: Readonly<Record<string, number>>;
+    readonly conversationSnapshot?: { readonly conversationId: string; readonly turnCount: number } | undefined;
+  },
+  actionType?: string,
+): boolean {
+  if (isReadSetStale(state, decision.readSet)) return true;
+  if (actionType !== undefined && actionType !== "talk_to") return false;
+  return linesSinceSnapshot(state, decision.conversationSnapshot) > MAX_LINES_SINCE_SNAPSHOT;
 }
 
 export function computeReadSet(state: EngineState, entityIds: readonly string[]): Record<string, number> {

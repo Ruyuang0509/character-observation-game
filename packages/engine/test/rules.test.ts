@@ -273,7 +273,7 @@ describe("time, routine scheduling, reservations, and read sets", () => {
       obj_stove: 1,
       obj_fridge: 1,
       itm_pudding: 1,
-      cnv_readset: 2,
+      cnv_readset: 1, // structure_version, not turn_count (spec 5.8)
     });
     expect(context.read_set).not.toHaveProperty("chr_azhe");
     expect(context.read_set).not.toHaveProperty("chr_wenwen");

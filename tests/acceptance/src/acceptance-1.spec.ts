@@ -190,6 +190,7 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   const progressed = await runSummary(page);
   const events = await committedEvents(page);
   const providerCalls = await page.evaluate(() => window.__cog?.providerRequestCount ?? 0);
+  console.info(`[驗收 1] 推進 ${progressed.sim_tick - initial.sim_tick} 遊戲分鐘，已提交事件 ${events.length} 筆，供應商請求 ${providerCalls} 次`);
   expect(progressed.sim_tick - initial.sim_tick).toBeGreaterThanOrEqual(MIN_TICK_ADVANCE);
   expect(events.length).toBeGreaterThanOrEqual(MIN_COMMITTED_EVENTS);
   expect(events.some((event) => event.type === "utterance")).toBe(true);

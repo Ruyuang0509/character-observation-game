@@ -20,6 +20,17 @@ export interface DecisionRecord {
   readonly readSet: Readonly<Record<string, number>>;
   readonly contextDigest: string;
   readonly trigger: PendingDecision;
+  /**
+   * The actor's conversation and its turn_count when the context was built.
+   * Absent in older saves and when the actor was not in a conversation.
+   * Read by isDecisionStale (spec 5.8).
+   */
+  readonly conversationSnapshot?: ConversationSnapshot;
+}
+
+export interface ConversationSnapshot {
+  readonly conversationId: string;
+  readonly turnCount: number;
 }
 
 export interface InFlightAction {

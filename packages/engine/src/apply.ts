@@ -231,12 +231,18 @@ function startTalk(
   }
 
   const conversation = conversationForTalk(draft, actorId, addressees);
+  // Spec 5.8: a new line is not a change to the people in the conversation,
+  // so only someone joining it gets a new entity_version. Others keep their
+  // pending decisions; the line limit in isDecisionStale bounds the drift.
   for (const participantId of conversation.participant_ids) {
-    replaceCharacter(draft, participantId, (character) => ({
-      ...character,
-      entity_version: character.entity_version + 1,
-      conversation_id: conversation.conversation_id,
-    }));
+    replaceCharacter(draft, participantId, (character) =>
+      character.conversation_id === conversation.conversation_id
+        ? character
+        : {
+            ...character,
+            entity_version: character.entity_version + 1,
+            conversation_id: conversation.conversation_id,
+          });
   }
   const perceivedBy = charactersInLocation(draft, validated.actor.location_id);
   const utterance = emit(draft, {

@@ -41,13 +41,15 @@ import {
   createBuiltInSample,
   createEngineState,
   entityVersion,
-  isReadSetStale,
+  isDecisionStale,
+  linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
   sha256,
   stateHash,
   withStateHash,
   type CanonicalJsonValue,
+  type DecisionRecord,
   type EngineState,
   type InFlightAction,
 } from "@cog/engine";
@@ -172,6 +174,11 @@ function retainOpenDecisionRecords(
     .filter(([decisionId]) => openDecisionIds.has(decisionId)));
   if (Object.keys(decisions).length === Object.keys(state.runtime.decisions).length) return state;
   return { ...state, runtime: { ...state.runtime, decisions } };
+}
+
+/** The engine's record carries the conversation snapshot; the stored row only the read set. */
+function staleCheckRecord(state: EngineState, decision: StoredDecision): Pick<DecisionRecord, "readSet" | "conversationSnapshot"> {
+  return state.runtime.decisions[decision.decisionId] ?? { readSet: decision.readSet };
 }
 
 function removeActorDecisionRecords(state: EngineState, actorId: string): EngineState {
@@ -607,7 +614,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       const existing = database.getOpenDecision(run.runId, body.actor_id);
       if (existing !== undefined && clock.now().getTime() <= existing.expiresAtMs) {
-        if (!isReadSetStale(run.state, existing.readSet)) {
+        if (!isDecisionStale(run.state, staleCheckRecord(run.state, existing))) {
           reply.status(201);
           return existing.context;
         }
@@ -713,12 +720,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
-      if (isReadSetStale(run.state, decision.readSet)) {
+      if (isDecisionStale(run.state, staleCheckRecord(run.state, decision), proposal.output.action_type)) {
         if (process.env["COG_DEBUG_ERRORS"] === "1") {
           const changed = Object.entries(decision.readSet)
             .filter(([entityId, version]) => entityVersion(run.state, entityId) !== version)
             .map(([entityId, version]) => entityId + ":" + version + "->" + String(entityVersion(run.state, entityId)));
-          console.error("[cog-server] stale context", decision.context.actor_id, changed.join(" "));
+          const lines = linesSinceSnapshot(run.state, staleCheckRecord(run.state, decision).conversationSnapshot);
+          console.error("[cog-server] stale context", decision.context.actor_id, changed.join(" "), "lines_since_snapshot=" + lines);
         }
         database.recordDecisionAttempt(decision.decisionId);
         throw new AppError("STALE_CONTEXT", {
@@ -760,7 +768,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       validateBody<AbandonRequest>("AbandonRequest", request.body);
       const decision = verifyDecision(run, request.params.decisionId);
-      if (isReadSetStale(run.state, decision.readSet)) {
+      if (isDecisionStale(run.state, staleCheckRecord(run.state, decision))) {
         throw new AppError("STALE_CONTEXT", { details: { run_id: run.runId, decision_id: decision.decisionId } });
       }
       const applied = applyFallback(
