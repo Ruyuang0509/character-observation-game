@@ -12,7 +12,15 @@ import type {
 import { createBuiltInSample, issueDecision } from "@cog/engine";
 
 import { HttpError, type SchedulerBackend } from "./api.js";
+import { BudgetGuard } from "./budget-guard.js";
 import { MockProvider } from "./mock-provider.js";
+import type {
+  ProposalProvider,
+  ProviderErrorCategory,
+  ProviderResult,
+  ProviderRateLimits,
+  RepairInstruction,
+} from "./provider.js";
 import { SimulationScheduler } from "./scheduler.js";
 
 const pending: PendingDecision = {
@@ -129,6 +137,42 @@ class FakeBackend implements SchedulerBackend {
   }
 }
 
+function providerError(
+  category: ProviderErrorCategory,
+  retryAfterMs: number | null = null,
+): ProviderResult {
+  return {
+    kind: "provider_error",
+    category,
+    status: category === "auth" ? 401 : category === "quota" ? 402 : 429,
+    retryAfterMs,
+    providerRequestId: null,
+    latencyMs: 1,
+  };
+}
+
+class ScriptedProvider implements ProposalProvider {
+  readonly id = "scripted";
+  readonly rateLimits: ProviderRateLimits | undefined;
+  requestCount = 0;
+
+  constructor(
+    readonly response: (
+      requestCount: number,
+      context: DecisionContext,
+      repair?: RepairInstruction,
+    ) => ProviderResult | Promise<ProviderResult>,
+    rateLimits?: ProviderRateLimits,
+  ) {
+    this.rateLimits = rateLimits;
+  }
+
+  async request(context: DecisionContext, repair?: RepairInstruction): Promise<ProviderResult> {
+    this.requestCount += 1;
+    return await this.response(this.requestCount, context, repair);
+  }
+}
+
 class ChaoticStaleBackend implements SchedulerBackend {
   readonly outcomes = new Map<string, "committed" | "abandoned">();
   readonly attempts = new Map<string, number>();
@@ -178,6 +222,15 @@ async function run(backend: FakeBackend, provider: MockProvider): Promise<void> 
   scheduler.stop();
 }
 
+async function runOnce(
+  scheduler: SimulationScheduler,
+  next: PendingDecision = pending,
+): Promise<void> {
+  scheduler.enqueuePending([next]);
+  scheduler.start();
+  await scheduler.flush();
+}
+
 describe("SimulationScheduler 錯誤處理", () => {
   it("規則拒絕後要求供應商修復，再提交新 proposal id", async () => {
     const backend = new FakeBackend();
@@ -208,12 +261,12 @@ describe("SimulationScheduler 錯誤處理", () => {
     expect(backend.abandons).toEqual([{ reason: "refused", attempts: 1 }]);
   });
 
-  it("逾時算失敗，三次用完後以 parse_failed 放棄", async () => {
+  it("逾時不重試，立即以 timeout 放棄", async () => {
     const backend = new FakeBackend();
     const provider = new MockProvider("timeout");
     await run(backend, provider);
-    expect(provider.requestCount).toBe(3);
-    expect(backend.abandons).toEqual([{ reason: "parse_failed", attempts: 3 }]);
+    expect(provider.requestCount).toBe(1);
+    expect(backend.abandons).toEqual([{ reason: "timeout", attempts: 1 }]);
   });
 
   it("後端回 ATTEMPTS_EXHAUSTED 時立即以 parse_failed 放棄", async () => {
@@ -252,5 +305,190 @@ describe("SimulationScheduler 錯誤處理", () => {
     expect(scheduler.activeActors.size).toBe(0);
     expect(scheduler.errorResponseCount).toBeGreaterThanOrEqual(4);
     expect(terminalErrors).toEqual([]);
+  });
+
+  it.each(["auth", "quota"] as const)("%s 錯誤立即停止，解除前不再呼叫供應商", async (category) => {
+    const backend = new FakeBackend();
+    const provider = new ScriptedProvider(() => providerError(category));
+    const scheduler = new SimulationScheduler(backend, provider, {}, { intervalMs: 60_000 });
+    await runOnce(scheduler);
+    expect(scheduler.stopState).toMatchObject({ kind: "stopped", reason: category });
+    await runOnce(scheduler);
+    scheduler.stop();
+    expect(provider.requestCount).toBe(1);
+  });
+
+  it("限流依 retry-after 等待且不占模型嘗試次數", async () => {
+    const waits: number[] = [];
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    const provider = new ScriptedProvider(async (count, context, repair) =>
+      count === 1 ? providerError("rate_limited", 1200) : await normal.request(context, repair));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      delay: async (milliseconds) => { waits.push(milliseconds); },
+      intervalMs: 60_000,
+    });
+    await runOnce(scheduler);
+    scheduler.stop();
+    expect(waits).toEqual([1200]);
+    expect(provider.requestCount).toBe(2);
+    expect(backend.proposals[0]?.attempt).toBe(1);
+  });
+
+  it("沒有 retry-after 時從五秒加倍，連續限流累計超過六十秒即暫停", async () => {
+    const waits: number[] = [];
+    const backend = new FakeBackend();
+    const provider = new ScriptedProvider(() => providerError("rate_limited"));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      delay: async (milliseconds) => { waits.push(milliseconds); },
+      intervalMs: 60_000,
+    });
+    await runOnce(scheduler);
+    scheduler.stop();
+    expect(provider.requestCount).toBe(4);
+    expect(waits).toEqual([5000, 10_000, 20_000]);
+    expect(scheduler.stopState).toMatchObject({ kind: "paused", reason: "rate_limited" });
+  });
+
+  it("單次 retry-after 超過六十秒時不等待並暫停", async () => {
+    const waits: number[] = [];
+    const backend = new FakeBackend();
+    const provider = new ScriptedProvider(() => providerError("rate_limited", 60_001));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      delay: async (milliseconds) => { waits.push(milliseconds); },
+      intervalMs: 60_000,
+    });
+    await runOnce(scheduler);
+    scheduler.stop();
+    expect(waits).toEqual([]);
+    expect(scheduler.stopState?.reason).toBe("rate_limited");
+  });
+
+  it.each(["network", "overloaded"] as const)(
+    "%s 依 1、2 秒退避兩次，失敗後走規則備援且不占模型嘗試",
+    async (category) => {
+      const waits: number[] = [];
+      const backend = new FakeBackend();
+      const provider = new ScriptedProvider(() => providerError(category));
+      const scheduler = new SimulationScheduler(backend, provider, {}, {
+        delay: async (milliseconds) => { waits.push(milliseconds); },
+        intervalMs: 60_000,
+      });
+      await runOnce(scheduler);
+      scheduler.stop();
+      expect(provider.requestCount).toBe(3);
+      expect(waits).toEqual([1000, 2000]);
+      expect(backend.abandons).toEqual([{ reason: "parse_failed", attempts: 0 }]);
+    },
+  );
+
+  it("連續三個決策斷線後暫停", async () => {
+    const backend = new FakeBackend();
+    const provider = new ScriptedProvider(() => providerError("network"));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      delay: async () => undefined,
+      intervalMs: 60_000,
+    });
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+    expect(scheduler.stopState?.reason).toBe("network");
+    expect(provider.requestCount).toBe(9);
+    scheduler.stop();
+  });
+
+  it("連續三個決策逾時後暫停，且每個決策只呼叫一次", async () => {
+    const backend = new FakeBackend();
+    const provider = new MockProvider("timeout");
+    const scheduler = new SimulationScheduler(backend, provider, {}, { intervalMs: 60_000 });
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+    await runOnce(scheduler);
+    expect(provider.requestCount).toBe(3);
+    expect(scheduler.stopState?.reason).toBe("timeout");
+    scheduler.stop();
+  });
+
+  it("十分鐘內三次拒答後暫停", async () => {
+    let now = 1000;
+    const backend = new FakeBackend();
+    const provider = new MockProvider("refusal");
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      now: () => now,
+      intervalMs: 60_000,
+    });
+    await runOnce(scheduler);
+    now += 60_000;
+    await runOnce(scheduler);
+    now += 60_000;
+    await runOnce(scheduler);
+    expect(provider.requestCount).toBe(3);
+    expect(scheduler.stopState?.reason).toBe("refusal");
+    scheduler.stop();
+  });
+
+  it("呼叫預算五次用完後，第六次不送出", async () => {
+    const backend = new FakeBackend();
+    const provider = new MockProvider("normal");
+    const budgetGuard = new BudgetGuard({ limits: { maxCalls: 5 } });
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      budgetGuard,
+      intervalMs: 60_000,
+    });
+    for (let index = 0; index < 6; index += 1) await runOnce(scheduler);
+    expect(provider.requestCount).toBe(5);
+    expect(budgetGuard.usage.calls).toBe(5);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+    scheduler.stop();
+  });
+
+  it("真模型供應商套用 0.5 秒間隔與每分鐘六次，mock 不套用", async () => {
+    let now = 0;
+    const waits: number[] = [];
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    const provider = new ScriptedProvider(
+      async (_count, context, repair) => await normal.request(context, repair),
+      { maxConcurrent: 2, maxCallsPerMinute: 6, minIntervalMs: 500 },
+    );
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      now: () => now,
+      delay: async (milliseconds) => {
+        waits.push(milliseconds);
+        now += milliseconds;
+      },
+      intervalMs: 60_000,
+    });
+    for (let index = 0; index < 7; index += 1) await runOnce(scheduler);
+    scheduler.stop();
+    expect(provider.requestCount).toBe(7);
+    expect(waits.slice(0, 5)).toEqual([500, 500, 500, 500, 500]);
+    expect(waits.some((milliseconds) => milliseconds >= 57_000)).toBe(true);
+
+    const mockWaits: number[] = [];
+    const mockScheduler = new SimulationScheduler(new FakeBackend(), new MockProvider("normal"), {}, {
+      delay: async (milliseconds) => { mockWaits.push(milliseconds); },
+      intervalMs: 60_000,
+    });
+    await runOnce(mockScheduler);
+    mockScheduler.stop();
+    expect(mockWaits).toEqual([]);
+  });
+
+  it("最近二十個決策中七次規則備援時觸發熔斷", async () => {
+    const backend = new FakeBackend();
+    const normal = new MockProvider("normal");
+    const provider = new ScriptedProvider(async (count, context, repair) =>
+      count <= 21
+        ? { kind: "bad_output", latencyMs: 1 }
+        : await normal.request(context, repair));
+    const scheduler = new SimulationScheduler(backend, provider, {}, {
+      intervalMs: 60_000,
+      budgetGuard: new BudgetGuard({ limits: { maxCalls: 100 } }),
+    });
+    for (let index = 0; index < 20; index += 1) await runOnce(scheduler);
+    expect(backend.abandons).toHaveLength(7);
+    expect(scheduler.stopState?.reason).toBe("circuit_breaker");
+    scheduler.stop();
   });
 });

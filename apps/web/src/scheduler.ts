@@ -10,7 +10,13 @@ import type {
 } from "@cog/contracts";
 
 import { HttpError, type SchedulerBackend } from "./api.js";
-import type { ProposalProvider, RepairInstruction } from "./provider.js";
+import { BudgetGuard, type BudgetDimension } from "./budget-guard.js";
+import type {
+  ProposalProvider,
+  ProviderErrorCategory,
+  ProviderResult,
+  RepairInstruction,
+} from "./provider.js";
 import { whitelistModelOutput } from "./provider.js";
 
 export type SimulationSpeed = 0.5 | 1 | 2 | 4;
@@ -21,11 +27,27 @@ export interface SchedulerCallbacks {
   readonly onError?: (message: string) => void;
   readonly onRunLocked?: () => void;
   readonly onPauseChange?: (paused: boolean) => void;
+  readonly onStopChange?: (stop: SchedulerStopState | null) => void;
 }
 
 export interface SchedulerOptions {
   readonly intervalMs?: number;
   readonly delay?: (milliseconds: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly budgetGuard?: BudgetGuard;
+}
+
+export type SchedulerStopReason =
+  | ProviderErrorCategory
+  | "timeout"
+  | "refusal"
+  | "circuit_breaker"
+  | `budget_${BudgetDimension}`;
+
+export interface SchedulerStopState {
+  readonly kind: "stopped" | "paused";
+  readonly reason: SchedulerStopReason;
+  readonly message: string;
 }
 
 interface QueuedDecision {
@@ -66,6 +88,8 @@ export class SimulationScheduler {
   paused = true;
   errorResponseCount = 0;
   readonly activeActors = new Set<string>();
+  readonly budgetGuard: BudgetGuard;
+  stopState: SchedulerStopState | null = null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickRemainder = 0;
@@ -76,11 +100,21 @@ export class SimulationScheduler {
   private resumeWaiters: Array<() => void> = [];
   private readonly intervalMs: number;
   private readonly delay: (milliseconds: number) => Promise<void>;
+  private readonly now: () => number;
   private mutationTail: Promise<void> = Promise.resolve();
+  private providerReservationTail: Promise<void> = Promise.resolve();
   private enqueueOrder = 0;
   private flushCutoff: number | null = null;
   private providerCallsInFlight = 0;
   private proposalSubmissionsInFlight = 0;
+  private readonly providerCallTimes: number[] = [];
+  private lastProviderCallAt: number | null = null;
+  private consecutiveNetworkDecisions = 0;
+  private consecutiveTimeoutDecisions = 0;
+  private readonly refusalTimes: number[] = [];
+  private consecutiveRateLimits = 0;
+  private consecutiveRateLimitWaitMs = 0;
+  private readonly fallbackHistory: boolean[] = [];
 
   constructor(
     readonly backend: SchedulerBackend,
@@ -91,6 +125,8 @@ export class SimulationScheduler {
     this.intervalMs = options.intervalMs ?? 500;
     this.delay = options.delay ?? ((milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.now = options.now ?? (() => Date.now());
+    this.budgetGuard = options.budgetGuard ?? new BudgetGuard();
   }
 
   get idle(): boolean {
@@ -100,6 +136,7 @@ export class SimulationScheduler {
   }
 
   start(): void {
+    if (this.stopState !== null) return;
     this.paused = false;
     this.stepping = false;
     this.callbacks.onPauseChange?.(false);
@@ -117,6 +154,7 @@ export class SimulationScheduler {
   }
 
   step(): void {
+    if (this.stopState !== null) return;
     this.paused = false;
     this.stepping = true;
     this.callbacks.onPauseChange?.(false);
@@ -136,6 +174,22 @@ export class SimulationScheduler {
 
   setSpeed(speed: SimulationSpeed): void {
     this.speed = speed;
+  }
+
+  clearStop(): void {
+    this.budgetGuard.clearStop();
+    if (this.budgetGuard.stopReason !== null) {
+      this.syncBudgetStop();
+      return;
+    }
+    this.stopState = null;
+    this.consecutiveNetworkDecisions = 0;
+    this.consecutiveTimeoutDecisions = 0;
+    this.refusalTimes.splice(0);
+    this.consecutiveRateLimits = 0;
+    this.consecutiveRateLimitWaitMs = 0;
+    this.fallbackHistory.splice(0);
+    this.callbacks.onStopChange?.(null);
   }
 
   enqueuePending(pending: readonly PendingDecision[]): void {
@@ -198,7 +252,8 @@ export class SimulationScheduler {
   }
 
   private pump(): void {
-    while (!this.paused && this.running.size < 2 && this.pendingQueue.length > 0) {
+    const maxConcurrent = this.provider.rateLimits?.maxConcurrent ?? Number.POSITIVE_INFINITY;
+    while (!this.paused && this.running.size < maxConcurrent && this.pendingQueue.length > 0) {
       const index = this.flushCutoff === null
         ? 0
         : this.pendingQueue.findIndex((entry) => entry.order <= this.flushCutoff!);
@@ -226,14 +281,57 @@ export class SimulationScheduler {
     let modelCalls = 0;
 
     while (modelCalls < context.max_model_calls) {
-      await this.waitForRunning();
+      if (!await this.waitForRunning()) {
+        if (this.stopState?.reason.startsWith("budget_") === true) {
+          await this.abandonFresh(pending, "budget", modelCalls);
+        }
+        return;
+      }
+      const providerResult = await this.requestProviderWithRecovery(context, repair);
+      if (providerResult === null) {
+        if (this.stopState?.reason.startsWith("budget_") === true) {
+          await this.abandonFresh(pending, "budget", modelCalls);
+        }
+        return;
+      }
+      if (providerResult.kind === "provider_error") {
+        if (providerResult.category === "auth" || providerResult.category === "quota") {
+          this.setProviderStop(
+            "stopped",
+            providerResult.category,
+            providerResult.category === "auth"
+              ? "供應商認證失敗，請檢查金鑰後手動解除停止。"
+              : "供應商額度已用盡，請調整額度後手動解除停止。",
+          );
+          return;
+        }
+        if (
+          providerResult.category === "network" ||
+          providerResult.category === "overloaded"
+        ) {
+          this.noteNetworkDecision(providerResult.category);
+          await this.abandonFresh(pending, "parse_failed", modelCalls);
+          return;
+        }
+        return;
+      }
+
       modelCalls += 1;
-      const providerResult = await this.requestProvider(context, repair);
+      this.consecutiveNetworkDecisions = 0;
+      this.syncBudgetStop();
       if (providerResult.kind === "refusal") {
+        this.consecutiveTimeoutDecisions = 0;
+        this.noteRefusal();
         await this.abandonFresh(pending, "refused", modelCalls);
         return;
       }
-      if (providerResult.kind === "timeout" || providerResult.kind === "bad_output") {
+      if (providerResult.kind === "timeout") {
+        this.noteTimeout();
+        await this.abandonFresh(pending, "timeout", modelCalls);
+        return;
+      }
+      this.consecutiveTimeoutDecisions = 0;
+      if (providerResult.kind === "bad_output") {
         repair = { kind: "format", details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"] };
         continue;
       }
@@ -346,6 +444,7 @@ export class SimulationScheduler {
   }
 
   private async didCommit(result: CommitResult): Promise<void> {
+    this.noteDecisionResult(result.proposal_id === null);
     await this.callbacks.onCommit?.(result);
     this.enqueuePending(result.pending_decisions);
     if (this.stepping && result.events.length > 0) this.pause();
@@ -369,15 +468,106 @@ export class SimulationScheduler {
     }
   }
 
+  private async requestProviderWithRecovery(
+    context: DecisionContext,
+    repair: RepairInstruction | undefined,
+  ): Promise<ProviderResult | null> {
+    let networkFailures = 0;
+    let rateLimitFallbackMs = 5000;
+    while (true) {
+      const result = await this.requestProvider(context, repair);
+      if (result === null) return null;
+      if (result.kind !== "provider_error") {
+        this.resetRateLimitStreak();
+        return result;
+      }
+      if (result.category === "rate_limited") {
+        const waitMs = result.retryAfterMs ?? rateLimitFallbackMs;
+        if (result.retryAfterMs === null) rateLimitFallbackMs *= 2;
+        this.consecutiveRateLimits += 1;
+        this.consecutiveRateLimitWaitMs += waitMs;
+        if (
+          waitMs > 60_000 ||
+          (this.consecutiveRateLimits >= 3 && this.consecutiveRateLimitWaitMs > 60_000)
+        ) {
+          this.setProviderStop(
+            "paused",
+            "rate_limited",
+            "供應商持續限流，已暫停。請稍後手動解除。",
+          );
+          return null;
+        }
+        await this.delay(waitMs);
+        continue;
+      }
+      this.resetRateLimitStreak();
+      if (result.category === "network" || result.category === "overloaded") {
+        if (networkFailures < 2) {
+          await this.delay(1000 * (2 ** networkFailures));
+          networkFailures += 1;
+          continue;
+        }
+      }
+      return result;
+    }
+  }
+
   private async requestProvider(
     context: DecisionContext,
     repair: RepairInstruction | undefined,
-  ): Promise<Awaited<ReturnType<ProposalProvider["request"]>>> {
+  ): Promise<ProviderResult | null> {
+    if (!await this.reserveProviderCall()) return null;
     this.providerCallsInFlight += 1;
     try {
       return await this.provider.request(context, repair);
     } finally {
       this.providerCallsInFlight -= 1;
+    }
+  }
+
+  private async reserveProviderCall(): Promise<boolean> {
+    const previous = this.providerReservationTail;
+    let release = (): void => undefined;
+    this.providerReservationTail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      while (true) {
+        if (this.stopState !== null) return false;
+        if (this.paused && !await this.waitForRunning()) return false;
+        const limits = this.provider.rateLimits;
+        const current = this.now();
+        if (limits !== undefined) {
+          while (
+            this.providerCallTimes.length > 0 &&
+            (this.providerCallTimes[0] ?? current) <= current - 60_000
+          ) {
+            this.providerCallTimes.shift();
+          }
+          const intervalWait = this.lastProviderCallAt === null
+            ? 0
+            : Math.max(0, this.lastProviderCallAt + limits.minIntervalMs - current);
+          const minuteWait = this.providerCallTimes.length < limits.maxCallsPerMinute
+            ? 0
+            : Math.max(0, (this.providerCallTimes[0] ?? current) + 60_000 - current);
+          const waitMs = Math.max(intervalWait, minuteWait);
+          if (waitMs > 0) {
+            await this.delay(waitMs);
+            continue;
+          }
+        }
+        if (!this.budgetGuard.tryStartCall()) {
+          this.syncBudgetStop();
+          return false;
+        }
+        if (limits !== undefined) {
+          const reservedAt = this.now();
+          this.providerCallTimes.push(reservedAt);
+          this.lastProviderCallAt = reservedAt;
+        }
+        return true;
+      }
+    } finally {
+      release();
     }
   }
 
@@ -411,14 +601,105 @@ export class SimulationScheduler {
     this.callbacks.onError?.(error instanceof Error ? error.message : "發生未知錯誤。");
   }
 
-  private async waitForRunning(): Promise<void> {
-    if (!this.paused) return;
+  private async waitForRunning(): Promise<boolean> {
+    if (this.stopState !== null) return false;
+    if (!this.paused) return true;
     await new Promise<void>((resolve) => { this.resumeWaiters.push(resolve); });
+    return this.stopState === null && !this.paused;
   }
 
   private releaseResumeWaiters(): void {
     const waiters = this.resumeWaiters;
     this.resumeWaiters = [];
     for (const resolve of waiters) resolve();
+  }
+
+  private noteNetworkDecision(category: "network" | "overloaded"): void {
+    this.consecutiveTimeoutDecisions = 0;
+    this.consecutiveNetworkDecisions += 1;
+    if (this.consecutiveNetworkDecisions < 3) return;
+    this.setProviderStop(
+      "paused",
+      category,
+      category === "overloaded"
+        ? "供應商連續無法服務，已暫停。請稍後手動解除。"
+        : "連續三個決策都無法連線，已暫停。請檢查網路後手動解除。",
+    );
+  }
+
+  private noteTimeout(): void {
+    this.consecutiveNetworkDecisions = 0;
+    this.consecutiveTimeoutDecisions += 1;
+    if (this.consecutiveTimeoutDecisions >= 3) {
+      this.setProviderStop(
+        "paused",
+        "timeout",
+        "連續三個決策逾時，已暫停。請稍後手動解除。",
+      );
+    }
+  }
+
+  private noteRefusal(): void {
+    const cutoff = this.now() - 10 * 60_000;
+    while ((this.refusalTimes[0] ?? Number.POSITIVE_INFINITY) < cutoff) {
+      this.refusalTimes.shift();
+    }
+    this.refusalTimes.push(this.now());
+    if (this.refusalTimes.length >= 3) {
+      this.setProviderStop(
+        "paused",
+        "refusal",
+        "模型在十分鐘內拒答三次，已暫停。角色設定或劇情可能觸發安全規則。",
+      );
+    }
+  }
+
+  private noteDecisionResult(fallback: boolean): void {
+    this.fallbackHistory.push(fallback);
+    if (this.fallbackHistory.length > 20) this.fallbackHistory.shift();
+    if (
+      this.fallbackHistory.length === 20 &&
+      this.fallbackHistory.filter(Boolean).length / this.fallbackHistory.length > 0.3
+    ) {
+      this.setProviderStop(
+        "paused",
+        "circuit_breaker",
+        "最近二十個決策中規則備援超過三成，已暫停。",
+      );
+    }
+  }
+
+  private resetRateLimitStreak(): void {
+    this.consecutiveRateLimits = 0;
+    this.consecutiveRateLimitWaitMs = 0;
+  }
+
+  private syncBudgetStop(): void {
+    const dimension = this.budgetGuard.stopReason;
+    if (dimension === null) return;
+    const labels: Record<BudgetDimension, string> = {
+      calls: "呼叫次數",
+      tokens: "token 數",
+      usd: "美元金額",
+    };
+    this.setProviderStop(
+      "stopped",
+      `budget_${dimension}`,
+      `本局的${labels[dimension]}預算已用完，請調整預算後手動解除停止。`,
+    );
+  }
+
+  private setProviderStop(
+    kind: SchedulerStopState["kind"],
+    reason: SchedulerStopReason,
+    message: string,
+  ): void {
+    if (this.stopState !== null) return;
+    this.stopState = { kind, reason, message };
+    this.paused = true;
+    this.stepping = false;
+    this.callbacks.onPauseChange?.(true);
+    this.callbacks.onStopChange?.(this.stopState);
+    this.releaseResumeWaiters();
   }
 }

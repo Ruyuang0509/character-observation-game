@@ -27,8 +27,16 @@ export type ProviderResult =
     readonly output?: never;
   };
 
+export interface ProviderRateLimits {
+  readonly maxConcurrent: number;
+  readonly maxCallsPerMinute: number;
+  readonly minIntervalMs: number;
+}
+
 export interface ProposalProvider {
   readonly id: string;
+  /** Omit for local/mock providers that must not be throttled. */
+  readonly rateLimits?: ProviderRateLimits | undefined;
   request(context: DecisionContext, repair?: RepairInstruction): Promise<ProviderResult>;
 }
 

@@ -41,6 +41,11 @@ export const TRUNCATION_REPAIR =
 
 export class AnthropicProvider {
   readonly id = "anthropic";
+  readonly rateLimits = {
+    maxConcurrent: 2,
+    maxCallsPerMinute: 6,
+    minIntervalMs: 500,
+  } as const;
   readonly #client: AnthropicMessagesClient;
   readonly #config: Required<Omit<BuildRequestConfig, "keyReasons">> & {
     readonly keyReasons: ReadonlySet<string>;

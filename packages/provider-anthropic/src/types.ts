@@ -42,7 +42,14 @@ export interface RequestOptions {
 
 export interface ProposalProvider {
   readonly id: string;
+  readonly rateLimits?: ProviderRateLimits | undefined;
   request(context: DecisionContext, repair?: RepairInstruction, options?: RequestOptions): Promise<ProviderResult>;
+}
+
+export interface ProviderRateLimits {
+  readonly maxConcurrent: number;
+  readonly maxCallsPerMinute: number;
+  readonly minIntervalMs: number;
 }
 
 export interface TokenUsage {
