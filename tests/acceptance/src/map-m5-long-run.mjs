@@ -1,8 +1,9 @@
+import { spawn } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium } from "@playwright/test";
-import { createServer as createGameServer } from "@cog/server";
 import { createServer as createViteServer } from "vite";
 
 const ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -11,6 +12,10 @@ const DATABASE = path.join(ROOT, "tests", "acceptance", ".map-m5-long-run.sqlite
 const DATABASE_FILES = [DATABASE, DATABASE + "-wal", DATABASE + "-shm"];
 const GAME_PORT = Number(process.env.COG_MAP_LONG_RUN_GAME_PORT ?? 8_792);
 const WEB_PORT = Number(process.env.COG_MAP_LONG_RUN_WEB_PORT ?? 5_176);
+const TYPESCRIPT_LOADER = pathToFileURL(
+  path.join(ROOT, "apps", "server", "scripts", "typescript-loader.mjs"),
+).href;
+const LOADER_READY_ENV = "COG_MAP_LONG_RUN_TYPESCRIPT_LOADER_READY";
 const SEED = "5f2c9a7e13b40d68";
 const DOORS = new Map([
   ["2,4", "d_xq"], ["7,4", "d_az"], ["12,4", "d_ww"], ["17,4", "d_bath"],
@@ -41,6 +46,30 @@ function durationMilliseconds() {
   }
   if (minutes !== undefined) return positiveNumber("--duration-minutes", minutes) * 60_000;
   return positiveNumber("--duration-hours", hours ?? "8") * 3_600_000;
+}
+
+async function relaunchWithTypescriptLoader() {
+  const child = spawn(process.execPath, [
+    "--experimental-strip-types",
+    "--experimental-loader",
+    TYPESCRIPT_LOADER,
+    fileURLToPath(import.meta.url),
+    ...process.argv.slice(2),
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      [LOADER_READY_ENV]: "1",
+    },
+    stdio: "inherit",
+  });
+  const exitCode = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      resolve(code ?? (signal === null ? 0 : 1));
+    });
+  });
+  if (exitCode !== 0) process.exitCode = exitCode;
 }
 
 function positionKey(value) {
@@ -180,21 +209,25 @@ async function allEvents(page) {
   });
 }
 
-const durationMs = durationMilliseconds();
-const speed = positiveNumber("--speed", argumentValue("--speed") ?? "4");
-if (![0.5, 1, 2, 4].includes(speed)) throw new Error("--speed 必須是 0.5、1、2 或 4。");
+if (process.env[LOADER_READY_ENV] !== "1") {
+  await relaunchWithTypescriptLoader();
+} else {
+  const { createServer: createGameServer } = await import("@cog/server");
+  const durationMs = durationMilliseconds();
+  const speed = positiveNumber("--speed", argumentValue("--speed") ?? "4");
+  if (![0.5, 1, 2, 4].includes(speed)) throw new Error("--speed 必須是 0.5、1、2 或 4。");
 
-await mkdir(ARTIFACT_DIR, { recursive: true });
-await Promise.all(DATABASE_FILES.map(async (file) => { await rm(file, { force: true }); }));
+  await mkdir(ARTIFACT_DIR, { recursive: true });
+  await Promise.all(DATABASE_FILES.map(async (file) => { await rm(file, { force: true }); }));
 
-let game;
-let web;
-let browser;
-const startedAt = new Date();
-try {
-  game = await createGameServer({ databasePath: DATABASE });
-  await game.listen({ host: "127.0.0.1", port: GAME_PORT });
-  web = await createViteServer({
+  let game;
+  let web;
+  let browser;
+  const startedAt = new Date();
+  try {
+    game = await createGameServer({ databasePath: DATABASE });
+    await game.listen({ host: "127.0.0.1", port: GAME_PORT });
+    web = await createViteServer({
     root: path.join(ROOT, "apps", "web"),
     configFile: false,
     server: {
@@ -206,15 +239,15 @@ try {
       },
     },
   });
-  await web.listen();
-  const channel = process.env.COG_PLAYWRIGHT_CHANNEL ?? "chrome";
-  browser = await chromium.launch({
+    await web.listen();
+    const channel = process.env.COG_PLAYWRIGHT_CHANNEL ?? "chrome";
+    browser = await chromium.launch({
     headless: true,
     ...(channel === "bundled" ? {} : { channel }),
   });
-  const context = await browser.newContext({ viewport: { width: 1_440, height: 900 } });
-  let nonLocalRequests = 0;
-  await context.route("**/*", async (route) => {
+    const context = await browser.newContext({ viewport: { width: 1_440, height: 900 } });
+    let nonLocalRequests = 0;
+    await context.route("**/*", async (route) => {
     const host = new URL(route.request().url()).hostname;
     if (host !== "127.0.0.1" && host !== "localhost") {
       nonLocalRequests += 1;
@@ -222,42 +255,42 @@ try {
       return;
     }
     await route.continue();
-  });
-  const page = await context.newPage();
-  const pageErrors = [];
-  const consoleErrors = [];
-  const rejectedCodes = [];
-  const responseReads = [];
-  page.on("pageerror", (error) => { pageErrors.push(error.message); });
-  page.on("console", (message) => {
+    });
+    const page = await context.newPage();
+    const pageErrors = [];
+    const consoleErrors = [];
+    const rejectedCodes = [];
+    const responseReads = [];
+    page.on("pageerror", (error) => { pageErrors.push(error.message); });
+    page.on("console", (message) => {
     if (message.type() === "error") consoleErrors.push(message.text());
-  });
-  page.on("response", (response) => {
+    });
+    page.on("response", (response) => {
     if (response.status() < 400 || !new URL(response.url()).pathname.startsWith("/v1/")) return;
     responseReads.push(response.json().then((body) => {
       if (typeof body?.error?.code === "string") rejectedCodes.push(body.error.code);
     }).catch(() => undefined));
-  });
+    });
 
-  await page.goto(`http://127.0.0.1:${WEB_PORT}/`);
-  await page.getByRole("button", { name: "載入範例" }).click();
-  await page.getByText("範例已載入，可以開始觀察。").waitFor();
-  const initial = await summary(page);
-  await page.getByRole("button", { name: `速度 ${speed}×` }).click();
-  await page.getByRole("button", { name: "開始", exact: true }).click();
-  const deadline = Date.now() + durationMs;
-  while (Date.now() < deadline) {
-    await page.waitForTimeout(Math.min(30_000, deadline - Date.now()));
-    const progress = await summary(page);
-    const elapsedMinutes = (Date.now() - startedAt.getTime()) / 60_000;
-    console.info(`[M5 long-run] wall=${elapsedMinutes.toFixed(1)}m sim=${progress.sim_tick - initial.sim_tick}m events=${progress.event_count}`);
-  }
-  await page.getByRole("button", { name: "暫停" }).click();
-  await page.waitForFunction(() => window.__cog?.idle === true, undefined, { timeout: 30_000 });
-  const final = await summary(page);
-  const events = await allEvents(page);
-  await Promise.all(responseReads);
-  const report = analyze({
+    await page.goto(`http://127.0.0.1:${WEB_PORT}/`);
+    await page.getByRole("button", { name: "載入範例" }).click();
+    await page.getByText("範例已載入，可以開始觀察。").waitFor();
+    const initial = await summary(page);
+    await page.getByRole("button", { name: `速度 ${speed}×` }).click();
+    await page.getByRole("button", { name: "開始", exact: true }).click();
+    const deadline = Date.now() + durationMs;
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(Math.min(30_000, deadline - Date.now()));
+      const progress = await summary(page);
+      const elapsedMinutes = (Date.now() - startedAt.getTime()) / 60_000;
+      console.info(`[M5 long-run] wall=${elapsedMinutes.toFixed(1)}m sim=${progress.sim_tick - initial.sim_tick}m events=${progress.event_count}`);
+    }
+    await page.getByRole("button", { name: "暫停" }).click();
+    await page.waitForFunction(() => window.__cog?.idle === true, undefined, { timeout: 30_000 });
+    const final = await summary(page);
+    const events = await allEvents(page);
+    await Promise.all(responseReads);
+    const report = analyze({
     events,
     startTick: initial.sim_tick,
     endTick: final.sim_tick,
@@ -266,9 +299,9 @@ try {
       .map((character) => character.character_id),
     rejectedNoPathCount: rejectedCodes.filter((code) => code === "NO_PATH").length,
     speed,
-  });
-  const finishedAt = new Date();
-  const evidence = {
+    });
+    const finishedAt = new Date();
+    const evidence = {
     requestedWallDurationMs: durationMs,
     actualWallDurationMs: finishedAt.getTime() - startedAt.getTime(),
     startedAt: startedAt.toISOString(),
@@ -277,22 +310,23 @@ try {
     pageErrors,
     consoleErrors,
     ...report,
-  };
-  await page.locator(".scene-canvas").screenshot({
+    };
+    await page.locator(".scene-canvas").screenshot({
     path: path.join(ARTIFACT_DIR, "19-deadlock-long-run-final.png"),
     animations: "disabled",
-  });
-  await writeFile(
+    });
+    await writeFile(
     path.join(ARTIFACT_DIR, "19-deadlock-long-run.json"),
     JSON.stringify(evidence, null, 2) + "\n",
     "utf8",
-  );
-  console.info(JSON.stringify(evidence, null, 2));
-  if (!report.passed || nonLocalRequests !== 0 || pageErrors.length > 0) process.exitCode = 1;
-  await context.close();
-} finally {
-  if (browser !== undefined) await browser.close();
-  if (web !== undefined) await web.close();
-  if (game !== undefined) await game.close();
-  await Promise.all(DATABASE_FILES.map(async (file) => { await rm(file, { force: true }); }));
+    );
+    console.info(JSON.stringify(evidence, null, 2));
+    if (!report.passed || nonLocalRequests !== 0 || pageErrors.length > 0) process.exitCode = 1;
+    await context.close();
+  } finally {
+    if (browser !== undefined) await browser.close();
+    if (web !== undefined) await web.close();
+    if (game !== undefined) await game.close();
+    await Promise.all(DATABASE_FILES.map(async (file) => { await rm(file, { force: true }); }));
+  }
 }

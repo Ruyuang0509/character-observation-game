@@ -171,14 +171,17 @@ function snapshotProjection(projection: MutableDisplayProjection): DisplayProjec
   };
 }
 
-function updateRenderedPositions(projection: MutableDisplayProjection): void {
+function updateRenderedPositions(
+  projection: MutableDisplayProjection,
+  timing: "recorded-steps" | "event-span" = "recorded-steps",
+): void {
   for (const [actorId, movement] of projection.latestMovement) {
     const index = pathIndexAtTick(
       movement.path.length,
       movement.startedTick,
       movement.endTick,
       projection.simTick,
-      movement.ticksPerTile,
+      timing === "recorded-steps" ? movement.ticksPerTile : undefined,
     );
     const position = index === null ? undefined : movement.path[index];
     if (position !== undefined) projection.positions[actorId] = { ...position };
@@ -309,10 +312,12 @@ export class PrefixPlayer {
 
   pause(): void {
     this.paused = true;
+    updateRenderedPositions(this.projection, "event-span");
   }
 
   resume(): void {
     this.paused = false;
+    updateRenderedPositions(this.projection);
   }
 
   reset(initial: InitialDisplayState = {}, initialTick = 0): void {
