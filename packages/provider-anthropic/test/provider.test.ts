@@ -403,6 +403,82 @@ describe("fetch client errors", () => {
     expect(result).toMatchObject({ kind: "bad_output" });
   });
 
+  it.each([
+    ["missing input_tokens", { output_tokens: 20 }],
+    ["missing output_tokens", { input_tokens: 100 }],
+    ["string input_tokens", { input_tokens: "100", output_tokens: 20 }],
+    ["negative input_tokens", { input_tokens: -1, output_tokens: 20 }],
+    ["fractional output_tokens", { input_tokens: 100, output_tokens: 1.5 }],
+    ["null cache creation", {
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_creation_input_tokens: null,
+    }],
+    ["negative cache read", {
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_read_input_tokens: -1,
+    }],
+    ["fractional cache read", {
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_read_input_tokens: 0.5,
+    }],
+  ])("treats malformed usage as bad output: %s", async (_label, usage) => {
+    const { result } = await resultFor(200, {
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: JSON.stringify(validOutput) }],
+      usage,
+    });
+    expect(result).toMatchObject({ kind: "bad_output" });
+  });
+
+  it.each([
+    ["NaN input_tokens", { input_tokens: Number.NaN, output_tokens: 20 }],
+    ["infinite output_tokens", { input_tokens: 100, output_tokens: Number.POSITIVE_INFINITY }],
+    ["infinite cache usage", {
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_creation_input_tokens: Number.POSITIVE_INFINITY,
+    }],
+  ])("rejects non-finite usage before metering: %s", async (_label, usage) => {
+    const response = new Response(null, { status: 200 });
+    vi.spyOn(response, "json").mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: JSON.stringify(validOutput) }],
+      usage,
+    });
+    const fetchMock = vi.fn(async () => response);
+    const client = new AnthropicFetchClient({
+      apiKey: CANARY_KEY,
+      fetch: fetchMock as typeof fetch,
+    });
+    const provider = new AnthropicProvider({ client, timeoutMs: 100 });
+    await expect(provider.request(await exampleContext())).resolves.toMatchObject({
+      kind: "bad_output",
+    });
+  });
+
+  it("defaults absent cache usage fields to zero", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(200, {
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: JSON.stringify(validOutput) }],
+      usage: { input_tokens: 100, output_tokens: 20 },
+    }));
+    const client = new AnthropicFetchClient({
+      apiKey: CANARY_KEY,
+      fetch: fetchMock as typeof fetch,
+    });
+    await expect(client.messages.create({ model: "claude-haiku-5-5" })).resolves.toMatchObject({
+      usage: {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+    });
+  });
+
   it("uses 8 seconds for routine decisions and 20 seconds for key decisions", async () => {
     expect(DEFAULT_ROUTINE_TIMEOUT_MS).toBe(8000);
     expect(DEFAULT_KEY_TIMEOUT_MS).toBe(20_000);
@@ -430,6 +506,26 @@ describe("fetch client errors", () => {
 });
 
 describe("eval-batch dry run", () => {
+  it("loads the default SDK client without making a request", async () => {
+    const moduleUrl = pathToFileURL(resolve(process.cwd(), "tools/eval-batch/src/cli.ts")).href;
+    const { loadDefaultBatchClient } = await import(moduleUrl) as {
+      loadDefaultBatchClient(): Promise<unknown>;
+    };
+    const previousApiKey = process.env["ANTHROPIC_API_KEY"];
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    process.env["ANTHROPIC_API_KEY"] = CANARY_KEY;
+    try {
+      await expect(loadDefaultBatchClient()).resolves.toMatchObject({
+        messages: { batches: expect.any(Object) },
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      if (previousApiKey === undefined) delete process.env["ANTHROPIC_API_KEY"];
+      else process.env["ANTHROPIC_API_KEY"] = previousApiKey;
+    }
+  });
+
   it("counts each example context across models and repetitions without an API call", async () => {
     const moduleUrl = pathToFileURL(resolve(
       process.cwd(),

@@ -142,6 +142,21 @@ function sanitizeMessage(value: unknown): AnthropicMessageLike | undefined {
     || !Array.isArray(content)
     || !isRecord(usage)) return undefined;
 
+  const inputTokens = nonNegativeInteger(usage["input_tokens"]);
+  const outputTokens = nonNegativeInteger(usage["output_tokens"]);
+  const cacheCreationInputTokens = optionalNonNegativeInteger(
+    usage,
+    "cache_creation_input_tokens",
+  );
+  const cacheReadInputTokens = optionalNonNegativeInteger(
+    usage,
+    "cache_read_input_tokens",
+  );
+  if (inputTokens === undefined
+    || outputTokens === undefined
+    || cacheCreationInputTokens === undefined
+    || cacheReadInputTokens === undefined) return undefined;
+
   const safeContent = content.flatMap((block): readonly unknown[] => {
     if (!isRecord(block) || block["type"] !== "text" || typeof block["text"] !== "string") {
       return [];
@@ -152,10 +167,10 @@ function sanitizeMessage(value: unknown): AnthropicMessageLike | undefined {
     stop_reason: stopReason,
     content: safeContent,
     usage: {
-      input_tokens: finiteNumber(usage["input_tokens"]),
-      cache_creation_input_tokens: finiteNumber(usage["cache_creation_input_tokens"]),
-      cache_read_input_tokens: finiteNumber(usage["cache_read_input_tokens"]),
-      output_tokens: finiteNumber(usage["output_tokens"]),
+      input_tokens: inputTokens,
+      cache_creation_input_tokens: cacheCreationInputTokens,
+      cache_read_input_tokens: cacheReadInputTokens,
+      output_tokens: outputTokens,
     },
   };
 }
@@ -168,6 +183,15 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function finiteNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function optionalNonNegativeInteger(
+  record: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  return Object.hasOwn(record, key) ? nonNegativeInteger(record[key]) : 0;
 }

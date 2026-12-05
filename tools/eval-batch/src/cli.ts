@@ -41,7 +41,7 @@ interface BatchResult {
     | { readonly type: string; readonly [key: string]: unknown };
 }
 
-interface BatchClient {
+export interface BatchClient {
   readonly messages: {
     readonly batches: {
       create(params: { readonly requests: readonly unknown[] }): Promise<{ readonly id: string; readonly processing_status: string }>;
@@ -156,7 +156,7 @@ export async function runEvalBatch(
     return { requestCount: requests.length, estimatedUsd, submitted: false };
   }
 
-  const client = dependencies.client ?? await defaultBatchClient();
+  const client = dependencies.client ?? await loadDefaultBatchClient();
   const batch = await client.messages.batches.create({
     requests: requests.map(({ custom_id, params }) => ({ custom_id, params })),
   });
@@ -189,7 +189,7 @@ export async function runEvalBatch(
   return { requestCount: requests.length, estimatedUsd, submitted: true };
 }
 
-async function defaultBatchClient(): Promise<BatchClient> {
+export async function loadDefaultBatchClient(): Promise<BatchClient> {
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
   return new Anthropic() as unknown as BatchClient;
 }

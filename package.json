@@ -6,7 +6,8 @@
   "workspaces": [
     "packages/*",
     "apps/*",
-    "tests/*"
+    "tests/*",
+    "tools/eval-batch"
   ],
   "scripts": {
     "check:engine-deps": "node scripts/check-engine-dependencies.mjs",
