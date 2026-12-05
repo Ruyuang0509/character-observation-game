@@ -32,8 +32,8 @@ function moveOthersAway(state: EngineState): EngineState {
     world: {
       ...state.world,
       characters: state.world.characters.map((entry) => {
-        if (entry.character_id === "chr_azhe") return { ...entry, location_id: "loc_living", position: { x: 4, y: 7 } };
-        if (entry.character_id === "chr_wenwen") return { ...entry, location_id: "loc_room_wenwen", position: { x: 12, y: 8 } };
+        if (entry.character_id === "chr_azhe") return { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } };
+        if (entry.character_id === "chr_wenwen") return { ...entry, location_id: "loc_room_wenwen", position: { x: 12, y: 3 } };
         return entry;
       }) as WorldState["characters"],
     },
@@ -69,7 +69,7 @@ describe("perception, knowledge, and memories", () => {
         ...base.world,
         characters: base.world.characters.map((entry) =>
           entry.character_id === "chr_azhe"
-            ? { ...entry, location_id: "loc_living", position: { x: 4, y: 7 } }
+            ? { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } }
             : entry) as WorldState["characters"],
       },
     };
@@ -181,13 +181,13 @@ describe("relationships and interruption", () => {
     const base = kitchenState();
     const current: CurrentAction = {
       action_type: "interact_with", target_id: "obj_stove", affordance_id: "aff_cook",
-      path: [{ x: 3, y: 2 }, { x: 2, y: 2 }], started_tick: 1075, end_tick: 1090,
+      path: [{ x: 9, y: 9 }, { x: 9, y: 10 }, { x: 9, y: 11 }, { x: 8, y: 11 }, { x: 7, y: 11 }, { x: 6, y: 11 }], started_tick: 1075, end_tick: 1090,
       interruptible: true, started_event_id: "evt_existing",
     };
     const output = outputFor("interact_with");
     const inFlight: InFlightAction = {
       output, proposalId: null, decisionId: null, source: "rule",
-      destination: { x: 2, y: 2 }, targetLocationId: "loc_kitchen",
+      destination: { x: 6, y: 11 }, targetLocationId: "loc_kitchen",
       reservedObjectIds: ["obj_stove"], itemOwnerAtStart: null, pathIndex: 0,
     };
     const working = {

@@ -21,9 +21,9 @@ import {
 describe("built-in sample loader", () => {
   it("loads the contract sample world, three profiles, ownership, objects, and items", () => {
     const state = createBuiltInSample();
-    expect(state.worldConfig.scene.grid).toMatchObject({ width: 16, height: 10 });
-    expect(state.worldConfig.scene.locations).toHaveLength(5);
-    expect(state.worldConfig.scene.objects).toHaveLength(4);
+    expect(state.worldConfig.scene.grid).toMatchObject({ width: 20, height: 12 });
+    expect(state.worldConfig.scene.locations).toHaveLength(8);
+    expect(state.worldConfig.scene.objects).toHaveLength(14);
     expect(state.worldConfig.items).toHaveLength(2);
     expect(state.profiles.map((profile) => profile.name)).toEqual(["小晴", "阿哲", "文文"]);
     expect(state.runtime.items["itm_pudding"]?.ownerId).toBe("chr_wenwen");
@@ -91,7 +91,7 @@ describe("five successful actions", () => {
     const progressed = advance(blocked, 1, new SeededRng("moving-reroute-advance"));
     const reroute = progressed.events.find((event) =>
       event.type === "environment_event" && event.payload["kind"] === "path_rerouted");
-    expect(reroute).toBeDefined();
+    expect(reroute, JSON.stringify({ path, blockedTile, events: progressed.events }, null, 2)).toBeDefined();
     expect(reroute?.payload["path"]).not.toEqual(path);
   });
 

@@ -140,9 +140,9 @@ test("驗收 8：畫面事件只來自已提交前綴，暫停位置等於事件
   expect(visibleSeqs).toEqual([...visibleSeqs].sort((left, right) => left - right));
 
   const initial: Record<string, { x: number; y: number }> = {
-    chr_xiaoqing: { x: 12, y: 2 },
-    chr_azhe: { x: 4, y: 7 },
-    chr_wenwen: { x: 12, y: 8 },
+    chr_xiaoqing: { x: 3, y: 3 },
+    chr_azhe: { x: 8, y: 3 },
+    chr_wenwen: { x: 12, y: 3 },
   };
   const latestMovement = new Map<string, {
     path: Array<{ x: number; y: number }>;

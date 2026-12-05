@@ -8,6 +8,9 @@ export const ANIMATION_REGISTRY = new Set([
   "talk_gesture",
   "walk",
   "idle",
+  "sleep",
+  "work_desk",
+  "wash",
 ]);
 
 export function assertAnimationsAvailable(worldConfig: WorldConfig): void {

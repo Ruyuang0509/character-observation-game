@@ -33,7 +33,7 @@ function rejected(state: EngineState, input: unknown): ReturnType<typeof apply> 
 describe("5.11 failure cases", () => {
   it("returns NO_PATH when move_to cannot reach its target", () => {
     const base = kitchenState();
-    const blocked = [{ x: 1, y: 1 }, { x: 0, y: 2 }, { x: 2, y: 2 }, { x: 1, y: 3 }];
+    const blocked = [{ x: 6, y: 9 }, { x: 8, y: 9 }, { x: 7, y: 8 }, { x: 7, y: 10 }];
     const configured = {
       ...base,
       worldConfig: {
@@ -57,7 +57,7 @@ describe("5.11 failure cases", () => {
         ...decision.state.world,
         characters: decision.state.world.characters.map((entry) =>
           entry.character_id === "chr_azhe"
-            ? { ...entry, location_id: "loc_living", position: { x: 4, y: 7 } }
+            ? { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } }
             : entry) as WorldState["characters"],
       },
     };
@@ -168,7 +168,7 @@ describe("5.11 failure cases", () => {
         ...decision.state.world,
         characters: decision.state.world.characters.map((entry) =>
           entry.character_id === "chr_azhe"
-            ? { ...entry, position: { x: 6, y: 4 } }
+            ? { ...entry, position: { x: 10, y: 11 } }
             : entry) as WorldState["characters"],
       },
     };

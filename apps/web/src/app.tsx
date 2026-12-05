@@ -34,6 +34,7 @@ import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PrefixPlayer } from "./player.js";
 import { prepareReplay } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
+import { loadSceneArtForWorld } from "./scene-art.js";
 import {
   SimulationScheduler,
   type SchedulerStopState,
@@ -464,6 +465,7 @@ export function App(): React.JSX.Element {
 
   const loadExample = useCallback(async () => {
     try {
+      loadSceneArtForWorld(worldConfig);
       assertAnimationsAvailable(worldConfig);
       scheduler.current?.pause();
       const created = await api.current.createRun(worldConfig, profiles);
@@ -512,6 +514,8 @@ export function App(): React.JSX.Element {
       return;
     }
     try {
+      loadSceneArtForWorld(worldConfig);
+      assertAnimationsAvailable(worldConfig);
       scheduler.current?.pause();
       await api.current.load(lastSaveId);
       const snapshot = await api.current.exportSave(lastSaveId);

@@ -301,7 +301,12 @@ function scenarioFor(
     if (output.target_id !== "room") scenarios.push("talk_target_moved", "talk_target_asleep");
   }
   if (output.action_type === "interact_with") {
-    scenarios.push("object_at_capacity", "affordance_removed", "affordance_requires_item");
+    const object = state.worldConfig.scene.objects.find((entry) => entry.object_id === output.target_id);
+    const affordance = object?.affordances.find((entry) => entry.affordance_id === output.affordance_id);
+    if ((affordance?.capacity ?? Number.POSITIVE_INFINITY) <= state.world.characters.length) {
+      scenarios.push("object_at_capacity");
+    }
+    scenarios.push("affordance_removed", "affordance_requires_item");
   }
   if (output.action_type === "use_item") {
     scenarios.push("item_not_held", "item_not_held", "item_not_held");
@@ -390,7 +395,7 @@ function applyScenario(
         characters: state.world.characters.map((entry) =>
           entry.character_id === output.target_id
             ? scenario === "talk_target_moved"
-              ? { ...entry, location_id: "loc_living", position: { x: 4, y: 7 } }
+              ? { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } }
               : { ...entry, status: "asleep" as const }
             : entry) as WorldState["characters"],
       },
@@ -471,7 +476,7 @@ function applyScenario(
         ...state.world,
         characters: state.world.characters.map((entry) =>
           entry.character_id === option.target_id
-            ? { ...entry, location_id: "loc_room_wenwen", position: { x: 12, y: 8 } }
+            ? { ...entry, location_id: "loc_room_wenwen", position: { x: 12, y: 3 } }
             : entry) as WorldState["characters"],
       },
     };
@@ -585,7 +590,31 @@ describe("acceptance 3 fuzz", () => {
       let scenario: DeliberateScenario = "none";
       let envelope: EnvelopeMutation = "none";
 
-      if (generated.coherent && generator.chance(38)) {
+      if (index === 0) {
+        output = outputFor("use_item");
+        scenario = "item_not_held";
+        const applied = applyScenario(
+          applyState,
+          issued.context,
+          output,
+          scenario,
+          generator,
+        );
+        applyState = applied.state;
+        output = applied.output;
+      } else if (index === 1) {
+        output = outputFor("talk_to");
+        scenario = "fact_unknown";
+        const applied = applyScenario(
+          applyState,
+          issued.context,
+          output,
+          scenario,
+          generator,
+        );
+        applyState = applied.state;
+        output = applied.output;
+      } else if (generated.coherent && generator.chance(38)) {
         scenario = scenarioFor(applyState, issued.context, output as ModelOutput, generator);
         const applied = applyScenario(
           applyState,
@@ -611,7 +640,7 @@ describe("acceptance 3 fuzz", () => {
         proposal_id: "prp_fuzz" + String(index).padStart(10, "0"),
         base_state_version: issued.context.base_state_version,
         context_digest: issued.context.context_digest,
-        attempt: generated.coherent ? generator.integer(1, 3) : generator.integer(0, 10),
+        attempt: index <= 1 ? 1 : generated.coherent ? generator.integer(1, 3) : generator.integer(0, 10),
         output,
         client_meta: {
           provider: "mock",

@@ -352,8 +352,8 @@ describe("Milestone 3 HTTP API", () => {
     const interact = (context: DecisionContext): ModelOutput => ({
       ...waitOutput(0),
       action_type: "interact_with",
-      target_id: "obj_stove",
-      affordance_id: "aff_cook",
+      target_id: "obj_desk_xiaoqing",
+      affordance_id: "aff_work_xiaoqing",
     });
     const firstResult = await submit(client, shared.runId, shared.epoch, first, proposal(first, "prp_reserve00001", interact(first)));
     expect(firstResult.response.status).toBe(200);

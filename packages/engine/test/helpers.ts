@@ -17,9 +17,9 @@ let sequence = 0;
 export function kitchenState(): EngineState {
   const base = createBuiltInSample("test-seed");
   const positions: Record<string, { x: number; y: number }> = {
-    chr_xiaoqing: { x: 1, y: 2 },
-    chr_azhe: { x: 3, y: 2 },
-    chr_wenwen: { x: 4, y: 2 },
+    chr_xiaoqing: { x: 7, y: 9 },
+    chr_azhe: { x: 9, y: 9 },
+    chr_wenwen: { x: 5, y: 8 },
   };
   return withStateHash({
     ...base,
