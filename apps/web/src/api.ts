@@ -52,9 +52,9 @@ export interface EventsResponse {
 
 export interface SchedulerBackend {
   advance(maxTicks: number): Promise<AdvanceResponse>;
-  openDecision(pending: PendingDecision): Promise<DecisionContext>;
+  openDecision(pending: PendingDecision): Promise<DecisionContext | null>;
   submitProposal(context: DecisionContext, proposal: ActionProposal): Promise<CommitResult>;
-  abandon(context: DecisionContext, reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget", attemptsUsed: number): Promise<CommitResult>;
+  abandon(context: DecisionContext, reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget", attemptsUsed: number): Promise<CommitResult | null>;
 }
 
 async function jsonResponse<T>(request: Promise<Response>): Promise<T> {
@@ -73,7 +73,7 @@ async function jsonResponse<T>(request: Promise<Response>): Promise<T> {
     }
     throw new HttpError(response.status, body);
   }
-  if (response.status === 204) return undefined as T;
+  if (response.status === 204) return null as T;
   return await response.json() as T;
 }
 
@@ -142,9 +142,9 @@ export class ApiClient implements SchedulerBackend {
     }));
   }
 
-  async openDecision(pending: PendingDecision): Promise<DecisionContext> {
+  async openDecision(pending: PendingDecision): Promise<DecisionContext | null> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    return await jsonResponse<DecisionContext>(fetch(`/v1/runs/${this.runId}/decisions`, {
+    return await jsonResponse<DecisionContext | null>(fetch(`/v1/runs/${this.runId}/decisions`, {
       method: "POST",
       headers: this.headers(),
       body: JSON.stringify({
@@ -170,8 +170,8 @@ export class ApiClient implements SchedulerBackend {
     context: DecisionContext,
     reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget",
     attemptsUsed: number,
-  ): Promise<CommitResult> {
-    return await jsonResponse<CommitResult>(fetch(
+  ): Promise<CommitResult | null> {
+    return await jsonResponse<CommitResult | null>(fetch(
       `/v1/runs/${context.run_id}/decisions/${context.decision_id}/abandon`,
       {
         method: "POST",

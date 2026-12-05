@@ -334,8 +334,10 @@ export class SimulationScheduler {
   }
 
   private async resolveDecision(pending: PendingDecision): Promise<void> {
-    let context = await this.withMutation(() =>
+    const opened = await this.withMutation(() =>
       this.callBackend(() => this.backend.openDecision(pending)));
+    if (opened === null) return;
+    let context = opened;
     let repair: RepairInstruction | undefined;
     let lastProposalId: string | undefined;
     let modelCalls = 0;
@@ -433,8 +435,10 @@ export class SimulationScheduler {
         }
         if (REFETCH_CODES.has(code as ErrorResponse["error"]["code"])) {
           if (modelCalls >= context.max_model_calls) break;
-          context = await this.withMutation(() =>
+          const refreshed = await this.withMutation(() =>
             this.callBackend(() => this.backend.openDecision(pending)));
+          if (refreshed === null) return;
+          context = refreshed;
           repair = { kind: "stale", details: [errorBody(error)?.message ?? "情境已改變，請依新情境重新決定。"] };
           continue;
         }
@@ -515,12 +519,14 @@ export class SimulationScheduler {
     pending: PendingDecision,
     reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget",
     attemptsUsed: number,
-  ): Promise<CommitResult> {
+  ): Promise<CommitResult | null> {
     this.proposalSubmissionsInFlight += 1;
     try {
       return await this.withMutation(async () => {
         const fresh = await this.callBackend(() => this.backend.openDecision(pending));
+        if (fresh === null) return null;
         const committed = await this.callBackend(() => this.backend.abandon(fresh, reason, attemptsUsed));
+        if (committed === null) return null;
         await this.didCommit(committed);
         return committed;
       });

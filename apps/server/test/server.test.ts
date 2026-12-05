@@ -193,6 +193,28 @@ function storedState(app: CogServer, runId: string): EngineState {
   return JSON.parse(row.state_json) as EngineState;
 }
 
+function queueAddressed(
+  app: CogServer,
+  runId: string,
+  sourceEventId: string,
+): PendingDecision {
+  const base = storedState(app, runId);
+  const trigger: PendingDecision = {
+    actor_id: "chr_xiaoqing",
+    reason: "addressed",
+    source_event_id: sourceEventId,
+    not_before_tick: base.world.sim_tick,
+  };
+  const queued = withStateHash({ ...base, pendingDecisions: [trigger] });
+  app.gameDatabase.commitState(
+    runId,
+    queued,
+    base.events.length,
+    base.memories.length,
+  );
+  return trigger;
+}
+
 describe("Milestone 3 HTTP API", () => {
   it("serves every endpoint on its happy path with contract-valid payloads", async () => {
     const { app, client } = await startServer();
@@ -349,6 +371,107 @@ describe("Milestone 3 HTTP API", () => {
     now += 3_000;
     const expired = await submit(client, runId, epoch, context, proposal(context, "prp_expired00001"));
     expectError(expired as unknown as JsonResponse<ErrorResponse>, "DECISION_EXPIRED", 410);
+  });
+
+  it("requeues an expired addressed lease with its source event before advancing", async () => {
+    let now = Date.parse("2026-12-04T00:00:00Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({ clock, leaseSeconds: 2 });
+    const { runId, epoch } = await createRun(client, "wld_expired_addressed");
+    const trigger = queueAddressed(app, runId, "evt_999998");
+    const original = await decision(client, runId, epoch, trigger.actor_id);
+    expect(original.trigger).toEqual({
+      reason: trigger.reason,
+      source_event_id: trigger.source_event_id,
+    });
+
+    now += 3_000;
+    const advanced = await client.post<{ pending_decisions: PendingDecision[] }>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    expect(advanced.body.pending_decisions).toContainEqual(trigger);
+
+    const refreshed = await decision(client, runId, epoch, trigger.actor_id);
+    expect(refreshed.decision_id).not.toBe(original.decision_id);
+    expect(refreshed.trigger).toEqual({
+      reason: trigger.reason,
+      source_event_id: trigger.source_event_id,
+    });
+  });
+
+  it("requeues a stale addressed lease before replacing it", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_stale_addressed");
+    const trigger = queueAddressed(app, runId, "evt_999997");
+    const original = await decision(client, runId, epoch, trigger.actor_id);
+    const leased = storedState(app, runId);
+    const changed = withStateHash({
+      ...leased,
+      world: {
+        ...leased.world,
+        characters: leased.world.characters.map((character) =>
+          character.character_id === trigger.actor_id
+            ? { ...character, entity_version: character.entity_version + 1 }
+            : character) as WorldState["characters"],
+      },
+    });
+    app.gameDatabase.commitState(
+      runId,
+      changed,
+      leased.events.length,
+      leased.memories.length,
+    );
+
+    const refreshed = await decision(client, runId, epoch, trigger.actor_id);
+    expect(refreshed.decision_id).not.toBe(original.decision_id);
+    expect(refreshed.trigger).toEqual({
+      reason: trigger.reason,
+      source_event_id: trigger.source_event_id,
+    });
+    expect(app.gameDatabase.getDecision(runId, original.decision_id)?.status).toBe("expired");
+  });
+
+  it("rolls back lease expiry when the atomic advance commit fails", async () => {
+    let now = Date.parse("2026-12-04T00:00:00Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({ clock, leaseSeconds: 2 });
+    const { runId, epoch } = await createRun(client, "wld_expiry_rollback");
+    const trigger = queueAddressed(app, runId, "evt_999996");
+    const original = await decision(client, runId, epoch, trigger.actor_id);
+    now += 3_000;
+    app.gameDatabase.raw.exec(`
+      CREATE TRIGGER fail_state_commit
+      BEFORE UPDATE OF state_json ON runs
+      BEGIN
+        SELECT RAISE(FAIL, 'forced state commit failure');
+      END;
+    `);
+
+    const failed = await client.post<ErrorResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expectError(failed, "INTERNAL", 500);
+    expect(app.gameDatabase.getDecision(runId, original.decision_id)?.status).toBe("open");
+    expect(storedState(app, runId).runtime.decisions[original.decision_id]?.trigger).toEqual(trigger);
+
+    app.gameDatabase.raw.exec("DROP TRIGGER fail_state_commit");
+    const recovered = await client.post<{ pending_decisions: PendingDecision[] }>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(recovered.response.status).toBe(200);
+    expect(recovered.body.pending_decisions).toContainEqual(trigger);
+    const refreshed = await decision(client, runId, epoch, trigger.actor_id);
+    expect(refreshed.trigger).toEqual({
+      reason: trigger.reason,
+      source_event_id: trigger.source_event_id,
+    });
   });
 
   it("allows unrelated leases to commit while a shared object makes the later context stale", async () => {

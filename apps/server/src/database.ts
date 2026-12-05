@@ -79,6 +79,7 @@ export interface StoredDecision {
 
 export interface CommitStateOptions {
   readonly decisionId?: string;
+  readonly expiredDecisionIds?: readonly string[];
   readonly proposal?: {
     readonly proposalId: string;
     readonly proposalHash: string;
@@ -251,10 +252,16 @@ export class GameDatabase {
       .run(JSON.stringify(usage), runId);
   }
 
-  insertDecision(runId: string, state: EngineState, decision: StoredDecision): void {
+  insertDecision(
+    runId: string,
+    state: EngineState,
+    decision: StoredDecision,
+    expiredDecisionIds: readonly string[] = [],
+  ): void {
     const transaction = this.raw.transaction(() => {
       this.raw.prepare("UPDATE runs SET state_json = ? WHERE run_id = ?")
         .run(JSON.stringify(state), runId);
+      this.expireDecisionRows(expiredDecisionIds);
       this.raw.prepare(`
         INSERT INTO decisions(
           decision_id, run_id, actor_id, issued_tick, expires_at_ms, max_model_calls, attempts_used,
@@ -290,11 +297,6 @@ export class GameDatabase {
       ORDER BY rowid DESC LIMIT 1
     `).get(runId, actorId) as DecisionRow | undefined;
     return row === undefined ? undefined : parseDecision(row);
-  }
-
-  expireDecision(decisionId: string): void {
-    this.raw.prepare("UPDATE decisions SET status = 'expired' WHERE decision_id = ? AND status = 'open'")
-      .run(decisionId);
   }
 
   // The attempt counter is kept by the server; the client's `attempt` field is self-reported and never trusted.
@@ -336,6 +338,7 @@ export class GameDatabase {
         this.raw.prepare("UPDATE decisions SET status = 'resolved' WHERE decision_id = ?")
           .run(options.decisionId);
       }
+      this.expireDecisionRows(options.expiredDecisionIds ?? []);
       if (options.proposal !== undefined) {
         this.raw.prepare(`
           INSERT INTO proposals(proposal_id, run_id, proposal_hash, result_json, created_at)
@@ -350,6 +353,14 @@ export class GameDatabase {
       }
     });
     transaction();
+  }
+
+  private expireDecisionRows(decisionIds: readonly string[]): void {
+    if (decisionIds.length === 0) return;
+    const expire = this.raw.prepare(
+      "UPDATE decisions SET status = 'expired' WHERE decision_id = ? AND status = 'open'",
+    );
+    for (const decisionId of decisionIds) expire.run(decisionId);
   }
 
   events(runId: string, afterSeq: number, limit: number): EngineState["events"] {

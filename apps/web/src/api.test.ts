@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createBuiltInSample, issueDecision } from "@cog/engine";
+
 import { ApiClient } from "./api.js";
 
 describe("ApiClient usage reporting", () => {
@@ -100,5 +102,34 @@ describe("ApiClient usage reporting", () => {
       "content-type": "application/json",
       "X-Run-Lock-Epoch": "4",
     });
+  });
+
+  it("把開啟決策與放棄決策的 204 回應明確轉成 null", async () => {
+    const fetchMock = vi.fn(async (_input: string | URL | Request) =>
+      new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient();
+    client.runId = "run_no_content";
+    client.lockEpoch = 5;
+    const pending = {
+      actor_id: "chr_xiaoqing",
+      reason: "addressed" as const,
+      source_event_id: "evt_000001",
+      not_before_tick: 1080,
+    };
+    const context = issueDecision(createBuiltInSample(), {
+      actorId: pending.actor_id,
+      decisionId: "dec_no_content_01",
+      turnId: 1,
+      leaseExpiresAt: "2030-01-01T00:00:00.000Z",
+    }).context;
+
+    await expect(client.openDecision(pending)).resolves.toBeNull();
+    await expect(client.abandon(context, "aborted", 0)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      "/v1/runs/run_no_content/decisions",
+      `/v1/runs/${context.run_id}/decisions/${context.decision_id}/abandon`,
+    ]);
   });
 });

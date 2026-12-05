@@ -68,6 +68,35 @@ function outputForOption(
 }
 
 describe("M2-E decision availability", () => {
+  it("does not postpone an existing due trigger when a later duplicate arrives", () => {
+    const base = kitchenState();
+    const original: PendingDecision = {
+      actor_id: "chr_azhe",
+      reason: "addressed",
+      source_event_id: "evt_original",
+      not_before_tick: base.world.sim_tick,
+    };
+    const lease = issued(
+      { ...base, pendingDecisions: [original] },
+      "dec_m2ededup0001",
+    );
+    const spoken = apply(
+      lease.newState,
+      proposal(lease.context, {
+        ...outputFor("talk_to"),
+        target_id: "chr_azhe",
+        utterance: "你現在還好嗎？",
+      }),
+      new SeededRng("m2e-dedup"),
+    );
+
+    expect(spoken.ok).toBe(true);
+    if (!spoken.ok) return;
+    expect(spoken.newState.pendingDecisions.filter((pending) =>
+      pending.actor_id === "chr_azhe" && pending.reason === "addressed"),
+    ).toEqual([original]);
+  });
+
   it("keeps an addressed decision through non-interruptible sleep and issues it once after waking", () => {
     const base = createBuiltInSample("m2e-sleep-queue");
     const original: PendingDecision = {

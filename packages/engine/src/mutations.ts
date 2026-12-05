@@ -92,16 +92,21 @@ export function addPending(draft: MutableEngineState, pending: PendingDecision):
     idle: 1,
   };
   const actor = draft.world.characters.find((entry) => entry.character_id === pending.actor_id);
-  const deferred = actor?.current_action?.interruptible === false
-    ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actor.current_action.end_tick) }
-    : pending;
+  const busyUntil = actor?.current_action?.interruptible === false
+    ? actor.current_action.end_tick
+    : null;
   const existingIndex = draft.pendingDecisions.findIndex((entry) =>
-    entry.actor_id === deferred.actor_id && entry.reason === deferred.reason);
+    entry.actor_id === pending.actor_id && entry.reason === pending.reason);
   const queued = existingIndex < 0
-    ? [...draft.pendingDecisions, deferred]
+    ? [
+        ...draft.pendingDecisions,
+        busyUntil === null
+          ? pending
+          : { ...pending, not_before_tick: Math.max(pending.not_before_tick, busyUntil) },
+      ]
     : draft.pendingDecisions.map((entry, index) => index === existingIndex &&
-        entry.not_before_tick < deferred.not_before_tick
-      ? { ...entry, not_before_tick: deferred.not_before_tick }
+        busyUntil !== null && entry.not_before_tick < busyUntil
+      ? { ...entry, not_before_tick: busyUntil }
       : entry);
   draft.pendingDecisions = queued.sort((left, right) =>
     priorities[right.reason] - priorities[left.reason] ||

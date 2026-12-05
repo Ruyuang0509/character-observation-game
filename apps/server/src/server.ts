@@ -202,8 +202,8 @@ const PENDING_PRIORITY: Record<PendingDecision["reason"], number> = {
   idle: 1,
 };
 
-/** Put an invalidated lease's trigger back without replacing the original queued work. */
-function requeueDecisionTrigger(state: EngineState, decision: StoredDecision): EngineState {
+/** Put an invalidated lease's trigger back before removing its runtime record. */
+function invalidateDecisionLease(state: EngineState, decision: StoredDecision): EngineState {
   const trigger = state.runtime.decisions[decision.decisionId]?.trigger ?? {
     actor_id: decision.actorId,
     reason: decision.context.trigger.reason,
@@ -486,7 +486,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId, decision_id: decisionId } });
     }
     if (clock.now().getTime() > decision.expiresAtMs) {
-      database.expireDecision(decisionId);
+      if (decision.status === "open") {
+        const invalidated = invalidateDecisionLease(deferBusyPendingDecisions(run.state), decision);
+        database.commitState(
+          run.runId,
+          invalidated,
+          run.state.events.length,
+          run.state.memories.length,
+          { expiredDecisionIds: [decision.decisionId] },
+        );
+      }
       throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
     }
     if (decision.status !== "open") {
@@ -591,19 +600,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       const now = clock.now().getTime();
-      const unexpired = database.openDecisions(run.runId).filter((decision) => {
-        if (now <= decision.expiresAtMs) return true;
-        database.expireDecision(decision.decisionId);
-        return false;
-      });
       let reconciledState = deferBusyPendingDecisions(run.state);
       const open: StoredDecision[] = [];
-      for (const decision of unexpired) {
-        if (canActorDecideNow(reconciledState, decision.actorId)) {
+      const expiredDecisionIds: string[] = [];
+      for (const decision of database.openDecisions(run.runId)) {
+        if (now <= decision.expiresAtMs && canActorDecideNow(reconciledState, decision.actorId)) {
           open.push(decision);
         } else {
-          database.expireDecision(decision.decisionId);
-          reconciledState = requeueDecisionTrigger(reconciledState, decision);
+          reconciledState = invalidateDecisionLease(reconciledState, decision);
+          expiredDecisionIds.push(decision.decisionId);
         }
       }
       reconciledState = retainOpenDecisionRecords(
@@ -615,14 +620,6 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         : Math.max(0, Math.min(...open.map((decision) => decision.issuedTick + graceTicks - run.state.world.sim_tick)));
       const ticks = Math.min(body.max_ticks, remaining);
       if (ticks === 0) {
-        if (reconciledState !== run.state) {
-          database.commitState(
-            run.runId,
-            reconciledState,
-            run.state.events.length,
-            run.state.memories.length,
-          );
-        }
         const response: AdvanceResponse = {
           schema_version: "cog.v1",
           state_version: reconciledState.world.state_version,
@@ -632,6 +629,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           stopped_by: "decision_grace",
           state_hash: reconciledState.world.state_hash,
         };
+        { const selfCheck = validatorFor<AdvanceResponse>("AdvanceResponse"); if (!selfCheck(response)) throw selfCheckFailure("AdvanceResponse", selfCheck.errors); }
+        if (reconciledState !== run.state || expiredDecisionIds.length > 0) {
+          database.commitState(
+            run.runId,
+            reconciledState,
+            run.state.events.length,
+            run.state.memories.length,
+            { expiredDecisionIds },
+          );
+        }
         return response;
       }
       const advanced = advance(
@@ -639,7 +646,6 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         ticks,
         new SeededRng(reconciledState.world.rng_state),
       );
-      database.commitState(run.runId, advanced.newState, run.state.events.length, run.state.memories.length);
       const response: AdvanceResponse = {
         schema_version: "cog.v1",
         state_version: advanced.newState.world.state_version,
@@ -650,6 +656,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         state_hash: advanced.newState.world.state_hash,
       };
       { const selfCheck = validatorFor<AdvanceResponse>("AdvanceResponse"); if (!selfCheck(response)) throw selfCheckFailure("AdvanceResponse", selfCheck.errors); }
+      database.commitState(
+        run.runId,
+        advanced.newState,
+        run.state.events.length,
+        run.state.memories.length,
+        { expiredDecisionIds },
+      );
       return response;
     }));
 
@@ -662,10 +675,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       const existing = database.getOpenDecision(run.runId, body.actor_id);
       let decisionState = deferBusyPendingDecisions(run.state);
+      const expiredDecisionIds: string[] = [];
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
-          database.expireDecision(existing.decisionId);
-          decisionState = requeueDecisionTrigger(decisionState, existing);
+          decisionState = invalidateDecisionLease(decisionState, existing);
+          expiredDecisionIds.push(existing.decisionId);
         } else {
           decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
         }
@@ -674,6 +688,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           decisionState,
           run.state.events.length,
           run.state.memories.length,
+          { expiredDecisionIds },
         );
         return reply.status(204).send();
       }
@@ -682,10 +697,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           reply.status(201);
           return existing.context;
         }
-        database.expireDecision(existing.decisionId);
       }
-      if (existing !== undefined) database.expireDecision(existing.decisionId);
-      decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
+      if (existing !== undefined) {
+        decisionState = invalidateDecisionLease(decisionState, existing);
+        expiredDecisionIds.push(existing.decisionId);
+      } else {
+        decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
+      }
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
       const countRow = database.raw.prepare("SELECT COUNT(*) AS count FROM decisions WHERE run_id = ?")
@@ -738,7 +756,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         context,
         status: "open",
       };
-      database.insertDecision(run.runId, nextState, decision);
+      database.insertDecision(run.runId, nextState, decision, expiredDecisionIds);
       reply.status(201);
       return context;
     }));
@@ -834,13 +852,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const decision = verifyDecision(run, request.params.decisionId);
       const decisionState = deferBusyPendingDecisions(run.state);
       if (!canActorDecideNow(decisionState, decision.actorId)) {
-        database.expireDecision(decision.decisionId);
-        const requeued = requeueDecisionTrigger(decisionState, decision);
+        const requeued = invalidateDecisionLease(decisionState, decision);
         database.commitState(
           run.runId,
           requeued,
           run.state.events.length,
           run.state.memories.length,
+          { expiredDecisionIds: [decision.decisionId] },
         );
         return reply.status(204).send();
       }

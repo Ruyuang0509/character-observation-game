@@ -97,13 +97,14 @@ function committed(context: DecisionContext, proposalId: string | null): CommitR
 }
 
 class FakeBackend implements SchedulerBackend {
-  readonly contexts: DecisionContext[];
+  readonly contexts: Array<DecisionContext | null>;
   readonly proposals: ActionProposal[] = [];
   readonly abandons: Array<{ reason: string; attempts: number }> = [];
   submitFailures: unknown[] = [];
+  abandonReturnsNoContent = false;
   openCount = 0;
 
-  constructor(contexts = [decisionContext()]) {
+  constructor(contexts: Array<DecisionContext | null> = [decisionContext()]) {
     this.contexts = contexts;
   }
 
@@ -119,7 +120,7 @@ class FakeBackend implements SchedulerBackend {
     };
   }
 
-  async openDecision(): Promise<DecisionContext> {
+  async openDecision(): Promise<DecisionContext | null> {
     const context = this.contexts[Math.min(this.openCount, this.contexts.length - 1)];
     this.openCount += 1;
     if (context === undefined) throw new Error("缺少測試情境");
@@ -133,9 +134,9 @@ class FakeBackend implements SchedulerBackend {
     return committed(context, proposal.proposal_id);
   }
 
-  async abandon(context: DecisionContext, reason: string, attemptsUsed: number): Promise<CommitResult> {
+  async abandon(context: DecisionContext, reason: string, attemptsUsed: number): Promise<CommitResult | null> {
     this.abandons.push({ reason, attempts: attemptsUsed });
-    return committed(context, null);
+    return this.abandonReturnsNoContent ? null : committed(context, null);
   }
 }
 
@@ -249,6 +250,47 @@ describe("SimulationScheduler 錯誤處理", () => {
     expect(backend.openCount).toBe(1);
     expect(provider.requestCount).toBe(1);
     expect(backend.abandons).toEqual([]);
+  });
+
+  it("開啟決策回 204 時略過該項並繼續處理後續佇列", async () => {
+    const azhePending = { ...pending, actor_id: "chr_azhe" };
+    const azheContext = decisionContext(2, azhePending.actor_id);
+    const backend = new FakeBackend([null, azheContext]);
+    const provider = new MockProvider("normal");
+    const errors: string[] = [];
+    const scheduler = new SimulationScheduler(backend, provider, {
+      onError: (message) => { errors.push(message); },
+    }, { intervalMs: 60_000 });
+
+    scheduler.enqueuePending([pending, azhePending]);
+    scheduler.start();
+    await scheduler.flush();
+    scheduler.stop();
+
+    expect(backend.openCount).toBe(2);
+    expect(provider.requestCount).toBe(1);
+    expect(backend.proposals.map((proposal) => proposal.decision_id)).toEqual([
+      azheContext.decision_id,
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  it("放棄決策回 204 時不解參考空結果或中止排程", async () => {
+    const backend = new FakeBackend();
+    backend.abandonReturnsNoContent = true;
+    const errors: string[] = [];
+    const commits: CommitResult[] = [];
+    const scheduler = new SimulationScheduler(backend, new MockProvider("refusal"), {
+      onCommit: (result) => { commits.push(result); },
+      onError: (message) => { errors.push(message); },
+    }, { intervalMs: 60_000 });
+
+    await runOnce(scheduler);
+    scheduler.stop();
+
+    expect(backend.abandons).toEqual([{ reason: "refused", attempts: 1 }]);
+    expect(commits).toEqual([]);
+    expect(errors).toEqual([]);
   });
 
   it("規則拒絕後要求供應商修復，再提交新 proposal id", async () => {

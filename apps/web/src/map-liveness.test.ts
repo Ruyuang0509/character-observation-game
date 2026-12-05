@@ -224,8 +224,8 @@ describe("apt4.0 mock provider liveness", () => {
     expect(provider.requestCount).toBeLessThan(900);
     expect(rejections.length).toBeLessThanOrEqual(60);
     expect(state.events.filter((event) =>
-      event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH").length,
-    ).toBeLessThanOrEqual(6);
+      event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
+    ).toHaveLength(0);
     expect(repeatedRuleFailures).toEqual([]);
   }, 30_000);
 });
