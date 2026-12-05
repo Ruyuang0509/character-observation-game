@@ -389,6 +389,8 @@ function applyScenario(
       },
     };
   } else if (scenario === "talk_target_moved" || scenario === "talk_target_asleep") {
+    const movedLocation = state.worldConfig.scene.locations.find((location) =>
+      location.location_id !== actor.location_id);
     changed = {
       ...state,
       world: {
@@ -396,7 +398,13 @@ function applyScenario(
         characters: state.world.characters.map((entry) =>
           entry.character_id === output.target_id
             ? scenario === "talk_target_moved"
-              ? { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } }
+              ? movedLocation === undefined
+                ? entry
+                : {
+                    ...entry,
+                    location_id: movedLocation.location_id,
+                    position: { x: movedLocation.bounds.x, y: movedLocation.bounds.y },
+                  }
               : { ...entry, status: "asleep" as const }
             : entry) as WorldState["characters"],
       },

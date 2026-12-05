@@ -36,6 +36,7 @@ import {
   type MutableEngineState,
 } from "./mutations.js";
 import { SeededRng } from "./rng.js";
+import { pathIndexAtTick } from "./timing.js";
 import {
   characterById,
   deferBusyPendingDecisions,
@@ -117,12 +118,20 @@ function interruptNoPath(
 ): void {
   const character = characterById(draft, actorId);
   if (character === undefined) return;
+  const position = { ...character.position };
   releaseReservations(draft, actorId, action);
   clearAction(draft, actorId);
   const event = emit(draft, {
     type: "action_interrupted",
     actorId,
-    payload: { action_type: action.output.action_type, reason: "NO_PATH" },
+    payload: {
+      action_type: action.output.action_type,
+      reason: "NO_PATH",
+      position,
+      path: [position],
+      end_tick: draft.world.sim_tick,
+      ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+    },
     source: "rule",
     decisionId: action.decisionId,
     proposalId: action.proposalId,
@@ -196,6 +205,8 @@ function commitReroute(
       path,
       destination,
       end_tick: endTick,
+      position: { ...character.position },
+      ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
     },
     source: "rule",
     decisionId: action.decisionId,
@@ -233,12 +244,24 @@ function releaseForDestinationReplan(
 ): void {
   restoreLastExclusivePosition(draft, actorId, action);
   const character = characterById(draft, actorId);
+  const position = character === undefined ? undefined : { ...character.position };
   releaseReservations(draft, actorId, action);
   clearAction(draft, actorId);
   const event = emit(draft, {
     type: "action_interrupted",
     actorId,
-    payload: { action_type: action.output.action_type, reason: "TARGET_BUSY" },
+    payload: {
+      action_type: action.output.action_type,
+      reason: "TARGET_BUSY",
+      ...(position === undefined
+        ? {}
+        : {
+            position,
+            path: [position],
+            end_tick: draft.world.sim_tick,
+            ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+          }),
+    },
     source: "rule",
     decisionId: action.decisionId,
     proposalId: action.proposalId,
@@ -287,6 +310,11 @@ function resolveFinalTile(
 
   const waits = action.destinationWaitTicks ?? 0;
   if (waits < 1) {
+    const character = characterById(draft, actorId);
+    const endTick = Math.max(
+      character?.current_action?.end_tick ?? draft.world.sim_tick,
+      draft.world.sim_tick + 1,
+    );
     replaceCharacter(draft, actorId, (entry) => ({
       ...entry,
       entity_version: entry.entity_version + 1,
@@ -294,7 +322,7 @@ function resolveFinalTile(
         ? null
         : {
             ...entry.current_action,
-            end_tick: Math.max(entry.current_action.end_tick, draft.world.sim_tick + 1),
+            end_tick: endTick,
           },
     }));
     draft.runtime = {
@@ -304,6 +332,29 @@ function resolveFinalTile(
         [actorId]: { ...action, destinationWaitTicks: waits + 1 },
       },
     };
+    if (character !== undefined) {
+      const position = { ...character.position };
+      emit(draft, {
+        type: "environment_event",
+        actorId,
+        payload: {
+          kind: "movement_waited",
+          position,
+          path: [position],
+          destination: position,
+          end_tick: endTick,
+          ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+        },
+        source: "rule",
+        decisionId: action.decisionId,
+        proposalId: action.proposalId,
+        causeEventIds: character.current_action === null
+          ? []
+          : [character.current_action.started_event_id],
+        perceivedBy: charactersInLocation(draft, character.location_id),
+        logText: profileName(draft, actorId) + "暫時等候可用的位置。",
+      });
+    }
     return "deferred";
   }
   releaseForDestinationReplan(draft, actorId, action);
@@ -320,11 +371,13 @@ function progressPath(draft: MutableEngineState, actorId: string): boolean {
       currentAction === undefined || path === undefined) return true;
   if (path.length <= 1) return resolveFinalTile(draft, actorId, action) !== "cleared";
 
-  const elapsed = draft.world.sim_tick - currentAction.started_tick;
-  const desiredIndex = Math.min(
-    path.length - 1,
-    Math.floor(elapsed / draft.worldConfig.time.ticks_per_tile),
-  );
+  const desiredIndex = pathIndexAtTick(
+    path.length,
+    currentAction.started_tick,
+    currentAction.end_tick,
+    draft.world.sim_tick,
+    draft.worldConfig.time.ticks_per_tile,
+  ) ?? action.pathIndex;
   while (action.pathIndex < desiredIndex) {
     const nextIndex: number = action.pathIndex + 1;
     const next: Position | undefined = path[nextIndex];
@@ -677,6 +730,24 @@ function startRoutine(
     perceivedBy: charactersInLocation(draft, actor.location_id),
     logText: profileName(draft, actorId) + "依照自己的需要開始例行活動。",
   });
+  if (path.length > 1) {
+    emit(draft, {
+      type: "environment_event",
+      actorId,
+      payload: {
+        kind: "movement_timing",
+        position: { ...(path[0] ?? actor.position) },
+        path,
+        destination,
+        end_tick: draft.world.sim_tick + duration,
+        ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+      },
+      source: "rule",
+      causeEventIds: [started.event_id],
+      perceivedBy: charactersInLocation(draft, actor.location_id),
+      logText: "",
+    });
+  }
   const current: CurrentAction = {
     action_type: output.action_type,
     target_id: output.target_id,
@@ -783,7 +854,8 @@ export function advance(
         if (completion !== null) completionEventByActor.set(actorId, completion.event_id);
       }
     }
-    for (const character of draft.world.characters) {
+    for (const character of [...draft.world.characters]
+      .sort((left, right) => left.character_id.localeCompare(right.character_id))) {
       if (character.current_action !== null || character.status !== "active") continue;
       if (draft.pendingDecisions.some((pending) =>
         pending.actor_id === character.character_id) ||

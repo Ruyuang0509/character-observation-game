@@ -365,6 +365,35 @@ describe("time, routine scheduling, reservations, and read sets", () => {
       pending.actor_id === "chr_xiaoqing" && pending.reason === "need_urgent")).toBe(false);
   });
 
+  it("awards same-tick routine capacity by character id even when the array is reversed", () => {
+    const base = kitchenState();
+    const reversed = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: [...base.world.characters]
+          .map((entry) => entry.character_id === "chr_wenwen"
+            ? { ...entry, status: "asleep" as const }
+            : { ...entry, status: "active" as const, needs: { ...entry.needs, hunger: 90 } })
+          .sort((left, right) => right.character_id.localeCompare(left.character_id)) as WorldState["characters"],
+      },
+      pendingDecisions: [],
+      runtime: {
+        ...base.runtime,
+        decisions: {},
+        inFlight: {},
+      },
+    });
+
+    const result = advance(reversed, 1, new SeededRng("routine-id-order"));
+    expect(result.newState.world.objects.find((entry) => entry.object_id === "obj_stove")?.occupied_by)
+      .toEqual(["chr_azhe"]);
+    expect(character(result.newState, "chr_azhe").current_action).toMatchObject({
+      action_type: "interact_with",
+      target_id: "obj_stove",
+    });
+  });
+
   it("uses a rule routine for idle completion inside the 30-minute drama cooldown", () => {
     const decision = issue(kitchenState());
     const committed = apply(

@@ -249,18 +249,6 @@ export function validateProposal(state: EngineState, input: unknown): Validation
     if (targets.some((target) => target.status === "asleep")) {
       return failure("ILLEGAL_ACTION", [violation("TARGET_ASLEEP", "/output/target_id", "The conversation target is asleep.")]);
     }
-    if (targets.some((target) =>
-      decision.characterLocations?.[target.character_id] !== undefined &&
-      decision.characterLocations[target.character_id] !== target.location_id)) {
-      return failure("ILLEGAL_ACTION", [violation("TARGET_NOT_IN_RANGE", "/output/target_id", "The conversation target moved after the decision was issued.")]);
-    }
-    if (targets.some((target) => {
-      const snapshot = decision.characterPositions?.[target.character_id];
-      return snapshot !== undefined &&
-        (snapshot.x !== target.position.x || snapshot.y !== target.position.y);
-    })) {
-      return failure("ILLEGAL_ACTION", [violation("TARGET_NOT_IN_RANGE", "/output/target_id", "The conversation target moved after the decision was issued.")]);
-    }
     if (targets.some((target) => target.location_id !== actor.location_id)) {
       return failure("ILLEGAL_ACTION", [violation("TARGET_NOT_IN_RANGE", "/output/target_id", "The conversation target left the area.")]);
     }

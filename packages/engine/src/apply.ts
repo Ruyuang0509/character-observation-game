@@ -70,6 +70,7 @@ function releaseAction(
       }));
     }
   }
+  const settledCharacter = characterById(draft, characterId) ?? character;
   for (const objectId of runtime?.reservedObjectIds ?? []) {
     draft.world = {
       ...draft.world,
@@ -93,12 +94,18 @@ function releaseAction(
   const event = emit(draft, {
     type: "action_interrupted",
     actorId: characterId,
-    payload: { action_type: character.current_action.action_type },
+    payload: {
+      action_type: character.current_action.action_type,
+      position: { ...settledCharacter.position },
+      path: [{ ...settledCharacter.position }],
+      end_tick: draft.world.sim_tick,
+      ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+    },
     source: "rule",
     decisionId,
     proposalId,
     causeEventIds,
-    perceivedBy: charactersInLocation(draft, character.location_id),
+    perceivedBy: charactersInLocation(draft, settledCharacter.location_id),
     logText: profileName(draft, characterId) + "停下了原本正在做的事。",
   });
   if (schedulePending) {
@@ -409,6 +416,26 @@ export function apply(
     perceivedBy,
     logText: profileName(draft, actorId) + "開始" + output.action_type + "。",
   });
+  if (validated.path.length > 1) {
+    emit(draft, {
+      type: "environment_event",
+      actorId,
+      payload: {
+        kind: "movement_timing",
+        position: { ...(validated.path[0] ?? validated.actor.position) },
+        path: validated.path,
+        destination: validated.destination,
+        end_tick: draft.world.sim_tick + validated.duration,
+        ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+      },
+      source: "rule",
+      decisionId: validated.proposal.decision_id,
+      proposalId: validated.proposal.proposal_id,
+      causeEventIds: [started.event_id],
+      perceivedBy,
+      logText: "",
+    });
+  }
   const currentAction: CurrentAction = {
     action_type: output.action_type,
     target_id: output.target_id,

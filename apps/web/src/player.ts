@@ -1,4 +1,7 @@
 import type { CommittedEvent, Position } from "@cog/contracts";
+import { pathIndexAtTick } from "@cog/engine";
+
+export { pathIndexAtTick } from "@cog/engine";
 
 export interface PlayerSnapshot {
   readonly displayed: readonly CommittedEvent[];
@@ -10,26 +13,13 @@ interface MovementPath {
   readonly path: readonly Position[];
   readonly startedTick: number;
   readonly endTick: number;
-}
-
-export function pathIndexAtTick(
-  pathLength: number,
-  startedTick: number,
-  endTick: number,
-  displayTick: number,
-): number | null {
-  if (!Number.isInteger(pathLength) || pathLength < 1) return null;
-  const lastIndex = pathLength - 1;
-  if (lastIndex === 0) return 0;
-  const duration = endTick - startedTick;
-  if (duration <= 0) return displayTick >= endTick ? lastIndex : 0;
-  const elapsed = Math.max(0, Math.min(duration, displayTick - startedTick));
-  return Math.min(lastIndex, Math.floor((elapsed * lastIndex) / duration));
+  readonly ticksPerTile?: number;
 }
 
 function movementPath(event: CommittedEvent): MovementPath | null {
   const rawPath = event.payload["path"];
   const rawEndTick = event.payload["end_tick"];
+  const rawTicksPerTile = event.payload["ticks_per_tile"];
   if (!Array.isArray(rawPath) || !Number.isInteger(rawEndTick)) return null;
   const path = rawPath.filter((point): point is Position =>
     typeof point === "object" && point !== null &&
@@ -39,6 +29,9 @@ function movementPath(event: CommittedEvent): MovementPath | null {
     path,
     startedTick: event.tick,
     endTick: rawEndTick as number,
+    ...(typeof rawTicksPerTile === "number" && Number.isFinite(rawTicksPerTile) && rawTicksPerTile > 0
+      ? { ticksPerTile: rawTicksPerTile }
+      : {}),
   };
 }
 
@@ -84,9 +77,13 @@ export class PrefixPlayer {
         movement.startedTick,
         movement.endTick,
         this.currentDisplayTick,
+        movement.ticksPerTile,
       );
       const position = index === null ? undefined : movement.path[index];
       if (position !== undefined) this.positions[actorId] = { ...position };
+    }
+    if (event.actor_id !== null && event.type === "action_interrupted") {
+      this.latestMovement.delete(event.actor_id);
     }
     return event;
   }

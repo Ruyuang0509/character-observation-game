@@ -847,10 +847,35 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(afterLoadAdvance.response.status).toBe(200);
     expect(afterLoadAdvance.body.events.length).toBeGreaterThan(0);
+    const ruleStarts = new Set(afterLoadAdvance.body.events
+      .filter((event) => event.type === "action_started" && event.source === "rule")
+      .map((event) => event.event_id));
+    expect(ruleStarts.size).toBeGreaterThan(0);
     expect(afterLoadAdvance.body.events.every((event) =>
-      event.type === "action_started" && event.source === "rule")).toBe(true);
-    const next = await decision(restartedClient, runId, claimed.body.run_lock_epoch, "chr_azhe");
-    expect(next.memories.map((memory) => memory.memory_id)).toContain(priorMemoryId);
+      (event.type === "action_started" && event.source === "rule") ||
+      (event.type === "environment_event" &&
+        event.payload["kind"] === "movement_timing" &&
+        event.cause_event_ids.some((eventId) => ruleStarts.has(eventId))))).toBe(true);
+    let next: DecisionContext | undefined;
+    let restoredMemoryId: string | undefined;
+    for (const profile of exportedBefore.body.profiles) {
+      const opened = await restartedClient.post<DecisionContext>(
+        "/v1/runs/" + runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: profile.character_id, kind: "character_action" },
+        claimed.body.run_lock_epoch,
+      );
+      if (opened.response.status !== 201) continue;
+      next = opened.body;
+      restoredMemoryId = exportedBefore.body.memories.find((memory) =>
+        memory.owner_id === profile.character_id)?.memory_id;
+      break;
+    }
+    expect(next).toBeDefined();
+    expect(restoredMemoryId).toBeDefined();
+    if (next === undefined || restoredMemoryId === undefined) {
+      throw new Error("Expected an available character with a restored memory.");
+    }
+    expect(next.memories.map((memory) => memory.memory_id)).toContain(restoredMemoryId);
     const continued = await submit(
       restartedClient,
       runId,

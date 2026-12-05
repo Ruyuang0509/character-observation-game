@@ -47,6 +47,7 @@ export {
   type GridMap,
 } from "./pathfinding.js";
 export { SeededRng } from "./rng.js";
+export { pathIndexAtTick } from "./timing.js";
 export {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
