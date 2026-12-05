@@ -24,6 +24,7 @@ import type {
 
 import type { DisplayProjection } from "./player.js";
 import {
+  applySceneTickerState,
   characterPoseForAnimation,
   characterPoseMotion,
   compensatedCharacterOutlineColor,
@@ -35,13 +36,12 @@ import {
   loadSceneArtForWorld,
   reduceLifeTraces,
   resolveSceneBubblePlacements,
+  resolveSceneLightingRenderTargets,
   resolveSceneFloorPixelColor,
-  resolveSceneLampAlpha,
-  resolveSceneLighting,
   rgbMultiplierTint,
   sceneAnimationRenderPosition,
+  sceneCharacterStagePosition,
   sceneLocationAt,
-  sceneNonFocusMultiplier,
   type ActiveSceneAnimation,
   type CharacterActionLayer,
   type ResolvedLifeTrace,
@@ -811,17 +811,20 @@ function LightingLayer({
   readonly paused: boolean;
   readonly reducedMotion: boolean;
 }): React.JSX.Element {
-  const windowRef = useRef<GraphicsType | null>(null);
-  const ambientRef = useRef<GraphicsType | null>(null);
-  const daylightRef = useRef<GraphicsType | null>(null);
+  const targets = useMemo(
+    () => resolveSceneLightingRenderTargets(
+      art,
+      worldConfig,
+      projection,
+      focus?.locationId,
+    ),
+    [art, focus?.locationId, projection, worldConfig],
+  );
+  const lighting = targets.lighting;
   const lampRefs = useRef(new Map<string, GraphicsType>());
   const roomRefs = useRef(new Map<string, GraphicsType>());
-  const roomMultipliers = useRef<Record<string, number>>(Object.fromEntries(
-    worldConfig.scene.locations.map((location) => [location.location_id, 1]),
-  ));
-  const lampAlphas = useRef<Record<string, number>>(Object.fromEntries(
-    art.lamps.map((lamp) => [lamp.lamp_id, 0]),
-  ));
+  const roomMultipliers = useRef<Record<string, number>>({ ...targets.roomMultipliers });
+  const lampAlphas = useRef<Record<string, number>>({ ...targets.lampAlphas });
   const transition = useRef<{
     roomFrom: Record<string, number>;
     roomTo: Record<string, number>;
@@ -830,10 +833,6 @@ function LightingLayer({
     elapsed: number;
     duration: number;
   } | null>(null);
-  const lighting = useMemo(
-    () => resolveSceneLighting(art, projection.simTick, projection.environment.weather),
-    [art, projection.environment.weather, projection.simTick],
-  );
   const drawWindow = useCallback((graphics: GraphicsType) => {
     drawWindowGeometry(graphics, art);
   }, [art]);
@@ -855,37 +854,8 @@ function LightingLayer({
   }, []);
 
   useEffect(() => {
-    if (windowRef.current !== null) {
-      windowRef.current.tint = hexNumber(lighting.window_color);
-      windowRef.current.alpha = lighting.window_opacity;
-    }
-    if (ambientRef.current !== null) {
-      ambientRef.current.tint = hexNumber(lighting.ambient_tint);
-      ambientRef.current.alpha = lighting.ambient_opacity;
-    }
-    if (daylightRef.current !== null) {
-      daylightRef.current.tint = hexNumber(art.palette.ink);
-      daylightRef.current.alpha = lighting.band === "day"
-        ? art.window.daylight_wash.opacity
-        : 0;
-    }
-    const roomTo = Object.fromEntries(worldConfig.scene.locations.map((location) => [
-      location.location_id,
-      sceneNonFocusMultiplier(art, location.location_id, focus?.locationId),
-    ]));
-    const lampTo = Object.fromEntries(art.lamps.map((lamp) => {
-      const alpha = resolveSceneLampAlpha(
-        lamp,
-        lighting,
-        focus?.locationId,
-        worldConfig,
-        projection,
-      );
-      return [
-        lamp.lamp_id,
-        alpha,
-      ];
-    }));
+    const roomTo = { ...targets.roomMultipliers };
+    const lampTo = { ...targets.lampAlphas };
     const activeTarget = transition.current;
     const mustFinishImmediately = activeTarget !== null && (paused || reducedMotion);
     if (!mustFinishImmediately
@@ -912,12 +882,9 @@ function LightingLayer({
   }, [
     applyTweenValues,
     art,
-    focus?.locationId,
-    lighting,
     paused,
-    projection,
     reducedMotion,
-    worldConfig,
+    targets,
   ]);
 
   useTick({
@@ -941,9 +908,24 @@ function LightingLayer({
   });
   return (
     <pixiContainer label="lamp_pools_dim_overlay">
-      <pixiGraphics ref={windowRef} label="window_light" draw={drawWindow} />
-      <pixiGraphics ref={ambientRef} label="ambient_tint" draw={drawAmbient} />
-      <pixiGraphics ref={daylightRef} label="daylight_wash" draw={drawDaylight} />
+      <pixiGraphics
+        label="window_light"
+        draw={drawWindow}
+        tint={hexNumber(lighting.window_color)}
+        alpha={lighting.window_opacity}
+      />
+      <pixiGraphics
+        label="ambient_tint"
+        draw={drawAmbient}
+        tint={hexNumber(lighting.ambient_tint)}
+        alpha={lighting.ambient_opacity}
+      />
+      <pixiGraphics
+        label="daylight_wash"
+        draw={drawDaylight}
+        tint={hexNumber(art.palette.ink)}
+        alpha={lighting.band === "day" ? art.window.daylight_wash.opacity : 0}
+      />
       {art.lamps.map((lamp) => (
         <FixedLampGraphic
           key={lamp.lamp_id}
@@ -951,7 +933,10 @@ function LightingLayer({
           lamp={lamp}
           register={(graphics) => {
             if (graphics === null) lampRefs.current.delete(lamp.lamp_id);
-            else lampRefs.current.set(lamp.lamp_id, graphics);
+            else {
+              lampRefs.current.set(lamp.lamp_id, graphics);
+              graphics.alpha = lampAlphas.current[lamp.lamp_id] ?? 0;
+            }
           }}
         />
       ))}
@@ -963,7 +948,12 @@ function LightingLayer({
           location={location}
           register={(graphics) => {
             if (graphics === null) roomRefs.current.delete(location.location_id);
-            else roomRefs.current.set(location.location_id, graphics);
+            else {
+              roomRefs.current.set(location.location_id, graphics);
+              graphics.tint = rgbMultiplierTint(
+                roomMultipliers.current[location.location_id] ?? 1,
+              );
+            }
           }}
         />
       ))}
@@ -1298,7 +1288,10 @@ function AnimatedCharacter({
   const fillRef = useRef<Container | null>(null);
   const outlineRef = useRef<Container | null>(null);
   const actionMotionRef = useRef<Container | null>(null);
-  const target = useRef({ x: 0, y: 0 });
+  const initialStagePosition = useRef(
+    sceneCharacterStagePosition(art, position, sharedTileOffset),
+  );
+  const target = useRef({ ...initialStagePosition.current });
   const firstPosition = useRef(true);
   const brightness = useRef(1);
   const brightnessTransition = useRef<{
@@ -1331,10 +1324,7 @@ function AnimatedCharacter({
   }, [animation.key, animation.objectId, art]);
 
   useEffect(() => {
-    target.current = {
-      x: sceneX(art, position.x + 0.5) + sharedTileOffset,
-      y: sceneY(art, position.y + 0.5),
-    };
+    target.current = { ...sceneCharacterStagePosition(art, position, sharedTileOffset) };
     const container = containerRef.current;
     if (container !== null && (firstPosition.current || paused)) {
       container.position.set(target.current.x, target.current.y);
@@ -1426,6 +1416,8 @@ function AnimatedCharacter({
     <pixiContainer
       ref={containerRef}
       label={"character:" + id}
+      x={initialStagePosition.current.x}
+      y={initialStagePosition.current.y}
       eventMode="static"
       cursor="pointer"
       accessible
@@ -1581,18 +1573,20 @@ function TickerGate({
   readonly paused: boolean;
   readonly revision: string;
 }): null {
-  const { app } = useApplication();
+  const { app, isInitialised } = useApplication();
   useEffect(() => {
-    if (paused) {
-      app.ticker.stop();
-      app.render();
-    } else {
-      app.ticker.start();
-    }
-  }, [app, paused]);
-  useEffect(() => {
-    if (paused) app.render();
-  }, [app, paused, revision]);
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    const apply = (): void => {
+      if (cancelled || applySceneTickerState(app, isInitialised, paused)) return;
+      retryTimer = setTimeout(apply, 16);
+    };
+    apply();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  }, [app, isInitialised, paused, revision]);
   return null;
 }
 
@@ -1722,7 +1716,14 @@ export function ApartmentScene({
   const resolution = typeof window === "undefined"
     ? 1
     : Math.min(2, window.devicePixelRatio || 1);
-  const revision = String(projection.simTick) + ":" + String(focusEvent?.event_id ?? "none");
+  const revision = [
+    art.content_version,
+    projection.simTick,
+    projection.environment.weather,
+    eventPrefix.at(-1)?.event_id ?? "none",
+    focus?.eventId ?? "none",
+    reducedMotion ? "reduced" : "motion",
+  ].join(":");
 
   return (
     <div
@@ -1739,7 +1740,6 @@ export function ApartmentScene({
         antialias
         autoStart={!paused}
       >
-        <TickerGate paused={paused} revision={revision} />
         <StaticLayers art={art} worldConfig={worldConfig} />
         <LifeTraceLayer art={art} projection={projection} eventPrefix={eventPrefix} />
         <LightingLayer
@@ -1765,6 +1765,7 @@ export function ApartmentScene({
           worldConfig={worldConfig}
           focus={focus}
         />
+        <TickerGate paused={paused} revision={revision} />
       </Application>
       <BubbleOverlay art={art} projection={projection} utterances={utterances} />
     </div>

@@ -5,17 +5,21 @@ import { BUILT_IN_WORLD_CONFIG, createBuiltInSample } from "@cog/engine";
 
 import { projectDisplayState } from "./player.js";
 import {
+  SCENE_CHARACTER_VISUAL_EXTENTS,
   SCENE_LAYER_ORDER,
   STATIC_CACHE_LAYERS,
   STATIC_CACHE_TEXTURE_COUNT,
   SceneFocusController,
+  applySceneTickerState,
   characterTileOffsets,
   deriveSceneFocusTarget,
   focusTransitionDurationMs,
   loadSceneArtForWorld,
   rgbMultiplierTint,
   resolveSceneLighting,
+  resolveSceneLightingRenderTargets,
   sceneBubblePosition,
+  sceneCharacterStagePosition,
   sceneNonFocusMultiplier,
 } from "./scene-art.js";
 
@@ -58,6 +62,43 @@ describe("M4 scene composition", () => {
       "decor",
     ]);
     expect(STATIC_CACHE_TEXTURE_COUNT).toBe(1);
+  });
+
+  it("starts a paused first frame with authored translucent lighting values", () => {
+    const projection = projectDisplayState(createBuiltInSample().world, []);
+    const dusk = {
+      ...projection,
+      simTick: 1080,
+      environment: { weather: "clear" as const },
+    };
+    const targets = resolveSceneLightingRenderTargets(
+      ART,
+      BUILT_IN_WORLD_CONFIG,
+      dusk,
+      undefined,
+    );
+    expect(Object.values(targets.roomMultipliers).every((value) => value === 1)).toBe(true);
+    expect(Object.values(targets.lampAlphas).some((value) => value > 0)).toBe(true);
+    expect(Object.values(targets.lampAlphas).every((value) => value < 1)).toBe(true);
+    expect(targets.lampAlphas["lamp_hall"]).toBeCloseTo(0.16 * 0.7);
+    expect(targets.lighting.ambient_opacity).toBe(0.08);
+  });
+
+  it("does not touch a missing ticker and applies the state when it appears", () => {
+    const calls: string[] = [];
+    const render = (): void => { calls.push("render"); };
+    expect(applySceneTickerState({ render }, true, true)).toBe(false);
+    expect(calls).toEqual([]);
+
+    const ticker = {
+      start: (): void => { calls.push("start"); },
+      stop: (): void => { calls.push("stop"); },
+    };
+    expect(applySceneTickerState({ render, ticker }, true, true)).toBe(true);
+    expect(calls).toEqual(["stop", "render"]);
+    calls.length = 0;
+    expect(applySceneTickerState({ render, ticker }, true, false)).toBe(true);
+    expect(calls).toEqual(["start"]);
   });
 
   it.each([
@@ -109,6 +150,28 @@ describe("M4 scene composition", () => {
     const lower = sceneBubblePosition(ART, { x: 19, y: 11 });
     expect(lower.leftPercent).toBe(88);
     expect(lower.below).toBe(false);
+  });
+
+  it("keeps every top-room silhouette and its outline inside the stage", () => {
+    const tile = ART.grid.tile_size_reference_px;
+    const margin = ART.grid.outer_wall_margin_px;
+    const stageWidth = ART.grid.width * tile + margin * 2;
+    const stageHeight = ART.grid.height * tile + margin * 2;
+    for (let y = 0; y <= 3; y += 1) {
+      for (const x of [0, ART.grid.width - 1]) {
+        for (const sharedOffset of [-7, 0, 7]) {
+          const point = sceneCharacterStagePosition(ART, { x, y }, sharedOffset);
+          expect(point.x - SCENE_CHARACTER_VISUAL_EXTENTS.left)
+            .toBeGreaterThanOrEqual(SCENE_CHARACTER_VISUAL_EXTENTS.padding);
+          expect(stageWidth - point.x - SCENE_CHARACTER_VISUAL_EXTENTS.right)
+            .toBeGreaterThanOrEqual(SCENE_CHARACTER_VISUAL_EXTENTS.padding);
+          expect(point.y - SCENE_CHARACTER_VISUAL_EXTENTS.top)
+            .toBeGreaterThanOrEqual(SCENE_CHARACTER_VISUAL_EXTENTS.padding);
+          expect(stageHeight - point.y - SCENE_CHARACTER_VISUAL_EXTENTS.bottom)
+            .toBeGreaterThanOrEqual(SCENE_CHARACTER_VISUAL_EXTENTS.padding);
+        }
+      }
+    }
   });
 });
 
