@@ -819,6 +819,92 @@ function actionHasArrived(draft: EngineState, actorId: string): boolean {
     ownsObject;
 }
 
+/**
+ * Deals the built-in package beat when its director clock is due. The event is
+ * authoritative even when the genkan is empty, but only characters physically
+ * present there perceive it and receive dramatic work.
+ */
+function dealDuePackageEvent(draft: MutableEngineState): void {
+  if (draft.world.sim_tick < draft.world.environment.next_director_tick) return;
+  const template = draft.worldConfig.event_deck.find((entry) =>
+    entry.template_id === "env_package_arrives");
+  if (template === undefined || template.location_id === undefined) return;
+
+  const witnesses = charactersInLocation(draft, template.location_id);
+  draft.world = {
+    ...draft.world,
+    environment: {
+      ...draft.world.environment,
+      next_director_tick: draft.world.sim_tick + template.cooldown_ticks,
+    },
+  };
+  const event = emit(draft, {
+    type: "environment_event",
+    actorId: null,
+    payload: {
+      kind: template.template_id,
+      template_id: template.template_id,
+      location_id: template.location_id,
+    },
+    source: "rule",
+    perceivedBy: witnesses,
+    logText: template.label + "。",
+  });
+  if (witnesses.length === 0) {
+    draft.world = {
+      ...draft.world,
+      environment: {
+        ...draft.world.environment,
+        flags: {
+          ...draft.world.environment.flags,
+          package_waiting_event_id: event.event_id,
+        },
+      },
+    };
+  }
+  writeMemoriesForEvent(draft, event);
+  emitPerceivedTriggers(draft, event);
+}
+
+/** Emits the first actual perception when an unwitnessed delivery is found. */
+function noticeWaitingPackage(draft: MutableEngineState): void {
+  const sourceEventId = draft.world.environment.flags["package_waiting_event_id"];
+  if (typeof sourceEventId !== "string") return;
+  const template = draft.worldConfig.event_deck.find((entry) =>
+    entry.template_id === "env_package_arrives");
+  if (template === undefined || template.location_id === undefined) return;
+  const witnesses = charactersInLocation(draft, template.location_id);
+  if (witnesses.length === 0) return;
+
+  const { package_waiting_event_id: _noticed, ...flags } =
+    draft.world.environment.flags;
+  draft.world = {
+    ...draft.world,
+    environment: {
+      ...draft.world.environment,
+      flags,
+    },
+  };
+  const event = emit(draft, {
+    type: "environment_event",
+    actorId: null,
+    payload: {
+      kind: template.template_id,
+      template_id: template.template_id,
+      location_id: template.location_id,
+      phase: "noticed",
+    },
+    source: "rule",
+    causeEventIds: [sourceEventId],
+    perceivedBy: witnesses,
+    logText: witnesses.length === 1
+      ? profileName(draft, witnesses[0] ?? "") + "注意到" + template.label + "。"
+      : template.label + "被看見了。",
+  });
+  writeMemoriesForEvent(draft, event);
+  emitPerceivedTriggers(draft, event);
+}
+
 export function advance(
   state: EngineState,
   ticks: number,
@@ -846,6 +932,8 @@ export function advance(
         completeAction(draft, actorId);
       }
     }
+    noticeWaitingPackage(draft);
+    dealDuePackageEvent(draft);
     for (const character of [...draft.world.characters]
       .sort((left, right) => left.character_id.localeCompare(right.character_id))) {
       if (character.current_action !== null || character.status !== "active") continue;

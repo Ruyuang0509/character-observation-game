@@ -3,7 +3,7 @@ import type { ActionProposal, ModelOutput } from "@cog/contracts";
 import { apply } from "./apply.js";
 import { beginBatch, emit, finalizeBatch } from "./mutations.js";
 import { SeededRng } from "./rng.js";
-import { selectRoutine } from "./routine-selector.js";
+import { routineOutputKey, selectRoutine } from "./routine-selector.js";
 import { canActorDecideNow, characterById, profileName } from "./state.js";
 import type { ApplyResult, EngineState } from "./types.js";
 
@@ -26,9 +26,10 @@ function emptyOutput(): ModelOutput {
 
 /** Selects through the same seeded routine selector used by advance. */
 export function fallbackOutputFor(state: EngineState, actorId: string): ModelOutput {
-  const decisionId = Object.entries(state.runtime.decisions)
+  const decisionEntry = Object.entries(state.runtime.decisions)
     .filter(([, decision]) => decision.actorId === actorId)
-    .sort(([left], [right]) => left.localeCompare(right))[0]?.[0];
+    .sort(([left], [right]) => left.localeCompare(right))[0];
+  const decisionId = decisionEntry?.[0];
   const selected = selectRoutine(
     state,
     actorId,
@@ -36,6 +37,7 @@ export function fallbackOutputFor(state: EngineState, actorId: string): ModelOut
     {
       ...(decisionId === undefined ? {} : { ignoreDecisionId: decisionId }),
       allowInterruptibleCurrent: true,
+      ...(decisionEntry === undefined ? {} : { legalActions: decisionEntry[1].legalActions }),
     },
   );
   return selected.kind === "protected" ? emptyOutput() : selected.output;
@@ -71,11 +73,15 @@ export function applyFallback(
       newState: state,
     };
   }
-  const selection = selectRoutine(
+  let selection = selectRoutine(
     state,
     decision.actorId,
     new SeededRng(state.world.rng_state),
-    { ignoreDecisionId: decisionId, allowInterruptibleCurrent: true },
+    {
+      ignoreDecisionId: decisionId,
+      allowInterruptibleCurrent: true,
+      legalActions: decision.legalActions,
+    },
   );
   if (selection.kind === "protected") {
     const draft = beginBatch(state);
@@ -100,7 +106,55 @@ export function applyFallback(
     const newState = finalizeBatch(draft, selection.rng.serialize());
     return { ok: true, events: [event], newState };
   }
-  const proposal: ActionProposal = {
+  const excluded = new Set<string>();
+  const candidateLimit = state.worldConfig.scene.locations.length +
+    state.worldConfig.scene.objects.reduce((sum, object) =>
+      sum + object.affordances.length, 0) + 1;
+  let currentRng = selection.rng;
+  for (let attempt = 0; attempt < candidateLimit; attempt += 1) {
+    if (attempt > 0) {
+      selection = selectRoutine(
+        state,
+        decision.actorId,
+        currentRng,
+        {
+          ignoreDecisionId: decisionId,
+          allowInterruptibleCurrent: true,
+          legalActions: decision.legalActions,
+          excludedOutputKeys: [...excluded],
+        },
+      );
+      if (selection.kind === "protected") break;
+      currentRng = selection.rng;
+    }
+    const proposal: ActionProposal = {
+      schema_version: "cog.v1",
+      run_id: state.world.run_id,
+      decision_id: decisionId,
+      proposal_id: proposalId,
+      base_state_version: state.world.state_version,
+      context_digest: contextDigest,
+      attempt: 1,
+      output: selection.output,
+      client_meta: {
+        provider: "mock",
+        model: "rule-fallback",
+        latency_ms: 0,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    };
+    const applied = apply(
+      state,
+      proposal,
+      selection.rng,
+      { source: "fallback", proposalId: null },
+    );
+    if (applied.ok || applied.error.code !== "ILLEGAL_ACTION" ||
+        selection.output.action_type === "wait") return applied;
+    excluded.add(routineOutputKey(selection.output));
+  }
+
+  const waitProposal: ActionProposal = {
     schema_version: "cog.v1",
     run_id: state.world.run_id,
     decision_id: decisionId,
@@ -108,7 +162,7 @@ export function applyFallback(
     base_state_version: state.world.state_version,
     context_digest: contextDigest,
     attempt: 1,
-    output: selection.output,
+    output: emptyOutput(),
     client_meta: {
       provider: "mock",
       model: "rule-fallback",
@@ -118,8 +172,8 @@ export function applyFallback(
   };
   return apply(
     state,
-    proposal,
-    selection.rng,
+    waitProposal,
+    currentRng,
     { source: "fallback", proposalId: null },
   );
 }

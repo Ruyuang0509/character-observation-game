@@ -24,6 +24,7 @@ import {
   kitchenState,
   outputFor,
   proposal,
+  withCommittedDramaticTrigger,
 } from "./helpers.js";
 
 function moveOthersAway(state: EngineState): EngineState {
@@ -261,17 +262,13 @@ describe("time, routine scheduling, reservations, and read sets", () => {
         }] as WorldState["conversations"],
       },
     });
-    const context = buildDecisionContext(contextual, {
+    const prepared = withCommittedDramaticTrigger(contextual, "chr_xiaoqing");
+    const context = buildDecisionContext(prepared.state, {
       actorId: "chr_xiaoqing",
       decisionId: "dec_readset0001",
       turnId: 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
-      trigger: {
-        actor_id: "chr_xiaoqing",
-        reason: "perceived_event",
-        source_event_id: "evt_900006",
-        not_before_tick: contextual.world.sim_tick,
-      },
+      trigger: prepared.trigger,
     });
 
     expect(context.read_set).toMatchObject({
@@ -496,17 +493,13 @@ describe("provider-agnostic context privacy", () => {
         factTexts: { ...base.runtime.factTexts, sec_wenwen_private: "文文不公開的秘密" },
       },
     };
-    const context = buildDecisionContext(privateState, {
+    const prepared = withCommittedDramaticTrigger(privateState, "chr_xiaoqing");
+    const context = buildDecisionContext(prepared.state, {
       actorId: "chr_xiaoqing",
       decisionId: "dec_privacy",
       turnId: 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
-      trigger: {
-        actor_id: "chr_xiaoqing",
-        reason: "perceived_event",
-        source_event_id: "evt_900008",
-        not_before_tick: privateState.world.sim_tick,
-      },
+      trigger: prepared.trigger,
     });
     const serialized = JSON.stringify(context);
     expect(serialized).not.toContain("sec_wenwen_private");

@@ -1,6 +1,7 @@
 import type {
   Affordance,
   CharacterState,
+  LegalAction,
   ModelOutput,
   ObjectDef,
   Position,
@@ -62,6 +63,8 @@ export type RoutineSelection = SelectedRoutine | ProtectedRoutine;
 export interface RoutineSelectionOptions {
   readonly ignoreDecisionId?: string;
   readonly allowInterruptibleCurrent?: boolean;
+  readonly legalActions?: readonly LegalAction[];
+  readonly excludedOutputKeys?: readonly string[];
 }
 
 function clampNeed(value: number): number {
@@ -87,6 +90,32 @@ function routineOutput(
     appraisal: { target_id: "none", feeling: "none" },
     desired_but_unavailable: "",
   };
+}
+
+export function routineOutputKey(output: ModelOutput): string {
+  return [
+    output.action_type,
+    output.target_id,
+    output.affordance_id,
+    output.item_id,
+    output.item_mode,
+  ].join("::");
+}
+
+function isRoutineOutputAllowed(
+  output: ModelOutput,
+  options: RoutineSelectionOptions,
+): boolean {
+  if (options.excludedOutputKeys?.includes(routineOutputKey(output)) === true) return false;
+  if (options.legalActions === undefined) return true;
+  const action = options.legalActions.find((entry) =>
+    entry.action_type === output.action_type);
+  const offered = action?.options.find((entry) =>
+    entry.target_id === output.target_id);
+  if (offered === undefined) return false;
+  return output.affordance_id === "none" ||
+    (offered.affordance_ids as readonly string[] | undefined)
+      ?.includes(output.affordance_id) === true;
 }
 
 function comparePath(left: readonly Position[], right: readonly Position[]): number {
@@ -243,13 +272,7 @@ function selectedActivity(
   rng: SeededRng,
 ): SelectedRoutine {
   const local = candidate.object.location_id === actor.location_id;
-  const output = local
-    ? routineOutput(
-        "interact_with",
-        candidate.object.object_id,
-        candidate.affordance.affordance_id,
-      )
-    : routineOutput("move_to", candidate.object.object_id);
+  const output = outputForActivity(actor, candidate);
   const destination = candidate.path[candidate.path.length - 1] ?? actor.position;
   return {
     kind: "activity",
@@ -267,6 +290,19 @@ function selectedActivity(
     targetLabel: candidate.object.name,
     ...(local ? { animationKey: candidate.affordance.animation_key } : {}),
   };
+}
+
+function outputForActivity(
+  actor: CharacterState,
+  candidate: ActivityCandidate,
+): ModelOutput {
+  return candidate.object.location_id === actor.location_id
+    ? routineOutput(
+        "interact_with",
+        candidate.object.object_id,
+        candidate.affordance.affordance_id,
+      )
+    : routineOutput("move_to", candidate.object.object_id);
 }
 
 function pathToAvailableLocation(
@@ -298,6 +334,7 @@ function selectStroll(
   state: EngineState,
   actor: CharacterState,
   rng: SeededRng,
+  options: RoutineSelectionOptions,
 ): SelectedRoutine | null {
   const all = state.worldConfig.scene.locations
     .filter((location) => location.location_id !== actor.location_id)
@@ -308,6 +345,8 @@ function selectStroll(
     }))
     .filter((entry): entry is typeof entry & { readonly path: Position[] } =>
       entry.path !== null)
+    .filter((entry) =>
+      isRoutineOutputAllowed(routineOutput("move_to", entry.location.location_id), options))
     .sort((left, right) => left.candidateId.localeCompare(right.candidateId));
   const publicLocations = all.filter((entry) =>
     !entry.location.location_id.startsWith("loc_room_"));
@@ -356,7 +395,9 @@ export function selectRoutine(
     return { kind: "protected", rng };
   }
 
-  const candidates = feasibleActivities(state, actor);
+  const candidates = feasibleActivities(state, actor)
+    .filter((candidate) =>
+      isRoutineOutputAllowed(outputForActivity(actor, candidate), options));
   const urgentNeeds = NEED_NAMES
     .filter((need) => actor.needs[need] > 85)
     .sort((left, right) =>
@@ -397,7 +438,7 @@ export function selectRoutine(
     }
   }
 
-  const stroll = selectStroll(state, actor, rng);
+  const stroll = selectStroll(state, actor, rng, options);
   if (stroll !== null) return stroll;
   return {
     kind: "wait",

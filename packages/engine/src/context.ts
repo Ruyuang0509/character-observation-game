@@ -31,6 +31,7 @@ export interface DecisionContextOptions {
 }
 
 function requiredDramaticTrigger(
+  state: EngineState,
   options: DecisionContextOptions,
 ): PendingDecision {
   const trigger = options.trigger;
@@ -39,6 +40,20 @@ function requiredDramaticTrigger(
       trigger.source_event_id === null ||
       !isDramaticPendingDecision(trigger)) {
     throw new Error("A dramatic decision trigger with a source event is required.");
+  }
+  const sourceEvent = state.events.find((event) =>
+    event.event_id === trigger.source_event_id &&
+    event.run_id === state.world.run_id);
+  if (sourceEvent === undefined) {
+    throw new Error("The decision trigger source event is not committed in this run.");
+  }
+  const isPending = state.pendingDecisions.some((pending) =>
+    pending.actor_id === trigger.actor_id &&
+    pending.reason === trigger.reason &&
+    pending.source_event_id === trigger.source_event_id &&
+    pending.not_before_tick === trigger.not_before_tick);
+  if (!isPending) {
+    throw new Error("The dramatic decision trigger does not match pending work.");
   }
   return trigger;
 }
@@ -213,7 +228,7 @@ export function buildDecisionContext(
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
   }
-  const trigger = requiredDramaticTrigger(options);
+  const trigger = requiredDramaticTrigger(state, options);
   if (trigger.not_before_tick > state.world.sim_tick) {
     throw new Error("Decision trigger is not due.");
   }
@@ -376,6 +391,7 @@ export function issueDecision(
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
   }
+  const trigger = requiredDramaticTrigger(state, options);
   const context = buildDecisionContext(state, options);
   const actor = characterById(state, context.actor_id);
   const conversation = actor?.conversation_id === null || actor === undefined
@@ -389,12 +405,7 @@ export function issueDecision(
     legalActions: context.legal_actions,
     readSet: context.read_set,
     contextDigest: context.context_digest,
-    trigger: {
-      actor_id: context.actor_id,
-      reason: context.trigger.reason,
-      source_event_id: context.trigger.source_event_id,
-      not_before_tick: context.sim_tick,
-    },
+    trigger,
     characterLocations: Object.fromEntries(
       state.world.characters.map((character) => [character.character_id, character.location_id]),
     ),
@@ -411,7 +422,10 @@ export function issueDecision(
         decisions: { ...state.runtime.decisions, [context.decision_id]: record },
       },
       pendingDecisions: state.pendingDecisions.filter((pending) =>
-        pending.actor_id !== context.actor_id || pending.reason !== context.trigger.reason),
+        pending.actor_id !== trigger.actor_id ||
+        pending.reason !== trigger.reason ||
+        pending.source_event_id !== trigger.source_event_id ||
+        pending.not_before_tick !== trigger.not_before_tick),
     },
   };
 }

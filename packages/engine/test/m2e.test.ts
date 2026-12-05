@@ -21,6 +21,7 @@ import {
   kitchenState,
   outputFor,
   proposal,
+  withCommittedDramaticTrigger,
 } from "./helpers.js";
 
 function issued(
@@ -28,17 +29,15 @@ function issued(
   decisionId: string,
   trigger?: PendingDecision,
 ) {
-  return issueDecision(state, {
+  const prepared = trigger === undefined
+    ? withCommittedDramaticTrigger(state, "chr_xiaoqing")
+    : { state, trigger };
+  return issueDecision(prepared.state, {
     actorId: "chr_xiaoqing",
     decisionId,
     turnId: 1,
     leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-    trigger: trigger ?? {
-      actor_id: "chr_xiaoqing",
-      reason: "perceived_event",
-      source_event_id: "evt_900004",
-      not_before_tick: state.world.sim_tick,
-    },
+    trigger: prepared.trigger,
   });
 }
 
@@ -104,13 +103,13 @@ describe("M2-E decision availability", () => {
 
   it("keeps an addressed decision through non-interruptible sleep and issues it once after waking", () => {
     const base = createBuiltInSample("m2e-sleep-queue");
-    const original: PendingDecision = {
-      actor_id: "chr_xiaoqing",
-      reason: "addressed",
-      source_event_id: "evt_999999",
-      not_before_tick: base.world.sim_tick,
-    };
-    const queued = { ...base, pendingDecisions: [original] };
+    const prepared = withCommittedDramaticTrigger(
+      base,
+      "chr_xiaoqing",
+      "addressed",
+    );
+    const original = prepared.trigger;
+    const queued = prepared.state;
     const sleepLease = issued(queued, "dec_m2esleep0001");
     const sleep = apply(
       sleepLease.newState,
@@ -187,7 +186,7 @@ describe("M2-E decision availability", () => {
     const afterWake = issued(woke, "dec_m2eafterwake", ready[0]);
     expect(afterWake.context.trigger).toEqual({
       reason: "addressed",
-      source_event_id: "evt_999999",
+      source_event_id: original.source_event_id,
     });
     expect(afterWake.newState.pendingDecisions.some((pending) =>
       pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toBe(false);

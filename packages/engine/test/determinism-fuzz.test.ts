@@ -20,6 +20,7 @@ import {
   giveItem,
   kitchenState,
   outputFor,
+  withCommittedDramaticTrigger,
 } from "./helpers.js";
 
 declare const console: { log: (...values: unknown[]) => void };
@@ -29,17 +30,13 @@ function deterministicRun(): string[] {
   let state = kitchenState();
   const hashes: string[] = [];
   for (let index = 0; index < 8; index += 1) {
-    const issued = issueDecision(state, {
+    const prepared = withCommittedDramaticTrigger(state, "chr_xiaoqing");
+    const issued = issueDecision(prepared.state, {
       actorId: "chr_xiaoqing",
       decisionId: "dec_deterministic" + index,
       turnId: index + 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
-      trigger: {
-        actor_id: "chr_xiaoqing",
-        reason: "perceived_event",
-        source_event_id: "evt_900002",
-        not_before_tick: state.world.sim_tick,
-      },
+      trigger: prepared.trigger,
     });
     const input: ActionProposal = {
       schema_version: "cog.v1",
@@ -558,17 +555,13 @@ function issueForFuzz(
   actorId: string,
   turn: number,
 ): { readonly state: EngineState; readonly context: DecisionContext } {
-  const issued = issueDecision(state, {
+  const prepared = withCommittedDramaticTrigger(state, actorId);
+  const issued = issueDecision(prepared.state, {
     actorId,
     decisionId: "dec_fuzz" + String(turn).padStart(10, "0"),
     turnId: turn,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
-    trigger: {
-      actor_id: actorId,
-      reason: "perceived_event",
-      source_event_id: "evt_900003",
-      not_before_tick: state.world.sim_tick,
-    },
+    trigger: prepared.trigger,
   });
   return { state: issued.newState, context: issued.context };
 }
