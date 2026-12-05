@@ -14,6 +14,7 @@ import {
   beginBatch,
   charactersInLocation,
   clearAwaitingReply,
+  deferActorPendingDecisions,
   emit,
   emitPerceivedTriggers,
   finalizeBatch,
@@ -208,7 +209,7 @@ function startTalk(
         .filter((character) =>
           character.character_id !== actorId &&
           character.location_id === validated.actor.location_id &&
-          character.status !== "away")
+          character.status === "active")
         .map((character) => character.character_id)
     : [output.target_id];
 
@@ -394,6 +395,9 @@ export function apply(
       ? {}
       : { short_term_intent: { text: output.intent, set_tick: draft.world.sim_tick, set_by_event_id: started.event_id } }),
   }));
+  if (!currentAction.interruptible) {
+    deferActorPendingDecisions(draft, actorId, currentAction.end_tick);
+  }
   const itemOwnerAtStart = output.item_id === "none"
     ? null
     : draft.runtime.items[output.item_id]?.ownerId ?? null;

@@ -13,6 +13,7 @@ import {
   beginBatch,
   clearAwaitingReply,
   charactersInLocation,
+  deferActorPendingDecisions,
   emit,
   emitPerceivedTriggers,
   finalizeBatch,
@@ -22,7 +23,12 @@ import {
   type MutableEngineState,
 } from "./mutations.js";
 import { SeededRng } from "./rng.js";
-import { characterById, locationAt, profileName } from "./state.js";
+import {
+  characterById,
+  deferBusyPendingDecisions,
+  locationAt,
+  profileName,
+} from "./state.js";
 import type {
   AdvanceResult,
   EngineState,
@@ -507,6 +513,7 @@ function startRoutine(
     entity_version: entry.entity_version + 1,
     current_action: current,
   }));
+  if (!interruptible) deferActorPendingDecisions(draft, actorId, current.end_tick);
   draft.runtime = {
     ...draft.runtime,
     inFlight: {
@@ -554,9 +561,9 @@ export function advance(
   rng: SeededRng,
 ): AdvanceResult {
   if (!Number.isInteger(ticks) || ticks < 0) throw new Error("ticks must be a non-negative integer.");
-  if (ticks === 0) return { events: [], newState: state };
+  if (ticks === 0) return { events: [], newState: deferBusyPendingDecisions(state) };
   const oldEventCount = state.events.length;
-  const draft = beginBatch(state);
+  const draft = beginBatch(deferBusyPendingDecisions(state));
   let currentRng = rng;
   for (let count = 0; count < ticks; count += 1) {
     draft.world = { ...draft.world, sim_tick: draft.world.sim_tick + 1 };

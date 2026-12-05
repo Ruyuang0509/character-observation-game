@@ -91,12 +91,34 @@ export function addPending(draft: MutableEngineState, pending: PendingDecision):
     need_urgent: 2,
     idle: 1,
   };
-  if (draft.pendingDecisions.some((entry) =>
-    entry.actor_id === pending.actor_id && entry.reason === pending.reason)) return;
-  draft.pendingDecisions = [...draft.pendingDecisions, pending].sort((left, right) =>
+  const actor = draft.world.characters.find((entry) => entry.character_id === pending.actor_id);
+  const deferred = actor?.current_action?.interruptible === false
+    ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actor.current_action.end_tick) }
+    : pending;
+  const existingIndex = draft.pendingDecisions.findIndex((entry) =>
+    entry.actor_id === deferred.actor_id && entry.reason === deferred.reason);
+  const queued = existingIndex < 0
+    ? [...draft.pendingDecisions, deferred]
+    : draft.pendingDecisions.map((entry, index) => index === existingIndex &&
+        entry.not_before_tick < deferred.not_before_tick
+      ? { ...entry, not_before_tick: deferred.not_before_tick }
+      : entry);
+  draft.pendingDecisions = queued.sort((left, right) =>
     priorities[right.reason] - priorities[left.reason] ||
     left.not_before_tick - right.not_before_tick ||
     left.actor_id.localeCompare(right.actor_id));
+}
+
+/** Defers already-queued work when an actor starts a non-interruptible action. */
+export function deferActorPendingDecisions(
+  draft: MutableEngineState,
+  actorId: string,
+  endTick: number,
+): void {
+  draft.pendingDecisions = draft.pendingDecisions.map((pending) =>
+    pending.actor_id === actorId && pending.not_before_tick < endTick
+      ? { ...pending, not_before_tick: endTick }
+      : pending);
 }
 
 export function eventImportance(event: CommittedEvent): number {

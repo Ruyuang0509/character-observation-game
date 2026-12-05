@@ -8,7 +8,9 @@ import type {
 
 import { canonicalJson, sha256, type CanonicalJsonValue } from "./hash.js";
 import { selectMemories } from "./memory.js";
+import { pathToRange } from "./pathfinding.js";
 import {
+  canActorDecideNow,
   characterById,
   computeReadSet,
   manhattan,
@@ -16,6 +18,7 @@ import {
   relationshipFor,
 } from "./state.js";
 import type { DecisionRecord, EngineState } from "./types.js";
+import { gridFor, pathToLocation } from "./validation.js";
 
 export interface DecisionContextOptions {
   readonly actorId: string;
@@ -49,12 +52,20 @@ export function legalActionsFor(state: EngineState, actorId: string): LegalActio
     character.character_id !== actorId &&
     character.location_id === actor.location_id &&
     character.status !== "away");
+  const awakePresent = present.filter((character) => character.status === "active");
+  const talkTargets = awakePresent.filter((character) =>
+    pathToRange(
+      gridFor(state, actor.character_id, character.character_id),
+      actor.position,
+      character.position,
+      2,
+    ) !== null);
   const actions: LegalAction[] = [];
-  if (present.length > 0) {
+  if (awakePresent.length > 0) {
     actions.push({
       action_type: "talk_to",
       options: [
-        ...present.map((character) => ({
+        ...talkTargets.map((character) => ({
           target_id: character.character_id,
           label: "對" + profileName(state, character.character_id) + "說話",
           est_duration_ticks: 1,
@@ -63,39 +74,64 @@ export function legalActionsFor(state: EngineState, actorId: string): LegalActio
       ],
     });
   }
-  actions.push({
-    action_type: "move_to",
-    options: [
-      ...state.worldConfig.scene.locations.map((location) => ({
+  const movementGrid = gridFor(state, actor.character_id);
+  const movementOptions = [
+      ...state.worldConfig.scene.locations
+        .filter((location) => pathToLocation(state, actor, location.location_id) !== null)
+        .map((location) => ({
         target_id: location.location_id,
         label: "前往" + location.name,
       })),
-      ...state.worldConfig.scene.objects.map((object) => ({
+      ...state.worldConfig.scene.objects
+        .filter((object) =>
+          pathToRange(movementGrid, actor.position, object.tile, 1) !== null)
+        .map((object) => ({
         target_id: object.object_id,
         label: "走到" + object.name,
       })),
-    ],
-  });
+  ];
+  if (movementOptions.length > 0) {
+    actions.push({ action_type: "move_to", options: movementOptions });
+  }
   const localObjects = state.worldConfig.scene.objects.filter((object) =>
     object.location_id === actor.location_id);
-  if (localObjects.length > 0) {
+  const interactOptions = localObjects.flatMap((object) => {
+    if (pathToRange(movementGrid, actor.position, object.tile, 1) === null) return [];
+    const runtime = state.world.objects.find((entry) => entry.object_id === object.object_id);
+    const affordances = object.affordances.filter((affordance) => {
+      const hasRequiredItem = affordance.requires_item_tag === undefined ||
+        actor.inventory.some((itemId) =>
+          (state.runtime.items[itemId]?.definition.tags as readonly string[] | undefined)
+            ?.includes(affordance.requires_item_tag ?? "") ?? false);
+      return (runtime?.occupied_by.length ?? 0) < affordance.capacity && hasRequiredItem;
+    });
+    if (affordances.length === 0) return [];
+    return [{
+      target_id: object.object_id,
+      label: object.name,
+      affordance_ids: affordances.map((affordance) => affordance.affordance_id),
+      est_duration_ticks: Math.min(...affordances.map((affordance) => affordance.duration_ticks)),
+    }];
+  });
+  if (interactOptions.length > 0) {
     actions.push({
       action_type: "interact_with",
-      options: localObjects.map((object) => ({
-        target_id: object.object_id,
-        label: object.name,
-        affordance_ids: object.affordances.map((affordance) => affordance.affordance_id),
-        est_duration_ticks: Math.min(...object.affordances.map((affordance) => affordance.duration_ticks)),
-      })) as LegalAction["options"],
+      options: interactOptions as LegalAction["options"],
     });
   }
   if (actor.inventory.length > 0) {
-    const inventory = [...actor.inventory] as LegalAction["options"][number]["item_ids"];
-    actions.push({
-      action_type: "use_item",
-      options: [
-        { target_id: "none", label: "使用持有物品", item_ids: inventory, item_modes: ["consume", "place"] },
-        ...present.map((character) => ({
+    const inventory = [...actor.inventory] as NonNullable<
+      LegalAction["options"][number]["item_ids"]
+    >;
+    const consumable = actor.inventory.filter((itemId) =>
+      state.runtime.items[itemId]?.definition.consumable === true) as typeof inventory;
+    const giveTargets = present.filter((character) =>
+      manhattan(actor.position, character.position) <= 2);
+    const itemOptions = [
+        ...(consumable.length === 0
+          ? []
+          : [{ target_id: "none", label: "使用持有物品", item_ids: consumable, item_modes: ["consume" as const] }]),
+        ...giveTargets.map((character) => ({
           target_id: character.character_id,
           label: "把物品交給" + profileName(state, character.character_id),
           item_ids: inventory,
@@ -107,8 +143,10 @@ export function legalActionsFor(state: EngineState, actorId: string): LegalActio
           item_ids: inventory,
           item_modes: ["place" as const],
         })),
-      ] as LegalAction["options"],
-    });
+      ] as LegalAction["options"];
+    if (itemOptions.length > 0) {
+      actions.push({ action_type: "use_item", options: itemOptions });
+    }
   }
   actions.push({ action_type: "wait", options: [{ target_id: "none", label: "停下來，什麼都不做" }] });
   return actions;
@@ -158,6 +196,12 @@ export function buildDecisionContext(
   const actor = characterById(state, options.actorId);
   const profile = state.profiles.find((entry) => entry.character_id === options.actorId);
   if (actor === undefined || profile === undefined) throw new Error("Unknown decision actor.");
+  if (!canActorDecideNow(state, options.actorId)) {
+    throw new Error("Decision actor cannot decide now.");
+  }
+  if (options.trigger !== undefined && options.trigger.not_before_tick > state.world.sim_tick) {
+    throw new Error("Decision trigger is not due.");
+  }
   const location = state.worldConfig.scene.locations.find((entry) =>
     entry.location_id === actor.location_id);
   if (location === undefined) throw new Error("Actor location is missing.");
@@ -320,6 +364,12 @@ export function issueDecision(
   state: EngineState,
   options: DecisionContextOptions,
 ): { readonly context: DecisionContext; readonly newState: EngineState } {
+  if (!canActorDecideNow(state, options.actorId)) {
+    throw new Error("Decision actor cannot decide now.");
+  }
+  if (options.trigger !== undefined && options.trigger.not_before_tick > state.world.sim_tick) {
+    throw new Error("Decision trigger is not due.");
+  }
   const context = buildDecisionContext(state, options);
   const actor = characterById(state, context.actor_id);
   const conversation = actor?.conversation_id === null || actor === undefined

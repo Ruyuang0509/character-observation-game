@@ -37,9 +37,11 @@ export {
 } from "./sample.js";
 export {
   characterById,
+  canActorDecideNow,
   cloneState,
   computeReadSet,
   createEngineState,
+  deferBusyPendingDecisions,
   entityVersion,
   isDecisionStale,
   isReadSetStale,
@@ -49,6 +51,7 @@ export {
   locationAt,
   manhattan,
   profileName,
+  readyPendingDecisions,
   reservedObjectIds,
   stateHash,
   withStateHash,

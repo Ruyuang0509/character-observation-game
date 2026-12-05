@@ -5,6 +5,7 @@ import {
   SeededRng,
   advance,
   apply,
+  canActorDecideNow,
   issueDecision,
   stateHash,
   withStateHash,
@@ -668,10 +669,16 @@ describe("acceptance 3 fuzz", () => {
         const ticks = generator.integer(1, 20);
         state = advance(result.newState, ticks, new SeededRng("fuzz-advance-" + index)).newState;
         observeWorld(state);
-        const awake = state.world.characters.filter((character) => character.status === "active");
-        expect(awake.length).toBeGreaterThan(0);
+        let available = state.world.characters.filter((character) =>
+          canActorDecideNow(state, character.character_id));
+        while (available.length === 0) {
+          state = advance(state, 1, new SeededRng(state.world.rng_state)).newState;
+          observeWorld(state);
+          available = state.world.characters.filter((character) =>
+            canActorDecideNow(state, character.character_id));
+        }
         turn += 1;
-        issued = issueForFuzz(state, generator.pick(awake).character_id, turn);
+        issued = issueForFuzz(state, generator.pick(available).character_id, turn);
       } else {
         rejected += 1;
         countCode(result.error.code);

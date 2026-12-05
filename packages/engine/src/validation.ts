@@ -47,7 +47,7 @@ function failure(code: ErrorCode, violations: RuleViolation[] = []): ValidationR
   return { ok: false, error: { code, violations } };
 }
 
-function gridFor(state: EngineState, actorId: string, allowCharacterId?: string): GridMap {
+export function gridFor(state: EngineState, actorId: string, allowCharacterId?: string): GridMap {
   const characterTiles = state.world.characters
     .filter((character) =>
       character.character_id !== actorId &&
@@ -61,7 +61,7 @@ function gridFor(state: EngineState, actorId: string, allowCharacterId?: string)
   };
 }
 
-function pathToLocation(state: EngineState, actor: CharacterState, locationId: string): Position[] | null {
+export function pathToLocation(state: EngineState, actor: CharacterState, locationId: string): Position[] | null {
   const location = state.worldConfig.scene.locations.find((entry) => entry.location_id === locationId);
   if (location === undefined) return null;
   const grid = gridFor(state, actor.character_id);
@@ -238,7 +238,9 @@ export function validateProposal(state: EngineState, input: unknown): Validation
   } else if (output.action_type === "talk_to") {
     const targets = output.target_id === "room"
       ? state.world.characters.filter((character) =>
-          character.character_id !== actor.character_id && character.location_id === actor.location_id && character.status !== "away")
+          character.character_id !== actor.character_id &&
+          character.location_id === actor.location_id &&
+          character.status === "active")
       : [characterById(state, output.target_id)].filter((entry): entry is CharacterState => entry !== undefined);
     if (targets.length === 0) {
       return failure("ILLEGAL_ACTION", [violation("TARGET_NOT_FOUND", "/output/target_id", "The conversation target does not exist.")]);

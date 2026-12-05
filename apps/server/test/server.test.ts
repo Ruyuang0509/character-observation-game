@@ -11,6 +11,7 @@ import type {
   ErrorCode,
   ErrorResponse,
   ModelOutput,
+  PendingDecision,
   SaveSnapshot,
   WorldConfig,
 } from "@cog/contracts";
@@ -18,8 +19,14 @@ import {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
   EMPTY_EVENT_CHAIN_HASH,
+  SeededRng,
+  apply,
+  issueDecision,
   nextEventChainHash,
+  withStateHash,
   type CanonicalJsonValue,
+  type EngineState,
+  type WorldState,
 } from "@cog/engine";
 
 import { createServer, type CogServer, type ServerClock, type ServerOptions } from "../src/index.js";
@@ -177,6 +184,13 @@ function expectError(result: JsonResponse<ErrorResponse>, code: ErrorCode, statu
   expect(result.response.status).toBe(status);
   expect(result.body.error.code).toBe(code);
   expect(result.body.error.http_status).toBe(status);
+}
+
+function storedState(app: CogServer, runId: string): EngineState {
+  const row = app.gameDatabase.raw.prepare("SELECT state_json FROM runs WHERE run_id = ?")
+    .get(runId) as { state_json: string } | undefined;
+  if (row === undefined) throw new Error("Missing stored run.");
+  return JSON.parse(row.state_json) as EngineState;
 }
 
 describe("Milestone 3 HTTP API", () => {
@@ -762,6 +776,171 @@ describe("Milestone 3 HTTP API", () => {
     expect(imported.body.run_id).not.toBe(runId);
     expect(imported.body.state_hash).toBe(exported.body.state.state_hash);
   });
+
+  it("keeps an addressed trigger queued through sleep, opens no busy lease or fallback, then issues it once", async () => {
+    const { app, client } = await startServer({ decisionGraceTicks: 5 });
+    const { runId, epoch } = await createRun(client, "wld_m2e_sleep_queue");
+    const base = storedState(app, runId);
+    const addressed: PendingDecision = {
+      actor_id: "chr_xiaoqing",
+      reason: "addressed",
+      source_event_id: "evt_999999",
+      not_before_tick: base.world.sim_tick,
+    };
+    const isolated = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((character) =>
+          character.character_id === "chr_xiaoqing"
+            ? character
+            : { ...character, status: "away" as const }) as WorldState["characters"],
+      },
+      pendingDecisions: [addressed],
+    });
+    const sleepLease = issueDecision(isolated, {
+      actorId: "chr_xiaoqing",
+      decisionId: "dec_m2esleep001",
+      turnId: 1,
+      leaseExpiresAt: "2030-01-01T00:00:00.000Z",
+    });
+    const slept = apply(
+      sleepLease.newState,
+      proposal(sleepLease.context, "prp_m2esleep001", {
+        ...waitOutput(0),
+        action_type: "interact_with",
+        target_id: "obj_bed_xiaoqing",
+        affordance_id: "aff_sleep_xiaoqing",
+      }),
+      new SeededRng("m2e-server-sleep"),
+    );
+    expect(slept.ok).toBe(true);
+    if (!slept.ok) return;
+    const endTick = slept.newState.world.characters.find((character) =>
+      character.character_id === "chr_xiaoqing")?.current_action?.end_tick;
+    expect(slept.newState.pendingDecisions).toEqual([{
+      ...addressed,
+      not_before_tick: endTick,
+    }]);
+    app.gameDatabase.commitState(
+      runId,
+      slept.newState,
+      base.events.length,
+      base.memories.length,
+    );
+
+    const busy = await client.post<unknown>("/v1/runs/" + runId + "/decisions", {
+      schema_version: "cog.v1",
+      actor_id: "chr_xiaoqing",
+      kind: "character_action",
+    }, epoch);
+    expect(busy.response.status).toBe(204);
+    const busyLeaseCount = app.gameDatabase.raw.prepare(
+      "SELECT COUNT(*) AS count FROM decisions WHERE run_id = ? AND actor_id = ? AND status = 'open'",
+    ).get(runId, "chr_xiaoqing") as { count: number };
+    expect(busyLeaseCount.count).toBe(0);
+
+    const beforeWake = await client.post<{
+      sim_tick: number;
+      pending_decisions: PendingDecision[];
+    }>("/v1/runs/" + runId + "/advance", {
+      schema_version: "cog.v1",
+      max_ticks: 119,
+    }, epoch);
+    expect(beforeWake.response.status).toBe(200);
+    expect(beforeWake.body.pending_decisions.some((pending) =>
+      pending.actor_id === "chr_xiaoqing")).toBe(false);
+    expect(storedState(app, runId).events.some((event) =>
+      event.actor_id === "chr_xiaoqing" && event.source === "fallback")).toBe(false);
+
+    const woke = await client.post<{
+      sim_tick: number;
+      pending_decisions: PendingDecision[];
+    }>("/v1/runs/" + runId + "/advance", {
+      schema_version: "cog.v1",
+      max_ticks: 1,
+    }, epoch);
+    expect(woke.response.status, JSON.stringify(woke.body)).toBe(200);
+    expect(woke.body.sim_tick).toBe(endTick);
+    expect(woke.body.pending_decisions).toContainEqual({
+      ...addressed,
+      not_before_tick: endTick,
+    });
+
+    const afterWake = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(afterWake.trigger).toEqual({
+      reason: "addressed",
+      source_event_id: "evt_999999",
+    });
+    const sameLease = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(sameLease.decision_id).toBe(afterWake.decision_id);
+    const leaseCount = app.gameDatabase.raw.prepare(
+      "SELECT COUNT(*) AS count FROM decisions WHERE run_id = ? AND actor_id = ? AND status = 'open'",
+    ).get(runId, "chr_xiaoqing") as { count: number };
+    expect(leaseCount.count).toBe(1);
+    expect(storedState(app, runId).pendingDecisions.some((pending) =>
+      pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toBe(false);
+
+    const committed = await submit(
+      client,
+      runId,
+      epoch,
+      afterWake,
+      proposal(afterWake, "prp_m2eafterwake", waitOutput(1)),
+    );
+    expect(committed.response.status).toBe(200);
+    const continued = await client.post<{ sim_tick: number }>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 2 },
+      epoch,
+    );
+    expect(continued.response.status).toBe(200);
+    expect(continued.body.sim_tick).toBe(woke.body.sim_tick + 2);
+  });
+
+  it.each(["asleep", "away"] as const)(
+    "does not issue a lease or fallback for a %s actor without a current action",
+    async (status) => {
+      const { app, client } = await startServer();
+      const { runId, epoch } = await createRun(client, "wld_m2e_" + status);
+      const base = storedState(app, runId);
+      const unavailable = withStateHash({
+        ...base,
+        world: {
+          ...base.world,
+          characters: base.world.characters.map((character) =>
+            character.character_id === "chr_xiaoqing"
+              ? { ...character, status, current_action: null }
+              : character) as WorldState["characters"],
+        },
+        pendingDecisions: [{
+          actor_id: "chr_xiaoqing",
+          reason: "addressed",
+          source_event_id: "evt_unavailable",
+          not_before_tick: base.world.sim_tick,
+        }],
+      });
+      app.gameDatabase.commitState(
+        runId,
+        unavailable,
+        base.events.length,
+        base.memories.length,
+      );
+
+      const opened = await client.post<unknown>("/v1/runs/" + runId + "/decisions", {
+        schema_version: "cog.v1",
+        actor_id: "chr_xiaoqing",
+        kind: "character_action",
+      }, epoch);
+      expect(opened.response.status).toBe(204);
+      const rows = app.gameDatabase.raw.prepare(
+        "SELECT COUNT(*) AS count FROM decisions WHERE run_id = ? AND actor_id = ?",
+      ).get(runId, "chr_xiaoqing") as { count: number };
+      expect(rows.count).toBe(0);
+      expect(storedState(app, runId).events.some((event) =>
+        event.actor_id === "chr_xiaoqing" && event.source === "fallback")).toBe(false);
+    },
+  );
 
   it("stops advance at the decision grace barrier", async () => {
     const { client } = await startServer({ decisionGraceTicks: 5 });

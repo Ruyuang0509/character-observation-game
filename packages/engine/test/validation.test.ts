@@ -33,19 +33,19 @@ function rejected(state: EngineState, input: unknown): ReturnType<typeof apply> 
 describe("5.11 failure cases", () => {
   it("returns NO_PATH when move_to cannot reach its target", () => {
     const base = kitchenState();
+    const decision = issue(base);
     const blocked = [{ x: 6, y: 9 }, { x: 8, y: 9 }, { x: 7, y: 8 }, { x: 7, y: 10 }];
     const configured = {
-      ...base,
+      ...decision.state,
       worldConfig: {
-        ...base.worldConfig,
+        ...decision.state.worldConfig,
         scene: {
-          ...base.worldConfig.scene,
-          grid: { ...base.worldConfig.scene.grid, blocked_tiles: blocked },
+          ...decision.state.worldConfig.scene,
+          grid: { ...decision.state.worldConfig.scene.grid, blocked_tiles: blocked },
         },
       },
     };
-    const decision = issue(configured);
-    const result = rejected(decision.state, proposal(decision.context, outputFor("move_to")));
+    const result = rejected(configured, proposal(decision.context, outputFor("move_to")));
     expect(result.error.code).toBe("NO_PATH");
   });
 
@@ -67,35 +67,35 @@ describe("5.11 failure cases", () => {
 
   it("rejects talking to an asleep target", () => {
     const base = kitchenState();
+    const decision = issue(base);
     const asleep = {
-      ...base,
+      ...decision.state,
       world: {
-        ...base.world,
-        characters: base.world.characters.map((entry) =>
+        ...decision.state.world,
+        characters: decision.state.world.characters.map((entry) =>
           entry.character_id === "chr_azhe"
             ? { ...entry, status: "asleep" as const }
             : entry) as WorldState["characters"],
       },
     };
-    const decision = issue(asleep);
-    const result = rejected(decision.state, proposal(decision.context, outputFor("talk_to")));
+    const result = rejected(asleep, proposal(decision.context, outputFor("talk_to")));
     expect(result.error.violations[0]?.code).toBe("TARGET_ASLEEP");
   });
 
   it("returns TARGET_BUSY when an affordance is at capacity", () => {
     const base = kitchenState();
+    const decision = issue(base);
     const occupied = {
-      ...base,
+      ...decision.state,
       world: {
-        ...base.world,
-        objects: base.world.objects.map((object) =>
+        ...decision.state.world,
+        objects: decision.state.world.objects.map((object) =>
           object.object_id === "obj_stove"
             ? { ...object, occupied_by: ["chr_azhe"] as typeof object.occupied_by }
             : object),
       },
     };
-    const decision = issue(occupied);
-    const result = rejected(decision.state, proposal(decision.context, outputFor("interact_with")));
+    const result = rejected(occupied, proposal(decision.context, outputFor("interact_with")));
     expect(result.error.code).toBe("TARGET_BUSY");
     expect(result.error.violations[0]?.code).toBe("OBJECT_AT_CAPACITY");
   });
@@ -118,13 +118,14 @@ describe("5.11 failure cases", () => {
 
   it("returns AFFORDANCE_REQUIRES_ITEM when the required tag is absent", () => {
     const base = kitchenState();
+    const decision = issue(base);
     const configured = {
-      ...base,
+      ...decision.state,
       worldConfig: {
-        ...base.worldConfig,
+        ...decision.state.worldConfig,
         scene: {
-          ...base.worldConfig.scene,
-          objects: base.worldConfig.scene.objects.map((object) =>
+          ...decision.state.worldConfig.scene,
+          objects: decision.state.worldConfig.scene.objects.map((object) =>
             object.object_id === "obj_stove"
               ? {
                   ...object,
@@ -137,8 +138,7 @@ describe("5.11 failure cases", () => {
         },
       },
     };
-    const decision = issue(configured);
-    const result = rejected(decision.state, proposal(decision.context, outputFor("interact_with")));
+    const result = rejected(configured, proposal(decision.context, outputFor("interact_with")));
     expect(result.error.violations[0]?.code).toBe("AFFORDANCE_REQUIRES_ITEM");
   });
 
@@ -179,9 +179,41 @@ describe("5.11 failure cases", () => {
 
   it("returns ITEM_MODE_INVALID when a non-consumable item is consumed", () => {
     const held = giveItem(kitchenState(), "chr_xiaoqing", "itm_umbrella");
-    const decision = issue(held);
+    const offered = {
+      ...held,
+      runtime: {
+        ...held.runtime,
+        items: {
+          ...held.runtime.items,
+          itm_umbrella: {
+            ...held.runtime.items["itm_umbrella"]!,
+            definition: {
+              ...held.runtime.items["itm_umbrella"]!.definition,
+              consumable: true,
+            },
+          },
+        },
+      },
+    };
+    const decision = issue(offered);
+    const nonConsumable = {
+      ...decision.state,
+      runtime: {
+        ...decision.state.runtime,
+        items: {
+          ...decision.state.runtime.items,
+          itm_umbrella: {
+            ...decision.state.runtime.items["itm_umbrella"]!,
+            definition: {
+              ...decision.state.runtime.items["itm_umbrella"]!.definition,
+              consumable: false,
+            },
+          },
+        },
+      },
+    };
     const output = outputFor("use_item", { item_id: "itm_umbrella", item_mode: "consume" });
-    const result = rejected(decision.state, proposal(decision.context, output));
+    const result = rejected(nonConsumable, proposal(decision.context, output));
     expect(result.error.violations[0]?.code).toBe("ITEM_MODE_INVALID");
   });
 

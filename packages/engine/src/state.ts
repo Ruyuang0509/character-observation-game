@@ -1,6 +1,7 @@
 import type {
   CharacterState,
   Conversation,
+  PendingDecision,
   Position,
   Relationship,
   WorldState,
@@ -105,6 +106,43 @@ export function createEngineState(options: CreateStateOptions): EngineState {
 
 export function characterById(state: EngineState, characterId: string): CharacterState | undefined {
   return state.world.characters.find((character) => character.character_id === characterId);
+}
+
+/**
+ * Whether the authoritative rules may issue work for an actor right now.
+ * Interruptible actions are intentionally eligible: applying the new action
+ * performs the normal interruption. Sleep/away and non-interruptible actions
+ * are not eligible even if an old client asks for a lease directly.
+ */
+export function canActorDecideNow(state: EngineState, actorId: string): boolean {
+  const actor = characterById(state, actorId);
+  return actor?.status === "active" && actor.current_action?.interruptible !== false;
+}
+
+function deferredTickFor(state: EngineState, pending: PendingDecision): number {
+  const actor = characterById(state, pending.actor_id);
+  return actor?.current_action?.interruptible === false
+    ? Math.max(pending.not_before_tick, actor.current_action.end_tick)
+    : pending.not_before_tick;
+}
+
+/** Keeps queued work, but makes its due tick agree with an uninterruptible action. */
+export function deferBusyPendingDecisions(state: EngineState): EngineState {
+  let changed = false;
+  const pendingDecisions = state.pendingDecisions.map((pending) => {
+    const notBeforeTick = deferredTickFor(state, pending);
+    if (notBeforeTick === pending.not_before_tick) return pending;
+    changed = true;
+    return { ...pending, not_before_tick: notBeforeTick };
+  });
+  return changed ? { ...state, pendingDecisions } : state;
+}
+
+/** The pending-decision view that may be published to a scheduler. */
+export function readyPendingDecisions(state: EngineState): PendingDecision[] {
+  return state.pendingDecisions.filter((pending) =>
+    pending.not_before_tick <= state.world.sim_tick &&
+    canActorDecideNow(state, pending.actor_id));
 }
 
 export function profileName(state: EngineState, characterId: string): string {

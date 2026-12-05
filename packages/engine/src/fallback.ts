@@ -7,7 +7,7 @@ import {
   type CanonicalJsonValue,
 } from "./hash.js";
 import { SeededRng } from "./rng.js";
-import { characterById } from "./state.js";
+import { canActorDecideNow, characterById } from "./state.js";
 import type { ApplyResult, EngineState } from "./types.js";
 
 function emptyOutput(): ModelOutput {
@@ -77,6 +77,20 @@ export function applyFallback(
     return {
       ok: false,
       error: { code: "DECISION_NOT_FOUND", violations: [] },
+      events: [],
+      newState: state,
+    };
+  }
+  if (!canActorDecideNow(state, decision.actorId)) {
+    const actor = characterById(state, decision.actorId);
+    const violation = actor?.status === "asleep"
+      ? { code: "ACTOR_ASLEEP" as const, path: "/output/action_type", detail: "The actor is asleep." }
+      : actor?.current_action?.interruptible === false
+        ? { code: "ACTOR_BUSY" as const, path: "/output/action_type", detail: "The current action cannot be interrupted." }
+        : { code: "OPTION_NOT_OFFERED" as const, path: "/output/action_type", detail: "The actor cannot decide now." };
+    return {
+      ok: false,
+      error: { code: "ILLEGAL_ACTION", violations: [violation] },
       events: [],
       newState: state,
     };

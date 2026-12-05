@@ -101,8 +101,6 @@ class FakeBackend implements SchedulerBackend {
   readonly proposals: ActionProposal[] = [];
   readonly abandons: Array<{ reason: string; attempts: number }> = [];
   submitFailures: unknown[] = [];
-  canOpen = true;
-  eligibilityChecks = 0;
   openCount = 0;
 
   constructor(contexts = [decisionContext()]) {
@@ -119,11 +117,6 @@ class FakeBackend implements SchedulerBackend {
       stopped_by: "max_ticks",
       state_hash: "sha256:" + "0".repeat(64),
     };
-  }
-
-  async canOpenDecision(): Promise<boolean> {
-    this.eligibilityChecks += 1;
-    return this.canOpen;
   }
 
   async openDecision(): Promise<DecisionContext> {
@@ -246,23 +239,16 @@ async function runOnce(
 }
 
 describe("SimulationScheduler 錯誤處理", () => {
-  it("角色正在不可中斷動作時不開啟 decision，恢復後才詢問供應商", async () => {
+  it("只處理權威端已發布的 pending，直接開啟一次 decision", async () => {
     const backend = new FakeBackend();
     const provider = new MockProvider("normal");
     const scheduler = new SimulationScheduler(backend, provider, {}, { intervalMs: 60_000 });
 
-    backend.canOpen = false;
-    await runOnce(scheduler);
-    expect(backend.openCount).toBe(0);
-    expect(provider.requestCount).toBe(0);
-    expect(backend.abandons).toEqual([]);
-
-    backend.canOpen = true;
     await runOnce(scheduler);
     scheduler.stop();
-    expect(backend.eligibilityChecks).toBe(2);
     expect(backend.openCount).toBe(1);
     expect(provider.requestCount).toBe(1);
+    expect(backend.abandons).toEqual([]);
   });
 
   it("規則拒絕後要求供應商修復，再提交新 proposal id", async () => {

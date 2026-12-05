@@ -45,16 +45,27 @@ describe("MockProvider", () => {
     expect(repaired).not.toEqual(first);
   });
 
-  it("規則拒絕後改用 wait，不會重送相同違規選項", async () => {
+  it("規則拒絕後仍只從權威端提供的選項重選，不強制改用 wait", async () => {
     const provider = new MockProvider("normal");
-    const repaired = await provider.request(context(), {
+    const original = context();
+    const move = original.legal_actions.find((action) => action.action_type === "move_to");
+    const option = move?.options[0];
+    if (move === undefined || option === undefined) throw new Error("測試情境缺少 move_to");
+    const moveOnly = {
+      ...original,
+      legal_actions: [{ ...move, options: [option] }],
+    } as DecisionContext;
+    const repaired = await provider.request(moveOnly, {
       kind: "rules",
       details: ["The action or target was not offered."],
     });
-    expect(successfulOutput(repaired).action_type).toBe("wait");
+    expect(successfulOutput(repaired)).toMatchObject({
+      action_type: "move_to",
+      target_id: option.target_id,
+    });
   });
 
-  it("不會選 room 或超出兩格的談話對象", async () => {
+  it("信任權威端的 legal_actions，不在 mock 內排除 room", async () => {
     const sample = createBuiltInSample();
     const original = issueDecision({
       ...sample,
@@ -72,11 +83,11 @@ describe("MockProvider", () => {
       maxModelCalls: 3,
     }).context;
     const talk = original.legal_actions.find((action) => action.action_type === "talk_to");
-    const wait = original.legal_actions.find((action) => action.action_type === "wait");
-    if (talk === undefined || wait === undefined) throw new Error("測試情境缺少 talk_to 或 wait");
-    const farContext = {
+    const room = talk?.options.find((option) => option.target_id === "room");
+    if (talk === undefined || room === undefined) throw new Error("測試情境缺少 room talk_to");
+    const roomOnly = {
       ...original,
-      legal_actions: [talk, wait],
+      legal_actions: [{ ...talk, options: [room] }],
       visible_state: {
         ...original.visible_state,
         location: { ...original.visible_state.location, exits: ["loc_hall"] },
@@ -87,8 +98,11 @@ describe("MockProvider", () => {
       },
     } as DecisionContext;
 
-    const result = await new MockProvider("normal").request(farContext);
-    expect(successfulOutput(result).action_type).toBe("wait");
+    const result = await new MockProvider("normal").request(roomOnly);
+    expect(successfulOutput(result)).toMatchObject({
+      action_type: "talk_to",
+      target_id: "room",
+    });
   });
 
   it("持有物不能食用時選擇合法的 place 模式", async () => {

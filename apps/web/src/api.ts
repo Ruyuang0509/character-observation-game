@@ -52,7 +52,6 @@ export interface EventsResponse {
 
 export interface SchedulerBackend {
   advance(maxTicks: number): Promise<AdvanceResponse>;
-  canOpenDecision?(pending: PendingDecision): Promise<boolean>;
   openDecision(pending: PendingDecision): Promise<DecisionContext>;
   submitProposal(context: DecisionContext, proposal: ActionProposal): Promise<CommitResult>;
   abandon(context: DecisionContext, reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget", attemptsUsed: number): Promise<CommitResult>;
@@ -141,12 +140,6 @@ export class ApiClient implements SchedulerBackend {
       headers: this.headers(),
       body: JSON.stringify({ schema_version: "cog.v1", max_ticks: maxTicks }),
     }));
-  }
-
-  async canOpenDecision(pending: PendingDecision): Promise<boolean> {
-    const state = await this.state();
-    const actor = state.characters.find((character) => character.character_id === pending.actor_id);
-    return actor?.current_action?.interruptible !== false;
   }
 
   async openDecision(pending: PendingDecision): Promise<DecisionContext> {

@@ -37,57 +37,26 @@ function baseOutput(): ModelOutput {
   };
 }
 
-function waitChoice(context: DecisionContext): {
-  action: LegalAction;
-  option: LegalAction["options"][number];
-} | null {
-  const action = context.legal_actions.find((entry) => entry.action_type === "wait");
-  const option = action?.options[0];
-  return action === undefined || option === undefined ? null : { action, option };
-}
-
-function safeChoices(context: DecisionContext): Array<{
+function offeredChoices(context: DecisionContext): Array<{
   action: LegalAction;
   option: LegalAction["options"][number];
 }> {
-  const visibleCharacters = new Map(context.visible_state.characters_present.map((character) => [
-    character.character_id,
-    character,
-  ]));
-  const exits = new Set(context.visible_state.location.exits);
-  return context.legal_actions.flatMap((action) => action.options
-    .filter((option) => {
-      if (action.action_type === "talk_to") {
-        const target = visibleCharacters.get(option.target_id);
-        return option.target_id !== "room" &&
-          target !== undefined &&
-          (target.distance_tiles <= 2 || context.visible_state.location.exits.length > 2) &&
-          target.activity_label === "待著";
-      }
-      if (action.action_type === "move_to") return exits.has(option.target_id);
-      if (action.action_type === "use_item") {
-        return option.item_modes?.some((mode) => mode === "give" || mode === "place") ?? false;
-      }
-      return true;
-    })
-    .map((option) => ({ action, option })));
+  return context.legal_actions.flatMap((action) =>
+    action.options.map((option) => ({ action, option })));
 }
 
 function chooseAction(
   context: DecisionContext,
   repair?: RepairInstruction,
 ): { action: LegalAction; option: LegalAction["options"][number] } {
-  const wait = waitChoice(context);
-  if (repair?.kind === "rules" && wait !== null) return wait;
-
   const seed = digestNumber(context.context_digest + (repair === undefined
     ? ""
     : `|${repair.kind}|${repair.details.join("|")}`));
-  const choices = safeChoices(context);
+  const choices = offeredChoices(context);
   const talkChoices = choices.filter((choice) => choice.action.action_type === "talk_to");
   const pool = talkChoices.length > 0 && seed % 3 !== 0 ? talkChoices : choices;
-  const choice = pool[seed % pool.length] ?? wait;
-  if (choice === null) throw new Error("決策情境沒有可安全執行的動作。");
+  const choice = pool[seed % pool.length];
+  if (choice === undefined) throw new Error("決策情境沒有可執行的動作。");
   return choice;
 }
 

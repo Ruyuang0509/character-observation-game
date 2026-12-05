@@ -24,6 +24,7 @@ import {
   type ErrorCode,
   type ErrorResponse,
   type ModelOutput,
+  type PendingDecision,
   type SaveSnapshot,
   type UsageReport,
   type WorldConfig,
@@ -37,14 +38,17 @@ import {
   advance,
   apply,
   applyFallback,
+  canActorDecideNow,
   canonicalJson,
   createBuiltInSample,
   createEngineState,
+  deferBusyPendingDecisions,
   entityVersion,
   isDecisionStale,
   linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
+  readyPendingDecisions,
   sha256,
   stateHash,
   withStateHash,
@@ -188,6 +192,39 @@ function removeActorDecisionRecords(state: EngineState, actorId: string): Engine
   return { ...state, runtime: { ...state.runtime, decisions } };
 }
 
+const PENDING_PRIORITY: Record<PendingDecision["reason"], number> = {
+  addressed: 7,
+  interrupted: 6,
+  perceived_event: 5,
+  thread_beat: 4,
+  plan_complete: 3,
+  need_urgent: 2,
+  idle: 1,
+};
+
+/** Put an invalidated lease's trigger back without replacing the original queued work. */
+function requeueDecisionTrigger(state: EngineState, decision: StoredDecision): EngineState {
+  const trigger = state.runtime.decisions[decision.decisionId]?.trigger ?? {
+    actor_id: decision.actorId,
+    reason: decision.context.trigger.reason,
+    source_event_id: decision.context.trigger.source_event_id,
+    not_before_tick: decision.issuedTick,
+  };
+  const alreadyQueued = state.pendingDecisions.some((pending) =>
+    pending.actor_id === trigger.actor_id && pending.reason === trigger.reason);
+  const pendingDecisions = (alreadyQueued
+    ? state.pendingDecisions
+    : [...state.pendingDecisions, trigger])
+    .sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+      left.not_before_tick - right.not_before_tick ||
+      left.actor_id.localeCompare(right.actor_id));
+  return deferBusyPendingDecisions({
+    ...removeActorDecisionRecords(state, decision.actorId),
+    pendingDecisions,
+  });
+}
+
 function changedBetween(before: EngineState, after: EngineState): CommitResult["changed"] {
   const changedBy = <T>(left: readonly T[], right: readonly T[], key: (value: T) => string): T[] => {
     const old = new Map(left.map((value) => [key(value), JSON.stringify(value)]));
@@ -215,7 +252,7 @@ function commitResult(before: EngineState, after: EngineState, events: EngineSta
     events: events as CommitResult["events"],
     changed: changedBetween(before, after),
     memories_written: after.memories.slice(before.memories.length).map((memory) => memory.memory_id),
-    pending_decisions: after.pendingDecisions,
+    pending_decisions: readyPendingDecisions(after),
     state_hash: after.world.state_hash,
   };
   if (!commitResultValidator(result)) throw selfCheckFailure("commitResultValidator", commitResultValidator.errors);
@@ -554,13 +591,23 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       const now = clock.now().getTime();
-      const open = database.openDecisions(run.runId).filter((decision) => {
+      const unexpired = database.openDecisions(run.runId).filter((decision) => {
         if (now <= decision.expiresAtMs) return true;
         database.expireDecision(decision.decisionId);
         return false;
       });
-      const reconciledState = retainOpenDecisionRecords(
-        run.state,
+      let reconciledState = deferBusyPendingDecisions(run.state);
+      const open: StoredDecision[] = [];
+      for (const decision of unexpired) {
+        if (canActorDecideNow(reconciledState, decision.actorId)) {
+          open.push(decision);
+        } else {
+          database.expireDecision(decision.decisionId);
+          reconciledState = requeueDecisionTrigger(reconciledState, decision);
+        }
+      }
+      reconciledState = retainOpenDecisionRecords(
+        reconciledState,
         new Set(open.map((decision) => decision.decisionId)),
       );
       const remaining = open.length === 0
@@ -581,7 +628,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           state_version: reconciledState.world.state_version,
           sim_tick: reconciledState.world.sim_tick,
           events: [],
-          pending_decisions: reconciledState.pendingDecisions,
+          pending_decisions: readyPendingDecisions(reconciledState),
           stopped_by: "decision_grace",
           state_hash: reconciledState.world.state_hash,
         };
@@ -598,7 +645,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         state_version: advanced.newState.world.state_version,
         sim_tick: advanced.newState.world.sim_tick,
         events: advanced.events,
-        pending_decisions: advanced.newState.pendingDecisions,
+        pending_decisions: readyPendingDecisions(advanced.newState),
         stopped_by: ticks < body.max_ticks ? "decision_grace" : "max_ticks",
         state_hash: advanced.newState.world.state_hash,
       };
@@ -614,21 +661,37 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
       const existing = database.getOpenDecision(run.runId, body.actor_id);
+      let decisionState = deferBusyPendingDecisions(run.state);
+      if (!canActorDecideNow(decisionState, body.actor_id)) {
+        if (existing !== undefined) {
+          database.expireDecision(existing.decisionId);
+          decisionState = requeueDecisionTrigger(decisionState, existing);
+        } else {
+          decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
+        }
+        database.commitState(
+          run.runId,
+          decisionState,
+          run.state.events.length,
+          run.state.memories.length,
+        );
+        return reply.status(204).send();
+      }
       if (existing !== undefined && clock.now().getTime() <= existing.expiresAtMs) {
-        if (!isDecisionStale(run.state, staleCheckRecord(run.state, existing))) {
+        if (!isDecisionStale(decisionState, staleCheckRecord(decisionState, existing))) {
           reply.status(201);
           return existing.context;
         }
         database.expireDecision(existing.decisionId);
       }
       if (existing !== undefined) database.expireDecision(existing.decisionId);
-      const decisionState = removeActorDecisionRecords(run.state, body.actor_id);
+      decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
       const countRow = database.raw.prepare("SELECT COUNT(*) AS count FROM decisions WHERE run_id = ?")
         .get(run.runId) as { count: number };
-      const trigger = decisionState.pendingDecisions.find((pending) =>
-        pending.actor_id === body.actor_id && pending.not_before_tick <= decisionState.world.sim_tick);
+      const trigger = readyPendingDecisions(decisionState).find((pending) =>
+        pending.actor_id === body.actor_id);
       const issued = issueDecision(decisionState, {
         actorId: body.actor_id,
         decisionId,
@@ -666,7 +729,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         decisionId,
         runId: run.runId,
         actorId: context.actor_id,
-        issuedTick: run.state.world.sim_tick,
+        issuedTick: decisionState.world.sim_tick,
         expiresAtMs: expiresAt.getTime(),
         maxModelCalls: context.max_model_calls,
         attemptsUsed: 0,
@@ -765,22 +828,34 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
 
   app.post<{ Params: { runId: string; decisionId: string } }>(
     "/v1/runs/:runId/decisions/:decisionId/abandon",
-    async (request) => withRunLock(request.params.runId, () => {
+    async (request, reply) => withRunLock(request.params.runId, () => {
       const run = writableRun(request, request.params.runId);
       validateBody<AbandonRequest>("AbandonRequest", request.body);
       const decision = verifyDecision(run, request.params.decisionId);
-      if (isDecisionStale(run.state, staleCheckRecord(run.state, decision))) {
+      const decisionState = deferBusyPendingDecisions(run.state);
+      if (!canActorDecideNow(decisionState, decision.actorId)) {
+        database.expireDecision(decision.decisionId);
+        const requeued = requeueDecisionTrigger(decisionState, decision);
+        database.commitState(
+          run.runId,
+          requeued,
+          run.state.events.length,
+          run.state.memories.length,
+        );
+        return reply.status(204).send();
+      }
+      if (isDecisionStale(decisionState, staleCheckRecord(decisionState, decision))) {
         throw new AppError("STALE_CONTEXT", { details: { run_id: run.runId, decision_id: decision.decisionId } });
       }
       const applied = applyFallback(
-        run.state,
+        decisionState,
         decision.decisionId,
         id("prp"),
         decision.contextDigest,
       );
       if (!applied.ok) throw new AppError(applied.error.code, { violations: applied.error.violations });
-      const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, null);
-      database.commitState(run.runId, applied.newState, run.state.events.length, run.state.memories.length, {
+      const result = commitResult(decisionState, applied.newState, applied.events, decision.decisionId, null);
+      database.commitState(run.runId, applied.newState, decisionState.events.length, decisionState.memories.length, {
         decisionId: decision.decisionId,
       });
       return result;

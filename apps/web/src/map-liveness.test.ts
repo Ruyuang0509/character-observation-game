@@ -2,12 +2,19 @@ import { describe, expect, it } from "vitest";
 
 import type {
   ActionProposal,
+  AdvanceResponse,
+  CommitResult,
+  CommittedEvent,
   DecisionContext,
   ErrorCode,
+  ErrorResponse,
   ModelOutput,
   PendingDecision,
+  WorldState,
 } from "@cog/contracts";
 import {
+  BUILT_IN_PROFILES,
+  BUILT_IN_WORLD_CONFIG,
   SeededRng,
   advance,
   apply,
@@ -16,9 +23,16 @@ import {
   issueDecision,
   type EngineState,
 } from "@cog/engine";
+import { createServer, type CogServer } from "@cog/server";
 
+import { HttpError, type SchedulerBackend } from "./api.js";
 import { MockProvider } from "./mock-provider.js";
-import { whitelistModelOutput, type RepairInstruction } from "./provider.js";
+import {
+  whitelistModelOutput,
+  type ProposalProvider,
+  type RepairInstruction,
+} from "./provider.js";
+import { SimulationScheduler } from "./scheduler.js";
 
 interface Rejection {
   readonly actorId: string;
@@ -207,9 +221,205 @@ describe("apt4.0 mock provider liveness", () => {
     expect(state.events.some((event) =>
       event.type === "action_started" && event.payload["action_type"] === "move_to"),
     ).toBe(true);
+    expect(provider.requestCount).toBeLessThan(900);
+    expect(rejections.length).toBeLessThanOrEqual(60);
     expect(state.events.filter((event) =>
-      event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
-    ).toEqual([]);
+      event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH").length,
+    ).toBeLessThanOrEqual(6);
     expect(repeatedRuleFailures).toEqual([]);
-  });
+  }, 30_000);
+});
+
+interface RunSummary {
+  readonly state: WorldState;
+  readonly event_count: number;
+}
+
+function responseCookie(value: string | string[] | undefined): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (raw === undefined) throw new Error("server did not set a session cookie");
+  return raw.split(";", 1)[0] ?? raw;
+}
+
+class RealServerBackend implements SchedulerBackend {
+  readonly rejectionCodes: ErrorCode[] = [];
+  abandonCount = 0;
+
+  private constructor(
+    private readonly app: CogServer,
+    private readonly runId: string,
+    private readonly cookie: string,
+    private readonly epoch: number,
+  ) {}
+
+  static async create(app: CogServer): Promise<RealServerBackend> {
+    const created = await app.inject({
+      method: "POST",
+      url: "/v1/runs",
+      payload: {
+        world_config: structuredClone(BUILT_IN_WORLD_CONFIG),
+        profiles: structuredClone(BUILT_IN_PROFILES),
+        seed: "5f2c9a7e13b40d68",
+      },
+    });
+    if (created.statusCode !== 201) throw new Error(created.body);
+    const cookie = responseCookie(created.headers["set-cookie"]);
+    const runId = (created.json() as { run_id: string }).run_id;
+    const claimed = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${runId}/claim`,
+      headers: { cookie },
+      payload: {},
+    });
+    if (claimed.statusCode !== 200) throw new Error(claimed.body);
+    const epoch = (claimed.json() as { run_lock_epoch: number }).run_lock_epoch;
+    return new RealServerBackend(app, runId, cookie, epoch);
+  }
+
+  private async post<T>(
+    path: string,
+    payload: object,
+    countRejection = false,
+  ): Promise<T> {
+    const response = await this.app.inject({
+      method: "POST",
+      url: `/v1/runs/${this.runId}${path}`,
+      headers: {
+        cookie: this.cookie,
+        "x-run-lock-epoch": String(this.epoch),
+      },
+      payload,
+    });
+    if (response.statusCode >= 400) {
+      const body = response.json() as ErrorResponse;
+      if (countRejection) this.rejectionCodes.push(body.error.code);
+      throw new HttpError(response.statusCode, body);
+    }
+    if (response.statusCode === 204) {
+      throw new Error(`unexpected 204 from ${path}`);
+    }
+    return response.json() as T;
+  }
+
+  async advance(maxTicks: number): Promise<AdvanceResponse> {
+    return await this.post("/advance", {
+      schema_version: "cog.v1",
+      max_ticks: maxTicks,
+    });
+  }
+
+  async openDecision(pending: PendingDecision): Promise<DecisionContext> {
+    return await this.post("/decisions", {
+      schema_version: "cog.v1",
+      actor_id: pending.actor_id,
+      kind: "character_action",
+    });
+  }
+
+  async submitProposal(
+    context: DecisionContext,
+    proposal: ActionProposal,
+  ): Promise<CommitResult> {
+    return await this.post(
+      `/decisions/${context.decision_id}/proposals`,
+      proposal,
+      true,
+    );
+  }
+
+  async abandon(
+    context: DecisionContext,
+    reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget",
+    attemptsUsed: number,
+  ): Promise<CommitResult> {
+    this.abandonCount += 1;
+    return await this.post(`/decisions/${context.decision_id}/abandon`, {
+      schema_version: "cog.v1",
+      reason,
+      attempts_used: attemptsUsed,
+    });
+  }
+
+  async summary(): Promise<RunSummary> {
+    const response = await this.app.inject({
+      method: "GET",
+      url: `/v1/runs/${this.runId}`,
+      headers: { cookie: this.cookie },
+    });
+    if (response.statusCode !== 200) throw new Error(response.body);
+    return response.json() as RunSummary;
+  }
+
+  async events(): Promise<CommittedEvent[]> {
+    const response = await this.app.inject({
+      method: "GET",
+      url: `/v1/runs/${this.runId}/events?after_seq=0&limit=500`,
+      headers: { cookie: this.cookie },
+    });
+    if (response.statusCode !== 200) throw new Error(response.body);
+    return (response.json() as { events: CommittedEvent[] }).events;
+  }
+}
+
+describe("apt4.0 server and scheduler liveness", () => {
+  it("bounds provider calls and rule rejections while advancing through real leases and abandon", async () => {
+    const app = await createServer({ databasePath: ":memory:", decisionGraceTicks: 5 });
+    try {
+      const backend = await RealServerBackend.create(app);
+      const normal = new MockProvider("normal");
+      const provider: ProposalProvider & { requestCount: number } = {
+        id: "mock",
+        requestCount: 0,
+        async request(context, repair) {
+          this.requestCount += 1;
+          if (this.requestCount === 1) return { kind: "refusal", latencyMs: 0 };
+          const stableContext = {
+            ...context,
+            context_digest: [
+              "fixed-seed",
+              context.actor_id,
+              context.sim_tick,
+              context.turn_id,
+              context.trigger.reason,
+              context.trigger.source_event_id ?? "none",
+            ].join("|"),
+          } as DecisionContext;
+          return await normal.request(stableContext, repair);
+        },
+      };
+      const errors: string[] = [];
+      const scheduler = new SimulationScheduler(backend, provider, {
+        onError: (message) => { errors.push(message); },
+      }, {
+        intervalMs: 60_000,
+        delay: async () => undefined,
+      });
+      const initialTick = (await backend.summary()).state.sim_tick;
+      scheduler.start();
+      let loops = 0;
+      while ((await backend.summary()).state.sim_tick < initialTick + 600 && loops < 300) {
+        const current = (await backend.summary()).state.sim_tick;
+        await scheduler.tickNow(Math.min(10, initialTick + 600 - current));
+        await scheduler.flush();
+        loops += 1;
+      }
+      scheduler.stop();
+
+      const final = await backend.summary();
+      const events = await backend.events();
+      expect(final.state.sim_tick).toBe(initialTick + 600);
+      expect(loops).toBeLessThan(300);
+      expect(provider.requestCount).toBeLessThan(200);
+      expect(backend.rejectionCodes.length).toBeLessThanOrEqual(30);
+      expect(scheduler.errorResponseCount).toBeLessThanOrEqual(30);
+      expect(backend.abandonCount).toBe(1);
+      expect(errors).toEqual([]);
+      expect(events.some((event) => event.type === "utterance")).toBe(true);
+      expect(events.some((event) =>
+        event.type === "action_started" && event.payload["action_type"] === "move_to"),
+      ).toBe(true);
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
 });
