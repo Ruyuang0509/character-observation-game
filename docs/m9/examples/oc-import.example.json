@@ -1,0 +1,1170 @@
+{
+  "format": "cog.oc-import.v0",
+  "mapping_version": "m9-draft.1",
+  "target_schema": "cog.v1",
+  "source": {
+    "app": "oc-studio",
+    "backup_version": 2,
+    "library_version": 1,
+    "exported_at": "2026-11-12T00:00:00.000Z",
+    "fixture": "oc-studio@82310a7 server/tests/OcStudio.Tests/Fixtures/sample-backup.json",
+    "world_id": "w-mist",
+    "character_ids": [
+      "c-01",
+      "c-02",
+      "c-03"
+    ],
+    "source_updated_at": {
+      "w-mist": "2026-11-12T00:00:00.000Z",
+      "c-01": "2026-11-12T00:00:00.000Z",
+      "c-02": "2026-11-12T00:00:00.000Z",
+      "c-03": "2026-11-12T00:00:00.000Z"
+    }
+  },
+  "template": {
+    "world_id": "wld_taipei_apartment",
+    "content_version": "apt4.0",
+    "scene_id": "scn_apartment"
+  },
+  "id_map": {
+    "c-01": "chr_oc_e54115d95875",
+    "c-02": "chr_oc_288019ebb427",
+    "c-03": "chr_oc_aee0c11c745f",
+    "w-mist": "wld_oc_3221d6b8fdc7"
+  },
+  "room_assignment": {
+    "chr_oc_e54115d95875": "loc_room_xiaoqing",
+    "chr_oc_288019ebb427": "loc_room_azhe",
+    "chr_oc_aee0c11c745f": "loc_room_wenwen"
+  },
+  "provenance": [
+    {
+      "target": "profiles[*].character_id",
+      "source": "characters[].id",
+      "mode": "transform",
+      "rule": "chr_oc_ + sha256('oc-studio:'+id) 前 12 碼"
+    },
+    {
+      "target": "profiles[*].name",
+      "source": "characters[].name",
+      "mode": "direct"
+    },
+    {
+      "target": "profiles[*].summary",
+      "source": "characters[].tagline + fields[身分,年齡,外觀]",
+      "mode": "transform"
+    },
+    {
+      "target": "profiles[*].traits",
+      "source": "fields[性格]",
+      "mode": "transform",
+      "rule": "以，、。；切句，每句 ≤20 字，最多 8 句；超長句改進 backstory_facts"
+    },
+    {
+      "target": "profiles[*].speech_style",
+      "source": null,
+      "mode": "author_fill"
+    },
+    {
+      "target": "profiles[*].backstory_facts",
+      "source": "fields[背景故事,能力] + relations[].note/noteA/noteB",
+      "mode": "transform"
+    },
+    {
+      "target": "profiles[*].long_term_goals",
+      "source": "fields[真正的願望|願望|目標]",
+      "mode": "transform"
+    },
+    {
+      "target": "profiles[*].hard_limits",
+      "source": null,
+      "mode": "author_fill"
+    },
+    {
+      "target": "profiles[*].secrets",
+      "source": "fields[秘密]",
+      "mode": "transform",
+      "rule": "改為第二人稱；作者須確認角色本人知道"
+    },
+    {
+      "target": "profiles[*].likes/dislikes",
+      "source": "fields[喜歡與討厭]",
+      "mode": "transform"
+    },
+    {
+      "target": "profiles[*].sprite_key",
+      "source": null,
+      "mode": "default",
+      "value": "oc_placeholder_v1"
+    },
+    {
+      "target": "world_config.title",
+      "source": "worlds[].name",
+      "mode": "direct"
+    },
+    {
+      "target": "world_config.setting_summary",
+      "source": "worlds[].hook + entries[tier!=private]",
+      "mode": "transform"
+    },
+    {
+      "target": "world_config.world_rules",
+      "source": "entries[燃憶術,概要]",
+      "mode": "transform",
+      "rule": "作者勾選哪些條目是規則"
+    },
+    {
+      "target": "world_config.scene/items/time/event_deck",
+      "source": "template apt4.0",
+      "mode": "default"
+    },
+    {
+      "target": "world_config.opening_situation",
+      "source": null,
+      "mode": "author_fill"
+    },
+    {
+      "target": "world_config.initial_relationships",
+      "source": "relations[] (無向) + 室友預設",
+      "mode": "transform"
+    }
+  ],
+  "issues": [
+    {
+      "severity": "author_fill",
+      "target": "profiles[*].speech_style",
+      "message": "OC Studio 沒有口吻欄；三張卡都留空。"
+    },
+    {
+      "severity": "author_fill",
+      "target": "profiles[*].hard_limits",
+      "message": "OC Studio 沒有底線欄；三張卡都留空。"
+    },
+    {
+      "severity": "author_decide",
+      "source": "characters[c-01].fields[秘密]",
+      "message": "「他燒掉的第一段記憶，是關於親姊姊的一切」：角色本人不記得，不是他會藏的秘密，已略過。作者可改寫成別人知道的秘密，或留作作者筆記。"
+    },
+    {
+      "severity": "author_decide",
+      "source": "characters[c-01].fields[最怕的事] (private)",
+      "message": "不公開的自訂欄位預設不帶入。"
+    },
+    {
+      "severity": "dropped",
+      "source": "relations[r-03,r-04]",
+      "message": "另一方不在這局，略過。"
+    },
+    {
+      "severity": "default",
+      "target": "world_config.initial_relationships[灰鷺↔澄明]",
+      "message": "兩人在 OC Studio 沒有關係，套用室友預設值。"
+    },
+    {
+      "severity": "default",
+      "target": "world_config.initial_relationships",
+      "message": "「師徒」「舊識」對不到觀察屋的關係標籤，用 acquaintance；數值由標籤預設依 note 手調（師徒較親、舊識常吵架），請作者確認。"
+    },
+    {
+      "severity": "author_fill",
+      "target": "world_config.setting_summary",
+      "message": "「舞台」那句（公寓在世界裡的哪裡）是預設句。"
+    },
+    {
+      "severity": "author_decide",
+      "source": "characters[c-02,c-03].fields[喜歡與討厭]",
+      "message": "欄位是空的，likes/dislikes 留空。"
+    },
+    {
+      "severity": "author_fill",
+      "target": "world_config.opening_situation",
+      "message": "用預設開場，請作者改寫。"
+    },
+    {
+      "severity": "author_decide",
+      "target": "world_config.world_rules",
+      "message": "已拿掉範本的「沒有超自然事件」；公寓物件（電視、瓦斯爐）仍是現代台北版本。"
+    },
+    {
+      "severity": "game_gap",
+      "target": "room_assignment",
+      "message": "cog.v1 的建局請求不能指定角色起始房間；目前非內建局全員從 scene.locations[0] 出發。"
+    }
+  ],
+  "run_request": {
+    "world_config": {
+      "schema_version": "cog.v1",
+      "world_id": "wld_oc_3221d6b8fdc7",
+      "content_version": "apt4.0",
+      "title": "霧海群島",
+      "setting_summary": "如果記憶可以點燃，每點一盞燈，就少記得一件事。群島終年起霧，一年有兩百天看不見對岸。這裡的人學會用記憶點燈：每點一盞，就少記得一件事。只有燃憶公會的點燈人可以合法點燈。霧港是群島唯一的深水港，港務廳、鐘樓和公會都擠在碼頭邊的三條街上。【舞台，待作者確認】三人合租霧港碼頭街上一間三房公寓，共用一個浴室、廚房和客廳。",
+      "world_rules": [
+        {
+          "rule_id": "rule_oc_burning_memory",
+          "text": "燒掉的記憶回不來，旁人對那件事的印象也會跟著變淡。只有燃憶公會的點燈人可以合法點燈。",
+          "locked": true
+        },
+        {
+          "rule_id": "rule_oc_fog",
+          "text": "群島終年起霧，霧太濃的時候，船靠鐘聲進港。",
+          "locked": true
+        },
+        {
+          "rule_id": "rule_fridge",
+          "text": "冰箱裡的食物沒寫名字就算共用，但大家習慣先問一聲。",
+          "locked": true
+        }
+      ],
+      "scene": {
+        "scene_id": "scn_apartment",
+        "grid": {
+          "width": 20,
+          "height": 12,
+          "blocked_tiles": [
+            {
+              "x": 1,
+              "y": 0
+            },
+            {
+              "x": 4,
+              "y": 0
+            },
+            {
+              "x": 6,
+              "y": 0
+            },
+            {
+              "x": 9,
+              "y": 0
+            },
+            {
+              "x": 11,
+              "y": 0
+            },
+            {
+              "x": 15,
+              "y": 0
+            },
+            {
+              "x": 1,
+              "y": 1
+            },
+            {
+              "x": 4,
+              "y": 1
+            },
+            {
+              "x": 6,
+              "y": 1
+            },
+            {
+              "x": 9,
+              "y": 1
+            },
+            {
+              "x": 11,
+              "y": 1
+            },
+            {
+              "x": 15,
+              "y": 1
+            },
+            {
+              "x": 17,
+              "y": 1
+            },
+            {
+              "x": 2,
+              "y": 2
+            },
+            {
+              "x": 4,
+              "y": 2
+            },
+            {
+              "x": 7,
+              "y": 2
+            },
+            {
+              "x": 9,
+              "y": 2
+            },
+            {
+              "x": 13,
+              "y": 2
+            },
+            {
+              "x": 15,
+              "y": 2
+            },
+            {
+              "x": 4,
+              "y": 3
+            },
+            {
+              "x": 9,
+              "y": 3
+            },
+            {
+              "x": 15,
+              "y": 3
+            },
+            {
+              "x": 0,
+              "y": 4
+            },
+            {
+              "x": 1,
+              "y": 4
+            },
+            {
+              "x": 3,
+              "y": 4
+            },
+            {
+              "x": 4,
+              "y": 4
+            },
+            {
+              "x": 5,
+              "y": 4
+            },
+            {
+              "x": 6,
+              "y": 4
+            },
+            {
+              "x": 8,
+              "y": 4
+            },
+            {
+              "x": 9,
+              "y": 4
+            },
+            {
+              "x": 10,
+              "y": 4
+            },
+            {
+              "x": 11,
+              "y": 4
+            },
+            {
+              "x": 13,
+              "y": 4
+            },
+            {
+              "x": 14,
+              "y": 4
+            },
+            {
+              "x": 15,
+              "y": 4
+            },
+            {
+              "x": 16,
+              "y": 4
+            },
+            {
+              "x": 18,
+              "y": 4
+            },
+            {
+              "x": 19,
+              "y": 4
+            },
+            {
+              "x": 0,
+              "y": 7
+            },
+            {
+              "x": 1,
+              "y": 7
+            },
+            {
+              "x": 3,
+              "y": 7
+            },
+            {
+              "x": 4,
+              "y": 7
+            },
+            {
+              "x": 5,
+              "y": 7
+            },
+            {
+              "x": 6,
+              "y": 7
+            },
+            {
+              "x": 8,
+              "y": 7
+            },
+            {
+              "x": 9,
+              "y": 7
+            },
+            {
+              "x": 10,
+              "y": 7
+            },
+            {
+              "x": 11,
+              "y": 7
+            },
+            {
+              "x": 12,
+              "y": 7
+            },
+            {
+              "x": 13,
+              "y": 7
+            },
+            {
+              "x": 14,
+              "y": 7
+            },
+            {
+              "x": 16,
+              "y": 7
+            },
+            {
+              "x": 17,
+              "y": 7
+            },
+            {
+              "x": 18,
+              "y": 7
+            },
+            {
+              "x": 19,
+              "y": 7
+            },
+            {
+              "x": 4,
+              "y": 8
+            },
+            {
+              "x": 11,
+              "y": 8
+            },
+            {
+              "x": 2,
+              "y": 9
+            },
+            {
+              "x": 5,
+              "y": 9
+            },
+            {
+              "x": 18,
+              "y": 9
+            },
+            {
+              "x": 4,
+              "y": 10
+            },
+            {
+              "x": 6,
+              "y": 10
+            },
+            {
+              "x": 8,
+              "y": 10
+            },
+            {
+              "x": 11,
+              "y": 10
+            },
+            {
+              "x": 15,
+              "y": 10
+            },
+            {
+              "x": 4,
+              "y": 11
+            },
+            {
+              "x": 11,
+              "y": 11
+            },
+            {
+              "x": 16,
+              "y": 11
+            }
+          ]
+        },
+        "locations": [
+          {
+            "location_id": "loc_room_xiaoqing",
+            "name": "朔夜的房間",
+            "bounds": {
+              "x": 0,
+              "y": 0,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall"
+            ]
+          },
+          {
+            "location_id": "loc_room_azhe",
+            "name": "灰鷺的房間",
+            "bounds": {
+              "x": 5,
+              "y": 0,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall"
+            ]
+          },
+          {
+            "location_id": "loc_room_wenwen",
+            "name": "澄明的房間",
+            "bounds": {
+              "x": 10,
+              "y": 0,
+              "w": 5,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall"
+            ]
+          },
+          {
+            "location_id": "loc_bathroom",
+            "name": "浴室",
+            "bounds": {
+              "x": 16,
+              "y": 0,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall"
+            ]
+          },
+          {
+            "location_id": "loc_hall",
+            "name": "走廊",
+            "bounds": {
+              "x": 0,
+              "y": 5,
+              "w": 20,
+              "h": 2
+            },
+            "connects_to": [
+              "loc_room_xiaoqing",
+              "loc_room_azhe",
+              "loc_room_wenwen",
+              "loc_bathroom",
+              "loc_genkan",
+              "loc_kitchen",
+              "loc_living"
+            ]
+          },
+          {
+            "location_id": "loc_genkan",
+            "name": "玄關",
+            "bounds": {
+              "x": 0,
+              "y": 8,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall",
+              "loc_kitchen"
+            ]
+          },
+          {
+            "location_id": "loc_kitchen",
+            "name": "廚房",
+            "bounds": {
+              "x": 5,
+              "y": 8,
+              "w": 6,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall",
+              "loc_genkan",
+              "loc_living"
+            ]
+          },
+          {
+            "location_id": "loc_living",
+            "name": "客廳",
+            "bounds": {
+              "x": 12,
+              "y": 8,
+              "w": 8,
+              "h": 4
+            },
+            "connects_to": [
+              "loc_hall",
+              "loc_kitchen"
+            ]
+          }
+        ],
+        "objects": [
+          {
+            "object_id": "obj_bed_xiaoqing",
+            "name": "朔夜的床",
+            "location_id": "loc_room_xiaoqing",
+            "tile": {
+              "x": 1,
+              "y": 1
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_sleep_xiaoqing",
+                "label": "睡一下",
+                "duration_ticks": 120,
+                "capacity": 1,
+                "effects": {
+                  "energy": -35
+                },
+                "interruptible": false,
+                "animation_key": "sleep"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_desk_xiaoqing",
+            "name": "朔夜的書桌",
+            "location_id": "loc_room_xiaoqing",
+            "tile": {
+              "x": 2,
+              "y": 2
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_work_xiaoqing",
+                "label": "畫稿",
+                "duration_ticks": 45,
+                "capacity": 1,
+                "effects": {
+                  "energy": 6,
+                  "fun": -12
+                },
+                "interruptible": true,
+                "animation_key": "work_desk"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_bed_azhe",
+            "name": "灰鷺的床",
+            "location_id": "loc_room_azhe",
+            "tile": {
+              "x": 6,
+              "y": 1
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_sleep_azhe",
+                "label": "睡一下",
+                "duration_ticks": 120,
+                "capacity": 1,
+                "effects": {
+                  "energy": -35
+                },
+                "interruptible": false,
+                "animation_key": "sleep"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_desk_azhe",
+            "name": "灰鷺的書桌",
+            "location_id": "loc_room_azhe",
+            "tile": {
+              "x": 7,
+              "y": 2
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_work_azhe",
+                "label": "寫程式",
+                "duration_ticks": 45,
+                "capacity": 1,
+                "effects": {
+                  "energy": 6,
+                  "fun": -12
+                },
+                "interruptible": true,
+                "animation_key": "work_desk"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_bed_wenwen",
+            "name": "澄明的床",
+            "location_id": "loc_room_wenwen",
+            "tile": {
+              "x": 11,
+              "y": 1
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_sleep_wenwen",
+                "label": "睡一下",
+                "duration_ticks": 120,
+                "capacity": 1,
+                "effects": {
+                  "energy": -35
+                },
+                "interruptible": false,
+                "animation_key": "sleep"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_desk_wenwen",
+            "name": "澄明的書桌",
+            "location_id": "loc_room_wenwen",
+            "tile": {
+              "x": 13,
+              "y": 2
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_work_wenwen",
+                "label": "讀論文",
+                "duration_ticks": 45,
+                "capacity": 1,
+                "effects": {
+                  "energy": 6,
+                  "fun": -12
+                },
+                "interruptible": true,
+                "animation_key": "work_desk"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_bath_sink",
+            "name": "洗手台",
+            "location_id": "loc_bathroom",
+            "tile": {
+              "x": 17,
+              "y": 1
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_wash",
+                "label": "梳洗",
+                "duration_ticks": 8,
+                "capacity": 1,
+                "effects": {
+                  "energy": -4
+                },
+                "interruptible": true,
+                "animation_key": "wash"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_entry_bench",
+            "name": "穿鞋椅",
+            "location_id": "loc_genkan",
+            "tile": {
+              "x": 2,
+              "y": 9
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_sit_entry",
+                "label": "坐著換鞋",
+                "duration_ticks": 10,
+                "capacity": 2,
+                "effects": {
+                  "energy": -3,
+                  "social": -3
+                },
+                "interruptible": true,
+                "animation_key": "sit"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_fridge",
+            "name": "冰箱",
+            "location_id": "loc_kitchen",
+            "tile": {
+              "x": 5,
+              "y": 9
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_get_snack",
+                "label": "拿點心",
+                "duration_ticks": 2,
+                "capacity": 1,
+                "effects": {
+                  "hunger": -15
+                },
+                "interruptible": true,
+                "animation_key": "open_fridge"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_stove",
+            "name": "瓦斯爐",
+            "location_id": "loc_kitchen",
+            "tile": {
+              "x": 6,
+              "y": 10
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_cook",
+                "label": "煮東西",
+                "duration_ticks": 15,
+                "capacity": 1,
+                "effects": {
+                  "hunger": -40,
+                  "fun": -5
+                },
+                "interruptible": true,
+                "animation_key": "cook"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_dining_table",
+            "name": "餐桌",
+            "location_id": "loc_kitchen",
+            "tile": {
+              "x": 8,
+              "y": 10
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_share_table",
+                "label": "一起吃東西",
+                "duration_ticks": 20,
+                "capacity": 4,
+                "effects": {
+                  "hunger": -20,
+                  "social": -12
+                },
+                "interruptible": true,
+                "animation_key": "sit"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_sofa",
+            "name": "沙發",
+            "location_id": "loc_living",
+            "tile": {
+              "x": 15,
+              "y": 10
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_sit",
+                "label": "坐著休息",
+                "duration_ticks": 20,
+                "capacity": 3,
+                "effects": {
+                  "energy": -10
+                },
+                "interruptible": true,
+                "animation_key": "sit"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_tv",
+            "name": "電視",
+            "location_id": "loc_living",
+            "tile": {
+              "x": 16,
+              "y": 11
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_watch_tv",
+                "label": "看電視",
+                "duration_ticks": 30,
+                "capacity": 3,
+                "effects": {
+                  "fun": -30
+                },
+                "interruptible": true,
+                "animation_key": "watch_screen"
+              }
+            ]
+          },
+          {
+            "object_id": "obj_rain_window",
+            "name": "落地雨窗",
+            "location_id": "loc_living",
+            "tile": {
+              "x": 18,
+              "y": 9
+            },
+            "affordances": [
+              {
+                "affordance_id": "aff_watch_rain",
+                "label": "靠窗看雨",
+                "duration_ticks": 12,
+                "capacity": 2,
+                "effects": {
+                  "social": -4,
+                  "fun": -8
+                },
+                "interruptible": true,
+                "animation_key": "idle"
+              }
+            ]
+          }
+        ]
+      },
+      "items": [
+        {
+          "item_id": "itm_pudding",
+          "name": "布丁",
+          "tags": [
+            "food",
+            "sweet"
+          ],
+          "consumable": true,
+          "consume_effects": {
+            "hunger": -10,
+            "fun": -10
+          }
+        },
+        {
+          "item_id": "itm_umbrella",
+          "name": "雨傘",
+          "tags": [
+            "tool"
+          ],
+          "consumable": false
+        }
+      ],
+      "time": {
+        "start_tick": 1080,
+        "ticks_per_tile": 0.5
+      },
+      "opening_situation": "【預設，待作者改寫】霧夜，港口封了，三個人都沒出門。冰箱裡有一個沒寫名字的布丁。",
+      "initial_relationships": [
+        {
+          "from_id": "chr_oc_e54115d95875",
+          "to_id": "chr_oc_288019ebb427",
+          "affinity": 40,
+          "trust": 60,
+          "familiarity": 70,
+          "labels": [
+            "roommate",
+            "acquaintance"
+          ],
+          "last_change_event_ids": []
+        },
+        {
+          "from_id": "chr_oc_288019ebb427",
+          "to_id": "chr_oc_e54115d95875",
+          "affinity": 40,
+          "trust": 60,
+          "familiarity": 70,
+          "labels": [
+            "roommate",
+            "acquaintance"
+          ],
+          "last_change_event_ids": []
+        },
+        {
+          "from_id": "chr_oc_e54115d95875",
+          "to_id": "chr_oc_aee0c11c745f",
+          "affinity": 0,
+          "trust": 30,
+          "familiarity": 50,
+          "labels": [
+            "roommate",
+            "acquaintance"
+          ],
+          "last_change_event_ids": []
+        },
+        {
+          "from_id": "chr_oc_aee0c11c745f",
+          "to_id": "chr_oc_e54115d95875",
+          "affinity": 0,
+          "trust": 30,
+          "familiarity": 50,
+          "labels": [
+            "roommate",
+            "acquaintance"
+          ],
+          "last_change_event_ids": []
+        },
+        {
+          "from_id": "chr_oc_288019ebb427",
+          "to_id": "chr_oc_aee0c11c745f",
+          "affinity": 10,
+          "trust": 20,
+          "familiarity": 20,
+          "labels": [
+            "roommate"
+          ],
+          "last_change_event_ids": []
+        },
+        {
+          "from_id": "chr_oc_aee0c11c745f",
+          "to_id": "chr_oc_288019ebb427",
+          "affinity": 10,
+          "trust": 20,
+          "familiarity": 20,
+          "labels": [
+            "roommate"
+          ],
+          "last_change_event_ids": []
+        }
+      ],
+      "event_deck": [
+        {
+          "template_id": "env_power_flicker",
+          "label": "停電幾分鐘",
+          "weight": 10,
+          "cooldown_ticks": 1440,
+          "sets_flag": "power_off"
+        },
+        {
+          "template_id": "env_package_arrives",
+          "label": "管理員通知有包裹",
+          "weight": 20,
+          "cooldown_ticks": 720,
+          "location_id": "loc_genkan"
+        }
+      ]
+    },
+    "profiles": [
+      {
+        "schema_version": "cog.v1",
+        "profile_version": 1,
+        "locked": true,
+        "character_id": "chr_oc_e54115d95875",
+        "name": "朔夜",
+        "summary": "燃憶公會資歷最淺的點燈人，把怕忘的事寫在袖口。燃憶公會的見習點燈人，十九歲。灰藍色短髮，左手袖口內側寫滿了小字。",
+        "traits": [
+          "話不多",
+          "記性一年比一年差",
+          "答應過的事一定做到"
+        ],
+        "speech_style": "",
+        "backstory_facts": [
+          {
+            "fact_id": "fact_oc_c01_1",
+            "text": "在海邊的鹽灘長大，十二歲那年被師父帶回鐘樓，一直以為自己是獨子。"
+          },
+          {
+            "fact_id": "fact_oc_c01_2",
+            "text": "能力：燃憶術，點燃自己的一段記憶，換來一夜不滅的燈。"
+          },
+          {
+            "fact_id": "fact_oc_c01_3",
+            "text": "關於灰鷺：師徒，每天清晨一起爬三百級台階去點燈。"
+          },
+          {
+            "fact_id": "fact_oc_c01_4",
+            "text": "關於澄明：舊識，常在港務廳的櫃檯前為了燈油帳吵架。"
+          }
+        ],
+        "long_term_goals": [
+          {
+            "goal_id": "goal_oc_c01_1",
+            "text": "找回被燒掉的那個名字，就算要再燒掉十年的記憶。",
+            "priority": 1
+          }
+        ],
+        "hard_limits": [],
+        "secrets": [],
+        "likes": [
+          "熱湯",
+          "沒有霧的早晨"
+        ],
+        "dislikes": [
+          "別人問他小時候的事"
+        ],
+        "sprite_key": "oc_placeholder_v1"
+      },
+      {
+        "schema_version": "cog.v1",
+        "profile_version": 1,
+        "locked": true,
+        "character_id": "chr_oc_288019ebb427",
+        "name": "灰鷺",
+        "summary": "鐘樓頂層的老點燈人，早就記不得自己的本名。燃憶公會的老點燈人，看守最後一桶燈油，看起來五十多歲。灰白的髮髻，指尖被燈芯燙出一層厚繭。",
+        "traits": [
+          "嘴上嫌麻煩",
+          "天一冷就會多煮一鍋湯"
+        ],
+        "speech_style": "",
+        "backstory_facts": [
+          {
+            "fact_id": "fact_oc_c02_1",
+            "text": "她把本名燒給了大退潮那一夜的燈，換來整座港口的光。"
+          },
+          {
+            "fact_id": "fact_oc_c02_2",
+            "text": "能力：一口氣點亮整條街的燈。"
+          },
+          {
+            "fact_id": "fact_oc_c02_3",
+            "text": "關於朔夜：師徒，每天清晨一起爬三百級台階去點燈。"
+          }
+        ],
+        "long_term_goals": [],
+        "hard_limits": [],
+        "secrets": [
+          {
+            "fact_id": "sec_oc_c02_1",
+            "text": "鐘樓那場火，是你親手點的。"
+          }
+        ],
+        "likes": [],
+        "dislikes": [],
+        "sprite_key": "oc_placeholder_v1"
+      },
+      {
+        "schema_version": "cog.v1",
+        "profile_version": 1,
+        "locked": true,
+        "character_id": "chr_oc_aee0c11c745f",
+        "name": "澄明",
+        "summary": "港務廳的稽查員，不信神，只信帳本。港務廳稽查員，二十四歲。",
+        "traits": [
+          "一絲不苟",
+          "連請客的帳都要算到最後一枚銅板"
+        ],
+        "speech_style": "",
+        "backstory_facts": [
+          {
+            "fact_id": "fact_oc_c03_1",
+            "text": "關於朔夜：舊識，常在港務廳的櫃檯前為了燈油帳吵架。"
+          }
+        ],
+        "long_term_goals": [],
+        "hard_limits": [],
+        "secrets": [
+          {
+            "fact_id": "sec_oc_c03_1",
+            "text": "你私下替公會記了一本「誰燒掉了什麼」的帳。"
+          }
+        ],
+        "likes": [],
+        "dislikes": [],
+        "sprite_key": "oc_placeholder_v1"
+      }
+    ],
+    "seed": "oc-m9-example-1"
+  }
+}
