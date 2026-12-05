@@ -16,7 +16,7 @@
 ## 已定的決定
 
 - **不用官方 SDK。** 規格第 8.1 節：自寫 `fetch` 轉接器，錯誤一律重新建構，只留白名單欄位（`category`、`status`、`retryAfterMs`、`providerRequestId`），不保留原始例外物件。`AnthropicProvider` 本來就接受注入的 `client`，所以新增一個 `fetch` 版的 `AnthropicMessagesClient`，把預設 client 換成它，並從 `packages/provider-anthropic` 移除 `@anthropic-ai/sdk`。`tools/eval-batch` 是開發者在 Node 跑的工具，可以保留 SDK，但相依要放在它自己的 `package.json`。請求格式參考 `tools/p0-probe/src/adapter.ts`（標頭 `anthropic-version`、`anthropic-dangerous-direct-browser-access: true`）。
-- **逾時**：例行決策 8 秒、關鍵時刻 20 秒（P0 實測思考關閉中位數 2.2 秒、思考開啟 4.2 秒）。規格第 5.7、9 節同步改寫。
+- **逾時**：例行決策 8 秒、關鍵時刻 20 秒（P0 實測思考關閉中位數 2.2 秒、思考開啟 4.2 秒）。**逾時不重試**：第一次逾時就放棄這個決策（`/abandon`，原因 `timeout`），改由引擎的規則備援行動；中止請求不保證供應商停止計算，重試可能重複付費，也會讓角色空站。格式、規則、過期失敗仍沿用 3 次上限。逾時計入連續逾時暫停（第 12 節第 9 項）。規格第 5.7、9 節同步改寫。（2026-12-05 顧問輪，三方同意）
 - 例行用 `claude-haiku-5-5` 思考關閉；關鍵時刻同模型、思考開啟。不預設 Sonnet。
 
 ## 範圍
@@ -24,7 +24,7 @@
 **要做：**
 
 1. **錯誤分類**（`packages/provider-anthropic` 與 `apps/web/src/provider.ts` 兩邊的 `ProviderResult` 一起擴充）：新增 `{ kind: "provider_error", category, status, retryAfterMs, latencyMs }`，`category` 是 `auth`（401、403）、`quota`（402、400 的花費上限錯誤、不帶 `retry-after` 的花費上限 429）、`rate_limited`（429 帶或不帶 `retry-after`）、`overloaded`（529、5xx）、`network`（`fetch` 拋錯）。現在這些全被當成 `bad_output`，會白白進入格式修復。
-2. **排程器照第 9 節處理**：`auth`、`quota` 立即停止，之後不再發出任何供應商請求，直到玩家在畫面上手動解除；`rate_limited` 照 `retry-after` 等（沒有就 5 秒起跳加倍），單次等超過 60 秒或連續 3 次限流超過 60 秒就暫停；`network` 依第 9 節退避；拒答 10 分鐘內 3 次就暫停；熔斷（最近 20 個決策規則備援超過 30%）暫停並顯示原因。這些都不算 `max_model_calls` 的嘗試次數，除非第 9 節表格說算。
+2. **排程器照第 9 節處理**：`auth`、`quota` 立即停止，之後不再發出任何供應商請求，直到玩家在畫面上手動解除；`rate_limited` 照 `retry-after` 等（沒有就 5 秒起跳加倍），單次等超過 60 秒或連續 3 次限流超過 60 秒就暫停；`network` 依第 9 節退避；逾時不重試，直接 `/abandon`（原因 `timeout`）並交給規則備援，計入連續逾時暫停；拒答 10 分鐘內 3 次就暫停；熔斷（最近 20 個決策規則備援超過 30%）暫停並顯示原因。這些都不算 `max_model_calls` 的嘗試次數，除非第 9 節表格說算。
 3. **預算守門**（第 10.3 節）：前端一個 `BudgetGuard`，在每次供應商請求**之前**檢查：單局呼叫次數、token 總數、美元三個上限任一到了就硬停；到 80% 顯示提示。每局每分鐘 6 次、兩次呼叫最短 0.5 秒、同時 2 個（已有）。**速率限制只套用在真模型供應商**（供應商物件宣告自己的限制即可），模擬供應商照舊不限速，驗收 1 才跑得動。用量數字送後端 `/usage`（端點已存在，只收數字）。
 4. **設定面板**：供應商選「模擬」或「Claude」。選 Claude 時顯示金鑰輸入框（`type="password"`、`autocomplete="off"`）、預算三個欄位（預設：200 次、2,000,000 token、US$0.50）、目前用量與快取命中率、停止原因與「解除停止」按鈕、一行提示「建議建立本遊戲專用、有花費上限的金鑰」。金鑰放在 `KeyVault`（第 8.1 節：閉包、不寫任何儲存、`toJSON()` 與 `toString()` 回 `"[redacted]"`）。介面文字繁體中文。
 5. **驗收 2（金鑰探針）**：照第 12 節第 2 項。模擬供應商加一個「探針」模式，只接受 `sk-ant-CANARY-<隨機>` 金鑰；Playwright 跑一局後，搜尋後端紀錄、SQLite 檔案位元組、匯出的存檔、瀏覽器 Web Storage／IndexedDB／cookie、所有送往遊戲後端的請求標頭與本文，探針必須 0 筆；正控照寫。
