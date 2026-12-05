@@ -10,7 +10,7 @@
 |---|---|---|
 | 1　框架與瀏覽器探測 | P0 本機部分 | 如願已在 localhost 用 Haiku 5.5 測兩組、各 5 次。關思考、低 effort 的完整回應中位數 2.15 秒，依探測當時牌價估 US$0.00041／次。正式 HTTPS 與真實 429 留到階段 7。[docs/p0/results.md〈結果〉、〈對規格假設的結論〉](../p0/results.md#L5) |
 | 2　無金鑰的完整循環 | P1，含 P4 的基本存讀與回放 | `a165917` 已交付三人範例的決策、裁決、播放、存讀與回放。M7 在新候選重驗 §12 的 1、3、4、5、6、8。[步驟 2 交接](./_prompts/factsheet.md#L19) · [docs/p1/brief.md〈目標〉](../p1/brief.md#L5) |
-| 3　真模型與第一個可玩原型 | P2，加上地圖與行為修訂 | `87c5eda` 是如願的試玩基線。201 項測試是該版交接紀錄。預算欄位重疊已修，地圖單調、看久累眼是這次改版的起因。本工作樹的內建地圖仍標 `apt3.1`。apt4.0 各次實作的最新進度、候選版測試結果與如願的驗收結論均為**未查證**。[試玩交接](./_prompts/factsheet.md#L21) · [packages/engine/src/sample.ts](../../packages/engine/src/sample.ts#L6) · [docs/p2/map-brief.md〈背景〉](../p2/map-brief.md#L5) |
+| 3　真模型與第一個可玩原型 | P2，加上地圖與行為修訂 | `87c5eda` 是如願的試玩基線。201 項測試是該版交接紀錄。預算欄位重疊已修，地圖單調、看久累眼是這次改版的起因。內建地圖已在開發分支 `703ed01` 換成 `apt4.0`。apt4.0 其餘各次實作的最新進度、候選版測試結果與如願的驗收結論均為**未查證**。[試玩交接](./_prompts/factsheet.md#L21) · [packages/engine/src/sample.ts](../../packages/engine/src/sample.ts#L6) · [docs/p2/map-brief.md〈背景〉](../p2/map-brief.md#L5) |
 | 4　OC Studio 格式草案 | 四步計畫新增的交付 | M8 接受後，M9 對照角色卡與世界欄位，交付可驗證的開局範例。[產品計畫〈OC Studio 匯入準備〉](./01-project-plan.md) · [規格 §5.3、§5.14、§11](../character-observation-game-spec.md#L661) |
 | 5–7　故事與長局、角色盲評、公開前驗證 | 依序為 P3／P4、P5、P6 | #7、#10 與長局、正式環境的擴驗列在 M9 後的驗收歸屬表。[產品計畫〈階段與放行條件〉](./01-project-plan.md) · [規格 §11–12](../character-observation-game-spec.md#L665) |
 

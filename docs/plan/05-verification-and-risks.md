@@ -25,7 +25,7 @@
 
 ## M2–M7 的地圖與辨識驗收
 
-「雨夜劇場 × 公寓手記」沿用三人公寓。apt4.0 候選是 20×12、八區、14 物件，有牆、門、四時段和晴雨。這條工單只改內容與前端。這份工作樹的內建內容為 apt3.1。用實際候選的 `scene_id + content_version`、初態及顯示序號留證，M6 行為規則另記 `ruleset_version`。[UX 共識 §2](../ux/decisions/consensus.md#L9) · [內建世界](../../packages/engine/src/sample.ts#L6) · [地圖工單](../p2/map-brief.md#L9) · [路線圖 M2–M7](04-roadmap-milestones.md)
+「雨夜劇場 × 公寓手記」沿用三人公寓。apt4.0 候選是 20×12、八區、14 物件，有牆、門、四時段和晴雨。這條工單只改內容與前端。開發分支自 `703ed01` 起內建內容為 apt4.0。用實際候選的 `scene_id + content_version`、初態及顯示序號留證，M6 行為規則另記 `ruleset_version`。[UX 共識 §2](../ux/decisions/consensus.md#L9) · [內建世界](../../packages/engine/src/sample.ts#L6) · [地圖工單](../p2/map-brief.md#L9) · [路線圖 M2–M7](04-roadmap-milestones.md)
 
 | 里程碑與負責人 | 通過條件 |
 |---|---|

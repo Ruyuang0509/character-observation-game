@@ -2,7 +2,7 @@
 
 # AI 角色觀察屋技術規格 v0.2 修訂清單
 
-**首個可玩原型在 M8 由如願簽收，M9 才交 OC Studio 匯入格式草案。** `a165917` 已交付模擬循環，`87c5eda` 是如願正在試玩的真模型基線。201 項測試是該版的交接紀錄，本輪只核讀程式、測試與資料。預算欄位重疊已修，此工作樹的內建公寓仍是 `apt3.1`。apt4.0 的實裝進度、如願完整 30 分鐘試玩與簽收結果均**未查證**。[產品階段 1–4](01-project-plan.md#L17)、[路線圖〈起點與階段對照〉](04-roadmap-milestones.md#L7)、[試玩版交接](./_prompts/factsheet.md#L17)、[packages/engine/src/sample.ts](../../packages/engine/src/sample.ts#L6)、[docs/p2/map-brief.md](../p2/map-brief.md#L5)。
+**首個可玩原型在 M8 由如願簽收，M9 才交 OC Studio 匯入格式草案。** `a165917` 已交付模擬循環，`87c5eda` 是如願正在試玩的真模型基線。201 項測試是該版的交接紀錄，本輪只核讀程式、測試與資料。預算欄位重疊已修，內建公寓已在開發分支 `703ed01` 換成 `apt4.0`。apt4.0 其餘各關的實裝進度、如願完整 30 分鐘試玩與簽收結果均**未查證**。[產品階段 1–4](01-project-plan.md#L17)、[路線圖〈起點與階段對照〉](04-roadmap-milestones.md#L7)、[試玩版交接](./_prompts/factsheet.md#L17)、[packages/engine/src/sample.ts](../../packages/engine/src/sample.ts#L6)、[docs/p2/map-brief.md](../p2/map-brief.md#L5)。
 
 下列 § 編號對應 [docs/character-observation-game-spec.md](../character-observation-game-spec.md)。「現況」描述本工作樹，「v0.2」是替換條文。「推論」標明工程建議或試算。新規則已定案，M6 實作、M7 驗證。地圖內容版 `apt4.0`、行為版 `ruleset_version` 及交換格式 `cog.v1` 各自管理。[閒置共識 §§1–4](inputs/idle-trigger-consensus.md#L9)、[本輪裁決與分工](./_prompts/round2.md#L7)、[存檔版本契約](../contracts/cog-contracts.v1.schema.json#L888)、[地圖工作範圍](../p2/map-brief.md#L5)。
 
