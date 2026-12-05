@@ -1,4 +1,4 @@
-import type { CommittedEvent, WorldConfig } from "@cog/contracts";
+import type { CommittedEvent, Position, WorldConfig } from "@cog/contracts";
 
 import bundledSceneArt from "./scene-art.v1.json" with { type: "json" };
 import type { DisplayProjection } from "./player.js";
@@ -231,10 +231,13 @@ const FACING_VALUES = [
   "north", "east", "south", "west",
   "north_west", "north_east", "south_west", "south_east",
 ] as const;
-const LAYER_ORDER = [
+export const SCENE_LAYER_ORDER = [
   "floor", "wall_shadow", "furniture", "decor", "life_traces",
   "lamp_pools_dim_overlay", "characters", "focus_marker", "dom_bubbles",
 ] as const satisfies readonly SceneLayer[];
+export const STATIC_CACHE_LAYERS = SCENE_LAYER_ORDER.slice(0, 4);
+export const STATIC_CACHE_TEXTURE_COUNT = 1;
+const LAYER_ORDER = SCENE_LAYER_ORDER;
 const BANDS = ["day", "dusk", "night", "late_night"] as const;
 const WEATHER_GROUPS = ["clear", "rain"] as const;
 const PALETTE_VALUES = {
@@ -1420,7 +1423,11 @@ export function countCompletedAffordance(
   return count;
 }
 
-function timeBandAt(art: SceneArtV1, simTick: number): string {
+export type SceneTimeBand = SceneArtV1["lighting"]["time_bands"][number]["band"];
+export type SceneWeatherGroup = SceneArtV1["lighting"]["states"][number]["weather"];
+export type SceneLightingState = SceneArtV1["lighting"]["states"][number];
+
+export function sceneTimeBandAt(art: SceneArtV1, simTick: number): SceneTimeBand {
   const minute = ((simTick % 1440) + 1440) % 1440;
   const band = art.lighting.time_bands.find((entry) =>
     entry.start_minute < entry.end_minute
@@ -1430,6 +1437,190 @@ function timeBandAt(art: SceneArtV1, simTick: number): string {
     throw new Error("生活痕跡無法解析 sim_tick=" + simTick + " 的時段");
   }
   return band.band;
+}
+
+export function sceneWeatherGroup(weather: string): SceneWeatherGroup {
+  return weather === "rain" || weather === "storm" ? "rain" : "clear";
+}
+
+/** Resolve the exact, data-authored entry in the four-times-of-day by weather matrix. */
+export function resolveSceneLighting(
+  art: SceneArtV1,
+  simTick: number,
+  weather: string,
+): SceneLightingState {
+  const band = sceneTimeBandAt(art, simTick);
+  const weatherGroup = sceneWeatherGroup(weather);
+  const state = art.lighting.states.find((entry) =>
+    entry.band === band && entry.weather === weatherGroup);
+  if (state === undefined) {
+    throw new Error(`場景燈光缺少 ${band} × ${weatherGroup} 狀態`);
+  }
+  return state;
+}
+
+export interface SceneFocusTarget {
+  readonly locationId: string;
+  readonly actorId?: string;
+  readonly eventId?: string;
+}
+
+export interface SceneFocusDecision {
+  readonly target: SceneFocusTarget | undefined;
+  readonly changed: boolean;
+}
+
+function sameSceneFocus(
+  left: SceneFocusTarget | undefined,
+  right: SceneFocusTarget | undefined,
+): boolean {
+  return left?.locationId === right?.locationId
+    && left?.actorId === right?.actorId
+    && left?.eventId === right?.eventId;
+}
+
+export class SceneFocusController {
+  private current: SceneFocusTarget | undefined;
+  private lastChangeAt = Number.NEGATIVE_INFINITY;
+
+  public constructor(private readonly minimumChangeIntervalMs: number) {}
+
+  public update(candidate: SceneFocusTarget | undefined, now = Date.now()): SceneFocusDecision {
+    if (candidate === undefined) return { target: this.current, changed: false };
+    if (this.current === undefined) {
+      this.current = candidate;
+      this.lastChangeAt = now;
+      return { target: this.current, changed: true };
+    }
+    if (candidate.locationId === this.current.locationId) {
+      const changed = !sameSceneFocus(this.current, candidate);
+      this.current = candidate;
+      return { target: this.current, changed };
+    }
+    if (now - this.lastChangeAt < this.minimumChangeIntervalMs) {
+      return { target: this.current, changed: false };
+    }
+    this.current = candidate;
+    this.lastChangeAt = now;
+    return { target: this.current, changed: true };
+  }
+}
+
+export function sceneLocationAt(
+  worldConfig: WorldConfig,
+  position: Position,
+): WorldConfig["scene"]["locations"][number] | undefined {
+  return locationAt(worldConfig, position);
+}
+
+export function deriveSceneFocusTarget(
+  worldConfig: WorldConfig,
+  projection: DisplayProjection,
+  event: CommittedEvent | undefined,
+): SceneFocusTarget | undefined {
+  if (event === undefined) return undefined;
+  const objectLocations = new Map(worldConfig.scene.objects.map((object) => [
+    object.object_id,
+    object.location_id,
+  ]));
+  const locationIds = new Set(worldConfig.scene.locations.map((location) => location.location_id));
+  const explicitIds = [
+    event.payload["object_id"],
+    event.payload["location_id"],
+    event.payload["target_id"],
+  ];
+  for (const rawId of explicitIds) {
+    if (typeof rawId !== "string") continue;
+    const objectLocation = objectLocations.get(rawId);
+    if (objectLocation !== undefined) {
+      return {
+        locationId: objectLocation,
+        ...(event.actor_id === null ? {} : { actorId: event.actor_id }),
+        eventId: event.event_id,
+      };
+    }
+    if (locationIds.has(rawId)) {
+      return {
+        locationId: rawId,
+        ...(event.actor_id === null ? {} : { actorId: event.actor_id }),
+        eventId: event.event_id,
+      };
+    }
+    const targetPosition = projection.renderedPositions[rawId];
+    const targetLocation = targetPosition === undefined
+      ? undefined
+      : sceneLocationAt(worldConfig, targetPosition);
+    if (targetLocation !== undefined) {
+      return {
+        locationId: targetLocation.location_id,
+        actorId: rawId,
+        eventId: event.event_id,
+      };
+    }
+  }
+  if (event.actor_id === null) return undefined;
+  const actorPosition = projection.renderedPositions[event.actor_id];
+  const actorLocation = actorPosition === undefined
+    ? undefined
+    : sceneLocationAt(worldConfig, actorPosition);
+  return actorLocation === undefined ? undefined : {
+    locationId: actorLocation.location_id,
+    actorId: event.actor_id,
+    eventId: event.event_id,
+  };
+}
+
+export function focusTransitionDurationMs(art: SceneArtV1, reducedMotion: boolean): number {
+  return reducedMotion
+    ? art.lighting.focus.reduced_motion_fade_ms
+    : art.lighting.focus.fade_ms;
+}
+
+export function nonFocusDimAlpha(art: SceneArtV1): number {
+  return 1 - art.lighting.focus.non_focus_luminance;
+}
+
+export function characterTileOffsets(
+  positions: Readonly<Record<string, Position>>,
+): Readonly<Record<string, number>> {
+  const groups = new Map<string, string[]>();
+  for (const [id, position] of Object.entries(positions)) {
+    const key = String(position.x) + "," + String(position.y);
+    const group = groups.get(key) ?? [];
+    group.push(id);
+    groups.set(key, group);
+  }
+  const offsets: Record<string, number> = {};
+  for (const ids of groups.values()) {
+    ids.sort((left, right) => left.localeCompare(right));
+    if (ids.length === 1) {
+      const only = ids[0];
+      if (only !== undefined) offsets[only] = 0;
+      continue;
+    }
+    const spacing = Math.min(10, 14 / (ids.length - 1));
+    ids.forEach((id, index) => {
+      offsets[id] = (index - (ids.length - 1) / 2) * spacing;
+    });
+  }
+  return offsets;
+}
+
+export function sceneBubblePosition(
+  art: SceneArtV1,
+  position: Position,
+): { readonly leftPercent: number; readonly topPercent: number; readonly below: boolean } {
+  const tile = art.grid.tile_size_reference_px;
+  const margin = art.grid.outer_wall_margin_px;
+  const width = art.grid.width * tile + margin * 2;
+  const height = art.grid.height * tile + margin * 2;
+  const left = ((margin + (position.x + 0.5) * tile) / width) * 100;
+  const top = ((margin + (position.y + 0.5) * tile) / height) * 100;
+  return {
+    leftPercent: Math.max(12, Math.min(88, left)),
+    topPercent: Math.max(10, Math.min(92, top)),
+    below: position.y < 2,
+  };
 }
 
 function itemHolderState(trace: SceneTrace, projection: DisplayProjection): string {
@@ -1460,7 +1651,7 @@ function traceStateKey(
       ? "rain|storm"
       : "other";
   }
-  if (trace.source.kind === "sim_tick_band") return timeBandAt(art, projection.simTick);
+  if (trace.source.kind === "sim_tick_band") return sceneTimeBandAt(art, projection.simTick);
   return String(countCompletedAffordance(
     eventPrefix,
     trace.source.affordance_id,

@@ -611,12 +611,15 @@ export function App(): React.JSX.Element {
     }
     return result;
   }, [displayedEvents]);
-  const currentUtterance = useMemo(() => {
-    const event = displayedEvents.at(-1);
-    const text = event?.payload["text"];
-    return event?.type === "utterance" && event.actor_id !== null && typeof text === "string"
-      ? { actorId: event.actor_id, text }
-      : undefined;
+  const sceneUtterances = useMemo(() => {
+    const result: { eventId: string; actorId: string; text: string }[] = [];
+    for (const event of displayedEvents.slice(-2)) {
+      const text = event.payload["text"];
+      if (event.type === "utterance" && event.actor_id !== null && typeof text === "string") {
+        result.push({ eventId: event.event_id, actorId: event.actor_id, text });
+      }
+    }
+    return result.slice(-2);
   }, [displayedEvents]);
 
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
@@ -713,9 +716,13 @@ export function App(): React.JSX.Element {
             <ApartmentScene
               worldConfig={activeWorldConfig}
               profiles={profiles}
-              positions={renderedPositions}
+              projection={displaySnapshot}
+              eventPrefix={displayedEvents}
               paused={paused && !replaying}
-              {...(currentUtterance === undefined ? {} : { utterance: currentUtterance })}
+              utterances={sceneUtterances}
+              {...(displayedEvents.at(-1) === undefined
+                ? {}
+                : { focusEvent: displayedEvents.at(-1) as CommittedEvent })}
             />
           )}
         </section>
