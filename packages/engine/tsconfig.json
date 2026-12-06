@@ -5,7 +5,8 @@
     "types": [],
     "lib": [
       "ES2023"
-    ]
+    ],
+    "erasableSyntaxOnly": true
   },
   "include": [
     "src/**/*.ts",

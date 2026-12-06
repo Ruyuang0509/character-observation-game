@@ -5,7 +5,8 @@
     "types": [
       "node",
       "vitest/globals"
-    ]
+    ],
+    "erasableSyntaxOnly": true
   },
   "include": [
     "src/**/*.ts",

@@ -61,8 +61,8 @@ export interface InFlightAction {
   readonly rerouteAttempted?: boolean;
   /** Number of one-tick waits already spent trying to acquire a final tile. */
   readonly destinationWaitTicks?: number;
-  /** Most recent tile on which this actor was the only standing character. */
-  readonly lastExclusivePosition?: Position;
+  /** Most recent tile on which this actor was the only standing character. null means there never was one. */
+  readonly lastExclusivePosition?: Position | null;
 }
 
 export interface ItemRuntime {

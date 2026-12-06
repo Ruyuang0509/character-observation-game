@@ -24,12 +24,21 @@ import {
   type CreateRunRequest,
   type CreateRunResponse,
   type DecisionRequest,
+  type DramaticDecisionRecord,
   type ErrorCode,
   type ErrorResponse,
+  type ImportBody,
   type ModelOutput,
   type PendingDecision,
   type Position,
+  type ReplayStep,
+  type ReplayTrace,
   type ResolvedStart,
+  type ResumedLegacyEnvelope,
+  type RestoreWithEvidence,
+  type ResumeEvidence,
+  type ResumeStart,
+  type RestoreIssue,
   type SaveSnapshot,
   type UsageReport,
   type WorldConfig,
@@ -41,14 +50,18 @@ import {
   CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
+  ResumeEvidenceError,
   RunStartError,
   advance,
+  appendReplayDecisionRecord,
+  appendReplayStep,
   apply,
   applyFallback,
   canActorDecideNow,
   canonicalJson,
   createBuiltInSample,
   createEngineState,
+  createReplayTrace,
   deferBusyPendingDecisions,
   enqueuePendingDecision,
   entityVersion,
@@ -61,12 +74,16 @@ import {
   nextEventChainHash,
   planCompletePendingAllowed,
   readyPendingDecisions,
+  replayOpenLeases,
+  replayOrderHighWater,
+  resumeEvidenceFromState,
   resolveInitialStarts,
   resolvedStartsFromState,
   rebuildEntertainmentTolerance,
   replayPlanCompleteChains,
   sha256,
   stateHash,
+  stateFromSnapshotAndResumeEvidence,
   utf8Bytes,
   validateResolvedStarts,
   validateRunProfileReferences,
@@ -88,6 +105,7 @@ import {
   type RunVersions,
   type StoredDecision,
   type StoredRun,
+  type WriterEvidence,
 } from "./database.js";
 import { AppError, errorResponse, statusFor } from "./errors.js";
 
@@ -101,6 +119,8 @@ export interface ServerOptions {
   readonly leaseSeconds?: number;
   readonly decisionGraceTicks?: number;
   readonly maxModelCalls?: number;
+  /** Present only while the paid-dispatch capability is negotiated for newly issued leases. */
+  readonly semanticAttemptLimit?: number;
   readonly budgetLimits?: {
     readonly maxCalls?: number;
     readonly maxUsd?: number;
@@ -144,6 +164,7 @@ const DEFAULT_SEED = "5f2c9a7e13b40d68";
 const ENGINE_VERSION = "0.1.0";
 const PROMPT_TEMPLATE_VERSION = "pt_char_action.1";
 const LOG_TEMPLATE_VERSION = "lt_zh_tw.1";
+const PORTABLE_SAVE_LIMIT_BYTES = 1_048_576;
 const createRunResponseValidator = validatorFor<CreateRunResponse>("CreateRunResponse");
 const NANOS_PER_USD = 1_000_000_000;
 const DEFAULT_BUDGET_MAX_CALLS = 600;
@@ -491,7 +512,9 @@ function settlementResponse(
   };
 }
 
-function usesBuiltInInitializer(body: CreateRunBody): boolean {
+function usesBuiltInInitializer(
+  body: Pick<CreateRunBody, "world_config" | "profiles">,
+): boolean {
   const builtInIds = new Set(BUILT_IN_PROFILES.map((profile) => profile.character_id));
   const sceneTemplateVersion = body.world_config.scene_template_version ?? body.world_config.content_version;
   return body.world_config.world_id === BUILT_IN_WORLD_CONFIG.world_id &&
@@ -501,9 +524,14 @@ function usesBuiltInInitializer(body: CreateRunBody): boolean {
     body.profiles.every((profile) => builtInIds.has(profile.character_id));
 }
 
-function createLegacyInitialState(body: CreateRunBody, runId: string, seed: string): EngineState {
+function createLegacyInitialState(
+  body: CreateRunBody,
+  runId: string,
+  seed: string,
+  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+): EngineState {
   if (usesBuiltInInitializer(body)) {
-    const sample = createBuiltInSample(seed, CURRENT_RULESET_VERSION);
+    const sample = createBuiltInSample(seed, rulesetVersion);
     return withStateHash({
       ...sample,
       worldConfig: body.world_config,
@@ -545,7 +573,7 @@ function createLegacyInitialState(body: CreateRunBody, runId: string, seed: stri
       item.item_id,
       { kind: "location" as const, id: firstLocation.location_id },
     ])),
-    rulesetVersion: CURRENT_RULESET_VERSION,
+    rulesetVersion,
   });
 }
 
@@ -554,16 +582,21 @@ interface InitialRunState {
   readonly initialStarts: readonly ResolvedStart[];
 }
 
-function createInitialState(body: CreateRunBody, runId: string, seed: string): InitialRunState {
+function createInitialState(
+  body: CreateRunBody,
+  runId: string,
+  seed: string,
+  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+): InitialRunState {
   validateRunProfileReferences(body.world_config, body.profiles);
   if (body.starts === undefined) {
-    const state = createLegacyInitialState(body, runId, seed);
+    const state = createLegacyInitialState(body, runId, seed, rulesetVersion);
     return { state, initialStarts: resolvedStartsFromState(state.world.characters) };
   }
 
   const builtIn = usesBuiltInInitializer(body);
   const builtInState = builtIn
-    ? createLegacyInitialState(body, runId, seed)
+    ? createLegacyInitialState(body, runId, seed, rulesetVersion)
     : undefined;
   const resolved = builtInState === undefined
     ? resolveInitialStarts(body.world_config, body.profiles, body.starts)
@@ -621,7 +654,7 @@ function createInitialState(body: CreateRunBody, runId: string, seed: string): I
         item.item_id,
         { kind: "location" as const, id: firstLocation.location_id },
       ])),
-      rulesetVersion: CURRENT_RULESET_VERSION,
+      rulesetVersion,
     }),
     initialStarts: resolved,
   };
@@ -947,27 +980,26 @@ function validateSnapshotInitialStarts(snapshot: SaveSnapshot): void {
   try {
     validateResolvedStarts(snapshot.world_config, snapshot.profiles, snapshot.initial_starts ?? []);
   } catch (error) {
+    const ruleset = snapshot.versions.ruleset_version;
+    const trace = snapshot.replay_trace;
+    if (trace !== undefined && isRulesetVersion(ruleset)) {
+      try {
+        const legacy = createInitialState({
+          world_config: snapshot.world_config,
+          profiles: snapshot.profiles,
+          seed: snapshot.seed,
+        } as CreateRunBody, trace.origin_run_id, snapshot.seed, ruleset);
+        if (canonicalJson(legacy.initialStarts as unknown as CanonicalJsonValue) ===
+            canonicalJson((snapshot.initial_starts ?? []) as unknown as CanonicalJsonValue) &&
+            legacy.state.world.state_hash === trace.initial_state_hash) {
+          return;
+        }
+      } catch {
+        // Preserve the precise semantic validation error from the marked input.
+      }
+    }
     createRunFieldError(error);
   }
-}
-
-function rejectUnsupportedRestoreEvidence(snapshot: SaveSnapshot): void {
-  if (snapshot.resume_evidence === undefined &&
-      snapshot.replay_trace === undefined &&
-      snapshot.replay_segments === undefined &&
-      snapshot.decision_records === undefined) {
-    return;
-  }
-  throw new AppError("SCHEMA_INVALID", {
-    details: {
-      restore_issues: [{
-        code: "REPLAY_EVIDENCE_MISSING",
-        detail: "1.1 restore evidence not supported yet",
-      }],
-    },
-    retryable: false,
-    hint: "stop",
-  });
 }
 
 function unmarkedWorldConfig(worldConfig: WorldConfig): WorldConfig {
@@ -984,8 +1016,109 @@ function unmarkedWorldConfig(worldConfig: WorldConfig): WorldConfig {
   };
 }
 
+function writerTraces(evidence: WriterEvidence): readonly ReplayTrace[] {
+  return evidence.kind === "resumed"
+    ? evidence.replaySegments
+    : [evidence.replayTrace, ...evidence.replaySegments];
+}
+
+function replaceLastWriterTrace(evidence: WriterEvidence, trace: ReplayTrace): WriterEvidence {
+  if (evidence.kind === "resumed") {
+    if (evidence.replaySegments.length === 0) throw new Error("Resumed writer has no replay segment.");
+    return { ...evidence, replaySegments: [...evidence.replaySegments.slice(0, -1), trace] };
+  }
+  if (evidence.replaySegments.length === 0) return { ...evidence, replayTrace: trace };
+  return { ...evidence, replaySegments: [...evidence.replaySegments.slice(0, -1), trace] };
+}
+
+function appendWriterStep(
+  evidence: WriterEvidence,
+  step: ReplayStep,
+  before: EngineState,
+  after: EngineState,
+): WriterEvidence {
+  const trace = writerTraces(evidence).at(-1);
+  if (trace === undefined) throw new Error("Writer evidence has no replay segment.");
+  return replaceLastWriterTrace(evidence, appendReplayStep(trace, step, before, after));
+}
+
+function appendWriterDecisionRecord(
+  evidence: WriterEvidence,
+  record: DramaticDecisionRecord,
+): WriterEvidence {
+  const trace = writerTraces(evidence).at(-1);
+  if (trace === undefined) throw new Error("Writer evidence has no replay segment.");
+  return replaceLastWriterTrace(evidence, appendReplayDecisionRecord(trace, record));
+}
+
+function closeWriterLeases(evidence: WriterEvidence, state: EngineState): WriterEvidence {
+  let next = evidence;
+  const trace = writerTraces(next).at(-1);
+  if (trace === undefined) return next;
+  for (const lease of replayOpenLeases(trace)) {
+    next = appendWriterStep(next, {
+      op: "close_lease",
+      decision_id: lease.decisionId,
+      requeue: true,
+    }, state, state);
+  }
+  return next;
+}
+
+function writerEvidenceWithHighWater(
+  evidence: WriterEvidence,
+  orderHighWater: number,
+): WriterEvidence {
+  const trace = writerTraces(evidence).at(-1);
+  if (trace === undefined || trace.order_high_water >= orderHighWater) return evidence;
+  return replaceLastWriterTrace(evidence, { ...trace, order_high_water: orderHighWater });
+}
+
+function appendWriterSegment(
+  evidence: WriterEvidence,
+  state: EngineState,
+  orderHighWater: number,
+): WriterEvidence {
+  const trace = createReplayTrace(state, orderHighWater);
+  return { ...evidence, replaySegments: [...evidence.replaySegments, trace] };
+}
+
+function remapCommitResult(result: DramaticDecisionRecord["result"], runId: string): DramaticDecisionRecord["result"] {
+  return {
+    ...structuredClone(result),
+    run_id: runId,
+    events: result.events.map((event) => ({ ...event, run_id: runId })),
+  } as DramaticDecisionRecord["result"];
+}
+
+function remapDecisionRecord(record: DramaticDecisionRecord, runId: string): DramaticDecisionRecord {
+  return { ...structuredClone(record), result: remapCommitResult(record.result, runId) };
+}
+
+function traceForOutput(trace: ReplayTrace, runId: string): ReplayTrace {
+  return {
+    ...structuredClone(trace),
+    decision_records: (trace.decision_records ?? []).map((record) =>
+      remapDecisionRecord(record, runId)),
+  };
+}
+
+function outputDecisionRecords(evidence: WriterEvidence, runId: string): DramaticDecisionRecord[] {
+  return writerTraces(evidence)
+    .flatMap((trace) => trace.decision_records ?? [])
+    .map((record) => remapDecisionRecord(record, runId))
+    .sort((left, right) => left.order - right.order);
+}
+
 function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: string): SaveSnapshot {
   ensureSupportedRunVersions(run.versions);
+  const versioned = run.writerEvidence?.kind === "1.1";
+  const replayTrace = versioned
+    ? traceForOutput(run.writerEvidence.replayTrace, run.runId)
+    : undefined;
+  const replaySegments = versioned
+    ? run.writerEvidence.replaySegments.map((trace) => traceForOutput(trace, run.runId))
+    : [];
   const snapshot: SaveSnapshot = {
     schema_version: "cog.v1",
     save_id: saveId,
@@ -998,17 +1131,258 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
       content_version: run.versions.content_version,
       prompt_template_version: run.versions.prompt_template_version,
       log_template_version: run.versions.log_template_version,
+      ...(versioned
+        ? {
+            contract_revision: "1.1" as const,
+            scene_template_version: run.versions.scene_template_version,
+            profile_versions: run.versions.profile_versions,
+          }
+        : {}),
     },
     seed: run.seed,
-    world_config: unmarkedWorldConfig(run.state.worldConfig),
+    world_config: versioned
+      ? {
+          ...run.state.worldConfig,
+          scene_template_version: run.versions.scene_template_version,
+        }
+      : unmarkedWorldConfig(run.state.worldConfig),
     profiles: run.state.profiles as SaveSnapshot["profiles"],
     state: run.state.world,
     memories: run.state.memories,
     events: run.state.events,
     event_chain_head: run.state.eventChainHead,
+    ...(versioned
+      ? {
+          initial_starts: run.initialStarts as NonNullable<SaveSnapshot["initial_starts"]>,
+          resume_evidence: resumeEvidenceFromState(run.state),
+          decision_records: outputDecisionRecords(run.writerEvidence, run.runId),
+          replay_trace: replayTrace as ReplayTrace,
+          ...(replaySegments.length === 0 ? {} : { replay_segments: replaySegments }),
+        }
+      : {}),
   };
   if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
   return snapshot;
+}
+
+function usesHistoricalBuiltInOwnerInitializer(snapshot: SaveSnapshot): boolean {
+  if (snapshot.world_config.content_version !== "apt3.1") return false;
+  const profileIds = new Set(snapshot.profiles.map((profile) => profile.character_id));
+  const itemIds = new Set(snapshot.world_config.items.map((item) => item.item_id));
+  return snapshot.world_config.world_id === "wld_taipei_apartment" &&
+    snapshot.world_config.scene.scene_id === "scn_apartment" &&
+    profileIds.size === 3 &&
+    ["chr_xiaoqing", "chr_azhe", "chr_wenwen"].every((actorId) => profileIds.has(actorId)) &&
+    itemIds.size === 2 &&
+    ["itm_pudding", "itm_umbrella"].every((itemId) => itemIds.has(itemId));
+}
+
+function legacyItemOwners(snapshot: SaveSnapshot): ReadonlyMap<string, string | null> {
+  if (usesBuiltInInitializer({
+    world_config: snapshot.world_config,
+    profiles: snapshot.profiles,
+  }) || usesHistoricalBuiltInOwnerInitializer(snapshot)) {
+    const sample = createBuiltInSample(
+      snapshot.seed,
+      snapshot.versions.ruleset_version as RulesetVersion,
+    );
+    return new Map(Object.entries(sample.runtime.items)
+      .map(([itemId, item]) => [itemId, item.ownerId] as const));
+  }
+  // Every supported legacy generic initializer created the declared item table
+  // ownerless. Explicit null is proof from that pinned writer, not a holder guess.
+  return new Map(snapshot.world_config.items.map((item) => [item.item_id, null] as const));
+}
+
+function legacyFactTexts(snapshot: SaveSnapshot): {
+  readonly texts: Readonly<Record<string, string>>;
+  readonly issues: RestoreIssue[];
+} {
+  const texts: Record<string, string> = Object.fromEntries(snapshot.profiles.flatMap((profile) => [
+    ...profile.backstory_facts.map((fact) => [fact.fact_id, fact.text] as const),
+    ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
+  ]));
+  const issues: RestoreIssue[] = [];
+  for (const knowledge of snapshot.state.knowledge) {
+    if (texts[knowledge.fact_id] !== undefined) continue;
+    const source = knowledge.event_id === null
+      ? undefined
+      : snapshot.events.find((event) => event.event_id === knowledge.event_id);
+    const actorId = source?.actor_id ?? knowledge.character_id;
+    const itemId = knowledge.fact_id === "sec_ate_pudding"
+      ? "itm_pudding"
+      : knowledge.fact_id.startsWith("sec_consumed_")
+        ? knowledge.fact_id.slice("sec_consumed_".length)
+        : undefined;
+    const profile = snapshot.profiles.find((entry) => entry.character_id === actorId);
+    const item = itemId === undefined
+      ? undefined
+      : snapshot.world_config.items.find((entry) => entry.item_id === itemId);
+    if (source?.type === "knowledge_gained" &&
+        source.payload["fact_id"] === knowledge.fact_id &&
+        profile !== undefined && item !== undefined) {
+      texts[knowledge.fact_id] = profile.name + "在沒人看見時吃掉了" + item.name + "。";
+      continue;
+    }
+    issues.push({
+      code: "FACT_TEXT_EVIDENCE_MISSING",
+      actor_id: knowledge.character_id,
+      ...(knowledge.event_id === null ? {} : { event_id: knowledge.event_id }),
+      detail: "history does not preserve text for fact " + knowledge.fact_id,
+    });
+  }
+  return { texts, issues };
+}
+
+function legacyCompletionHadIntent(snapshot: SaveSnapshot, event: CommittedEvent): boolean | undefined {
+  if (event.type !== "action_completed" || event.actor_id === null ||
+      event.payload["action_type"] === "talk_to") return false;
+  if (event.payload["plan_completed"] === true) return true;
+  if (event.payload["plan_completed"] === false) return false;
+  const startedEventId = event.cause_event_ids[0];
+  if (startedEventId === undefined) return undefined;
+  const actor = snapshot.state.characters.find((entry) => entry.character_id === event.actor_id);
+  const intent = actor?.short_term_intent;
+  if (intent === null || intent === undefined) return undefined;
+  return intent.set_by_event_id === startedEventId ? true : undefined;
+}
+
+interface LegacyPendingCandidate {
+  readonly actorId: string;
+  readonly reason: PendingDecision["reason"];
+  readonly sourceEventId: string;
+  readonly sourceSeq: number;
+}
+
+function legacyPendingCandidates(snapshot: SaveSnapshot): LegacyPendingCandidate[] {
+  const result: LegacyPendingCandidate[] = [];
+  const add = (
+    actorId: string,
+    reason: PendingDecision["reason"],
+    event: CommittedEvent,
+  ): void => {
+    result.push({ actorId, reason, sourceEventId: event.event_id, sourceSeq: event.seq });
+  };
+  for (const [index, event] of snapshot.events.entries()) {
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) if (typeof actorId === "string") add(actorId, "addressed", event);
+      }
+    }
+    if (event.type === "action_interrupted" && event.actor_id !== null) {
+      const replaced = snapshot.events.slice(index + 1).some((later) =>
+        later.state_version === event.state_version &&
+        later.type === "action_started" &&
+        later.actor_id === event.actor_id &&
+        later.decision_id === event.decision_id);
+      if (!replaced) add(event.actor_id, "interrupted", event);
+    }
+    if (event.type === "action_completed" && event.actor_id !== null &&
+        legacyCompletionHadIntent(snapshot, event) === true) {
+      add(event.actor_id, "plan_complete", event);
+    }
+    for (const actorId of event.perceived_by) {
+      if (isPerceivedEventStarter(event, actorId)) add(actorId, "perceived_event", event);
+    }
+    if (event.type === "thread_opened" || event.type === "thread_progressed") {
+      const threadId = event.payload["thread_id"];
+      const thread = snapshot.state.threads.find((entry) => entry.thread_id === threadId);
+      for (const actorId of thread?.participant_ids ?? []) add(actorId, "thread_beat", event);
+    }
+  }
+  return result;
+}
+
+function legacyRestoreIssues(snapshot: SaveSnapshot): RestoreIssue[] {
+  const issues: RestoreIssue[] = [];
+  const addIssue = (issue: RestoreIssue): void => {
+    const key = issue.code + "\u0000" + (issue.actor_id ?? "") + "\u0000" +
+      (issue.event_id ?? "") + "\u0000" + (issue.item_id ?? "");
+    if (!issues.some((entry) =>
+      entry.code + "\u0000" + (entry.actor_id ?? "") + "\u0000" +
+        (entry.event_id ?? "") + "\u0000" + (entry.item_id ?? "") === key)) {
+      issues.push(issue);
+    }
+  };
+
+  for (const character of snapshot.state.characters) {
+    const current = character.current_action;
+    if (current === null) continue;
+    // Even a one-tile action omits occupied_tiles_at_commit, the true reroute
+    // attempt flag, reservation loss, and last-exclusive-position. The legacy
+    // writer's next digest demonstrates that filling these from the save-point
+    // shape is not an exact replay, so a bare file cannot resume this action.
+    addIssue({
+      code: "PATH_EVIDENCE_MISSING",
+      actor_id: character.character_id,
+      event_id: current.started_event_id,
+      detail: "bare history cannot prove the committed path arbitration fields",
+    });
+  }
+
+  const consumedAt = new Map<string, number>();
+  for (const event of snapshot.events) {
+    if ((event.type !== "action_started" && event.type !== "decision_fallback") ||
+        event.actor_id === null) continue;
+    for (const sourceEventId of event.cause_event_ids) {
+      consumedAt.set(event.actor_id + "\u0000" + sourceEventId, event.seq);
+    }
+  }
+  const candidatesByKey = new Map<string, LegacyPendingCandidate[]>();
+  for (const candidate of legacyPendingCandidates(snapshot)) {
+    const key = candidate.actorId + "\u0000" + candidate.reason;
+    candidatesByKey.set(key, [...(candidatesByKey.get(key) ?? []), candidate]);
+  }
+  for (const candidates of candidatesByKey.values()) {
+    candidates.sort((left, right) => left.sourceSeq - right.sourceSeq);
+    for (let index = 1; index < candidates.length; index += 1) {
+      const previous = candidates[index - 1];
+      const current = candidates[index];
+      if (previous === undefined || current === undefined) continue;
+      const consumedSeq = consumedAt.get(previous.actorId + "\u0000" + previous.sourceEventId);
+      if (consumedSeq === undefined || consumedSeq > current.sourceSeq) {
+        addIssue({
+          code: "PLAN_EVIDENCE_MISSING",
+          actor_id: current.actorId,
+          event_id: current.sourceEventId,
+          detail: "bare history cannot distinguish an open lease from coalesced pending work",
+        });
+      }
+    }
+  }
+
+  for (const event of snapshot.events) {
+    if (event.type !== "action_completed" || event.actor_id === null ||
+        event.payload["action_type"] === "talk_to" ||
+        event.payload["plan_completed"] !== undefined ||
+        legacyCompletionHadIntent(snapshot, event) !== undefined) continue;
+    const consumed = snapshot.events.some((later) => later.seq > event.seq &&
+      (later.type === "action_started" || later.type === "decision_fallback") &&
+      later.actor_id === event.actor_id &&
+      later.cause_event_ids.some((causeEventId) => causeEventId === event.event_id));
+    if (!consumed) {
+      addIssue({
+        code: "PLAN_EVIDENCE_MISSING",
+        actor_id: event.actor_id,
+        event_id: event.event_id,
+        detail: "bare history does not preserve whether this completion had an intent",
+      });
+    }
+  }
+
+  for (const issue of legacyFactTexts(snapshot).issues) addIssue(issue);
+  return issues;
+}
+
+function refuseLossyRestore(issues: readonly RestoreIssue[]): void {
+  const first = issues[0];
+  if (first === undefined) return;
+  throw new AppError("SCHEMA_INVALID", {
+    details: { restore_issues: [first, ...issues.slice(1)] },
+    retryable: false,
+    hint: "stop",
+  });
 }
 
 interface HistoricalTileClaim {
@@ -1077,6 +1451,7 @@ function historicalTileClaims(snapshot: SaveSnapshot): ReadonlyMap<string, Histo
 function restoredInFlight(
   snapshot: SaveSnapshot,
   savedRuntime: EngineState["runtime"] | undefined,
+  itemOwners: ReadonlyMap<string, string | null>,
 ): Readonly<Record<string, InFlightAction>> {
   const inFlight: Record<string, InFlightAction> = {};
   const tileClaims = historicalTileClaims(snapshot);
@@ -1150,9 +1525,6 @@ function restoredInFlight(
       .map((entry) => entry.position.x + "," + entry.position.y));
     const lastExclusivePosition = [...path.slice(0, pathIndex + 1)].reverse()
       .find((position) => !otherPositions.has(position.x + "," + position.y)) ?? character.position;
-    const itemHolder = current.item_id === undefined
-      ? undefined
-      : snapshot.state.items.find((item) => item.item_id === current.item_id)?.holder;
     const claim = tileClaims.get(character.character_id);
     inFlight[character.character_id] = {
       output,
@@ -1162,7 +1534,9 @@ function restoredInFlight(
       destination,
       targetLocationId: targetObject?.location_id ?? targetLocation?.location_id ?? character.location_id,
       reservedObjectIds,
-      itemOwnerAtStart: itemHolder?.kind === "character" ? itemHolder.id : null,
+      itemOwnerAtStart: current.item_id === undefined
+        ? null
+        : itemOwners.get(current.item_id) ?? null,
       pathIndex,
       originalDestination: { ...originalDestination },
       reservedTile: claim?.startedEventId === current.started_event_id
@@ -1190,6 +1564,7 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
   return saved !== undefined &&
     saved.world.run_id === snapshot.run_id &&
     saved.world.state_hash === snapshot.state.state_hash &&
+    stateHash(saved.world) === snapshot.state.state_hash &&
     saved.world.last_event_seq === snapshot.state.last_event_seq &&
     saved.events.length === snapshot.events.length &&
     saved.eventChainHead === snapshot.event_chain_head;
@@ -1247,14 +1622,9 @@ function rebuiltPendingFromEvents(
   snapshot: SaveSnapshot,
   state: EngineState,
   planReplay: PlanCompleteChainReplay,
-  knownOpenLeaseSources: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): PendingDecision[] {
   let queue: PendingDecision[] = [];
   const inferredLeasedSources = new Set<string>();
-  const coalescedCandidates: Array<{
-    readonly blockedBySource: string;
-    readonly pending: PendingDecision;
-  }> = [];
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
   const eventsById = new Map(events.map((event) => [event.event_id, event]));
@@ -1309,14 +1679,6 @@ function rebuiltPendingFromEvents(
         retainedLeasedSources: inferredLeasedSources,
       },
     ).pendingDecisions;
-    if (queuedSource !== null &&
-        queuedSource !== undefined &&
-        !queue.some((candidate) =>
-          candidate.actor_id === pending.actor_id &&
-          candidate.reason === pending.reason &&
-          candidate.source_event_id === pending.source_event_id)) {
-      coalescedCandidates.push({ blockedBySource: queuedSource, pending });
-    }
   };
   const consume = (event: CommittedEvent): void => {
     if (event.actor_id === null || event.decision_id === null) return;
@@ -1382,7 +1744,9 @@ function rebuiltPendingFromEvents(
       busy.delete(event.actor_id);
       const spokeToSomeone = event.payload["action_type"] === "talk_to" &&
         event.perceived_by.some((actorId) => actorId !== event.actor_id);
-      if (event.payload["plan_completed"] === true &&
+      if ((event.payload["plan_completed"] === true ||
+            (event.payload["plan_completed"] === undefined &&
+              legacyCompletionHadIntent(snapshot, event) === true)) &&
           !spokeToSomeone &&
           planReplay.continuationAllowedEventIds.has(event.event_id)) {
         add({
@@ -1448,23 +1812,6 @@ function rebuiltPendingFromEvents(
       }
     }
   });
-  for (const candidate of coalescedCandidates) {
-    if (!knownOpenLeaseSources.get(candidate.pending.actor_id)?.has(candidate.blockedBySource)) continue;
-    const blocker = queue.find((pending) =>
-      pending.actor_id === candidate.pending.actor_id &&
-      pending.source_event_id === candidate.blockedBySource);
-    if (blocker === undefined) continue;
-    inferredLeasedSources.add(candidate.blockedBySource);
-    const actorBusy = busy.get(candidate.pending.actor_id);
-    queue = enqueuePendingDecision(
-      { ...state, pendingDecisions: queue },
-      candidate.pending,
-      {
-        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
-        retainedLeasedSources: inferredLeasedSources,
-      },
-    ).pendingDecisions;
-  }
   return normalizedDramaticPending(state, queue, inferredLeasedSources);
 }
 
@@ -1487,7 +1834,6 @@ function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
   savedState?: EngineState,
-  knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
   runVersions?: KnownRunVersions,
   sourceWorldConfig?: WorldConfig,
 ): EngineState {
@@ -1498,8 +1844,9 @@ function stateFromSnapshot(
     ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
   ]));
   const knownFactIds = new Set(snapshot.state.knowledge.map((entry) => entry.fact_id));
+  const legacyFacts = legacyFactTexts(snapshot).texts;
   const factTexts = {
-    ...profileFactTexts,
+    ...(privateState === undefined ? legacyFacts : profileFactTexts),
     ...Object.fromEntries(Object.entries(privateState?.runtime.factTexts ?? {}).filter(([factId]) =>
       knownFactIds.has(factId))),
   };
@@ -1518,15 +1865,15 @@ function stateFromSnapshot(
       ? []
       : [[profile.character_id, Math.max(...modelTicks)]];
   }));
+  const legacyOwners = legacyItemOwners(snapshot);
   const items = Object.fromEntries(snapshot.world_config.items.map((definition) => {
     const privateItem = privateState?.runtime.items[definition.item_id];
-    const holder = snapshot.state.items.find((item) => item.item_id === definition.item_id)?.holder;
     return [
       definition.item_id,
       {
         definition,
         ownerId: privateItem === undefined
-          ? (holder?.kind === "character" ? holder.id : null)
+          ? legacyOwners.get(definition.item_id) ?? null
           : privateItem.ownerId,
       },
     ];
@@ -1550,7 +1897,7 @@ function stateFromSnapshot(
     eventChainHead: eventChainHead(events),
     runtime: {
       decisions: {},
-      inFlight: rules.restoreInFlight(snapshot, privateState?.runtime),
+      inFlight: rules.restoreInFlight(snapshot, privateState?.runtime, legacyOwners),
       items,
       factTexts,
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
@@ -1570,7 +1917,7 @@ function stateFromSnapshot(
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored, planReplay, knownOpenLeaseSources), ...replyWaits.due]
+    ? [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
@@ -1590,6 +1937,585 @@ function stateFromSnapshot(
     ...restored,
     pendingDecisions: normalizedDramaticPending(restored, pendingCandidates, previouslyLeasedSources),
   });
+}
+
+function closeReplayStateLeases(state: EngineState): EngineState {
+  let next = state;
+  const decisions = Object.entries(state.runtime.decisions)
+    .sort(([left], [right]) => left.localeCompare(right));
+  for (const [decisionId, decision] of decisions) {
+    next = enqueuePendingDecision(next, decision.trigger);
+    const { [decisionId]: _closed, ...remaining } = next.runtime.decisions;
+    next = { ...next, runtime: { ...next.runtime, decisions: remaining } };
+  }
+  return deferBusyPendingDecisions(next);
+}
+
+function remapEngineState(state: EngineState, runId: string): EngineState {
+  const events = state.events.map((event) => ({ ...event, run_id: runId }));
+  return {
+    ...state,
+    world: { ...state.world, run_id: runId },
+    events,
+    eventChainHead: eventChainHead(events),
+  };
+}
+
+function attachVersionedEvidence(
+  snapshot: SaveSnapshot,
+  state: EngineState,
+  evidence: WriterEvidence,
+  initialStarts: readonly ResolvedStart[] | undefined,
+): SaveSnapshot {
+  if (evidence.kind !== "1.1") return snapshot;
+  const replaySegments = evidence.replaySegments.map((trace) =>
+    traceForOutput(trace, snapshot.run_id));
+  return {
+    ...snapshot,
+    versions: {
+      ...snapshot.versions,
+      contract_revision: "1.1",
+      scene_template_version: snapshot.world_config.scene_template_version ??
+        snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
+      profile_versions: Object.fromEntries(snapshot.profiles.map((profile) => [
+        profile.character_id,
+        profile.profile_version,
+      ])),
+    },
+    world_config: {
+      ...snapshot.world_config,
+      scene_template_version: snapshot.world_config.scene_template_version ??
+        snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
+    },
+    initial_starts: initialStarts as NonNullable<SaveSnapshot["initial_starts"]>,
+    resume_evidence: resumeEvidenceFromState(state),
+    decision_records: outputDecisionRecords(evidence, snapshot.run_id),
+    replay_trace: traceForOutput(evidence.replayTrace, snapshot.run_id),
+    ...(replaySegments.length === 0 ? {} : { replay_segments: replaySegments }),
+  };
+}
+
+function resumeWriterForLegacy(run: StoredRun): WriterEvidence | undefined {
+  if (run.writerEvidence !== undefined) return run.writerEvidence;
+  const prefix = snapshotFor(
+    { ...run, writerEvidence: undefined },
+    "sav_resumeprefix",
+    "續玩起點",
+    run.createdAt,
+  );
+  if (legacyRestoreIssues(prefix).length > 0) return undefined;
+  const prefixThroughSeq = prefix.state.last_event_seq;
+  const firstVersion = prefix.events[0]?.state_version ?? prefix.state.state_version;
+  const resumeStart: ResumeStart = {
+    contract_revision: "1.1",
+    prefix_through_seq: prefixThroughSeq,
+    prefix_state_version: prefix.state.state_version,
+    prefix_sim_tick: prefix.state.sim_tick,
+    prefix_state_hash: prefix.state.state_hash,
+    prefix_event_chain_head: prefix.event_chain_head,
+    prefix_ruleset_version: prefix.versions.ruleset_version,
+    unverified_state_versions: {
+      from: firstVersion,
+      to: prefix.state.state_version,
+    },
+  };
+  return {
+    kind: "resumed",
+    prefixSnapshot: { ...structuredClone(prefix), events: [] },
+    resumeStart,
+    replaySegments: [createReplayTrace(run.state, run.decisionOrderHighWater)],
+  };
+}
+
+function replayEvidenceForPortable(
+  snapshot: SaveSnapshot,
+  evidence: WriterEvidence,
+): SaveSnapshot | RestoreWithEvidence | ResumedLegacyEnvelope {
+  if (evidence.kind === "1.1") return snapshot;
+  if (evidence.kind === "restore") {
+    return {
+      snapshot,
+      initial_starts: evidence.initialStarts as RestoreWithEvidence["initial_starts"],
+      replay_trace: traceForOutput(evidence.replayTrace, snapshot.run_id),
+      ...(evidence.replaySegments.length === 0
+        ? {}
+        : { replay_segments: evidence.replaySegments.map((trace) => traceForOutput(trace, snapshot.run_id)) }),
+    };
+  }
+  return {
+    snapshot: snapshot as ResumedLegacyEnvelope["snapshot"],
+    prefix_snapshot: evidence.prefixSnapshot as ResumedLegacyEnvelope["prefix_snapshot"],
+    resume_start: evidence.resumeStart,
+    replay_segments: evidence.replaySegments.map((trace) =>
+      traceForOutput(trace, snapshot.run_id)) as ResumedLegacyEnvelope["replay_segments"],
+  };
+}
+
+function canonicalEqual(left: unknown, right: unknown): boolean {
+  return canonicalJson(left as CanonicalJsonValue) === canonicalJson(right as CanonicalJsonValue);
+}
+
+function replayMismatch(detail: string): never {
+  throw new AppError("SCHEMA_INVALID", {
+    details: {
+      restore_issues: [{
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: detail.slice(0, 200),
+      }],
+    },
+    retryable: false,
+    hint: "stop",
+  });
+}
+
+function normalizedTraceRecords(trace: ReplayTrace): ReplayTrace {
+  return {
+    ...structuredClone(trace),
+    ...(trace.decision_records === undefined
+      ? {}
+      : { decision_records: trace.decision_records.map((record) =>
+          remapDecisionRecord(record, trace.origin_run_id)) }),
+  };
+}
+
+interface ReplayedIssue {
+  readonly actorId: string;
+  readonly trigger: PendingDecision;
+  readonly issuedTick: number;
+  readonly order: number;
+  readonly contextDigest: string;
+}
+
+function assertReplayedDecisionRecord(
+  trace: ReplayTrace,
+  decisionId: string,
+  outcome: "model" | "fallback",
+  issue: ReplayedIssue,
+  result: CommitResult,
+  seen: Set<string>,
+  requireRecords: boolean,
+): void {
+  if (trace.decision_records === undefined && !requireRecords) return;
+  const matches = (trace.decision_records ?? []).filter((record) =>
+    record.decision_id === decisionId);
+  if (matches.length !== 1) replayMismatch("decision record count mismatch: " + decisionId);
+  const record = matches[0];
+  if (record === undefined || seen.has(decisionId)) replayMismatch("duplicate decision record: " + decisionId);
+  seen.add(decisionId);
+  if (record.actor_id !== issue.actorId ||
+      record.reason !== issue.trigger.reason ||
+      record.source_event_id !== issue.trigger.source_event_id ||
+      record.issued_tick !== issue.issuedTick ||
+      record.order !== issue.order ||
+      record.outcome !== outcome) {
+    replayMismatch("decision record source mismatch: " + decisionId);
+  }
+  const normalized = remapCommitResult(record.result, trace.origin_run_id);
+  if (!canonicalEqual(normalized, result)) {
+    replayMismatch("decision record result mismatch: " + decisionId);
+  }
+}
+
+function replayOneTrace(
+  initial: EngineState,
+  rawTrace: ReplayTrace,
+  requireRecords: boolean,
+  allowOpaquePrefixCloses = false,
+): EngineState {
+  const trace = normalizedTraceRecords(rawTrace);
+  let state = initial.world.run_id === trace.origin_run_id
+    ? initial
+    : remapEngineState(initial, trace.origin_run_id);
+  if (state.world.state_hash !== trace.initial_state_hash) {
+    replayMismatch("segment initial_state_hash mismatch");
+  }
+  const initialCheck = trace.checks[0];
+  if (initialCheck === undefined ||
+      initialCheck.state_version !== state.world.state_version ||
+      initialCheck.state_hash !== state.world.state_hash) {
+    replayMismatch("segment first check mismatch");
+  }
+  let checkIndex = 0;
+  const issues = new Map<string, ReplayedIssue>();
+  const issuedOrders = new Set<number>();
+  const seenRecords = new Set<string>();
+  const committedDecisionIds: string[] = [];
+  let committedCount = 0;
+  let opaquePrefixBoundaryOpen = allowOpaquePrefixCloses;
+
+  for (const step of trace.steps) {
+    const before = state;
+    if (step.op === "advance") {
+      opaquePrefixBoundaryOpen = false;
+      state = advance(state, step.ticks, new SeededRng(state.world.rng_state)).newState;
+    } else if (step.op === "issue") {
+      opaquePrefixBoundaryOpen = false;
+      if (issues.has(step.decision_id) || issuedOrders.has(step.order) || step.order > trace.order_high_water) {
+        replayMismatch("issue identity or order mismatch: " + step.decision_id);
+      }
+      let issued: ReturnType<typeof issueDecision>;
+      try {
+        issued = issueDecision(state, {
+          actorId: step.trigger.actor_id,
+          decisionId: step.decision_id,
+          turnId: step.order,
+          leaseExpiresAt: step.lease_expires_at,
+          trigger: step.trigger,
+          maxModelCalls: step.max_model_calls,
+          ...(step.semantic_attempt_limit === undefined
+            ? {}
+            : { semanticAttemptLimit: step.semantic_attempt_limit }),
+          issueProfile: step.issue_profile ?? "dramatic",
+        });
+      } catch {
+        replayMismatch("issue step could not be reconstructed: " + step.decision_id);
+      }
+      state = issued.newState;
+      issues.set(step.decision_id, {
+        actorId: step.trigger.actor_id,
+        trigger: structuredClone(step.trigger),
+        issuedTick: before.world.sim_tick,
+        order: step.order,
+        contextDigest: issued.context.context_digest,
+      });
+      issuedOrders.add(step.order);
+    } else if (step.op === "close_lease") {
+      const decision = state.runtime.decisions[step.decision_id];
+      if (decision === undefined) {
+        // A resumed legacy prefix cannot carry its private pre-upgrade lease
+        // contexts. Leading close steps are therefore audit markers only: the
+        // cold restore has already rebuilt each real cause into the pending
+        // queue, and no model/fallback step may use these unissued ids.
+        if (!opaquePrefixBoundaryOpen || issues.has(step.decision_id)) {
+          replayMismatch("close_lease references a closed decision");
+        }
+      } else {
+        let closed = step.requeue ? enqueuePendingDecision(state, decision.trigger) : state;
+        const { [step.decision_id]: _closed, ...remaining } = closed.runtime.decisions;
+        state = { ...closed, runtime: { ...closed.runtime, decisions: remaining } };
+      }
+    } else if (step.op === "model") {
+      opaquePrefixBoundaryOpen = false;
+      const issue = issues.get(step.proposal.decision_id);
+      if (issue === undefined) replayMismatch("model step has no issue");
+      if (step.proposal.context_digest !== issue.contextDigest) {
+        replayMismatch("CONTEXT_DIGEST_MISMATCH: " + step.proposal.decision_id);
+      }
+      const applied = apply(state, step.proposal, new SeededRng(state.world.rng_state));
+      if (!applied.ok) replayMismatch("model proposal failed replay: " + applied.error.code);
+      state = applied.newState;
+      const result = commitResult(before, state, applied.events, step.proposal.decision_id, step.proposal.proposal_id);
+      assertReplayedDecisionRecord(
+        trace,
+        step.proposal.decision_id,
+        "model",
+        issue,
+        result,
+        seenRecords,
+        requireRecords,
+      );
+      committedDecisionIds.push(step.proposal.decision_id);
+      committedCount += 1;
+    } else {
+      opaquePrefixBoundaryOpen = false;
+      const issue = issues.get(step.decision_id);
+      const decision = state.runtime.decisions[step.decision_id];
+      if (issue === undefined || decision === undefined) replayMismatch("fallback step has no issue");
+      // ReplayStep.issue has no independently recorded digest in contract 1.1.
+      // A model proposal supplies one for the comparison above; fallback and
+      // still-open leases have no independent digest until the contract grows
+      // such evidence, so structural replay is the strongest available check.
+      const applied = applyFallback(
+        state,
+        step.decision_id,
+        step.proposal_id,
+        decision.contextDigest,
+      );
+      if (!applied.ok) replayMismatch("fallback failed replay: " + applied.error.code);
+      state = applied.newState;
+      const result = commitResult(before, state, applied.events, step.decision_id, null);
+      assertReplayedDecisionRecord(
+        trace,
+        step.decision_id,
+        "fallback",
+        issue,
+        result,
+        seenRecords,
+        requireRecords,
+      );
+      committedDecisionIds.push(step.decision_id);
+      committedCount += 1;
+    }
+
+    if (state.world.state_version !== before.world.state_version) {
+      checkIndex += 1;
+      const check = trace.checks[checkIndex];
+      if (state.world.state_version !== before.world.state_version + 1 ||
+          check === undefined ||
+          check.state_version !== state.world.state_version ||
+          check.state_hash !== state.world.state_hash) {
+        replayMismatch("per-version replay check mismatch");
+      }
+    }
+  }
+  if (checkIndex !== trace.checks.length - 1) replayMismatch("unused replay checks");
+  if (state.eventChainHead !== trace.origin_event_chain_head) {
+    replayMismatch("segment event-chain head mismatch");
+  }
+  if (trace.decision_records !== undefined || requireRecords) {
+    const records = trace.decision_records ?? [];
+    const expectedIds = [...committedDecisionIds].sort((left, right) =>
+      (issues.get(left)?.order ?? 0) - (issues.get(right)?.order ?? 0));
+    const actualIds = records.map((record) => record.decision_id);
+    if (seenRecords.size !== committedCount ||
+        records.length !== committedCount ||
+        new Set(actualIds).size !== actualIds.length ||
+        !canonicalEqual(actualIds, expectedIds)) {
+      replayMismatch("decision records do not match committed steps");
+    }
+  }
+  return state;
+}
+
+function replayTraceChain(
+  initial: EngineState,
+  traces: readonly ReplayTrace[],
+  requireFirstRecords: boolean,
+  allowOpaquePrefixCloses = false,
+): EngineState {
+  if (traces.length === 0) replayMismatch("portable replay has no segment");
+  let state = initial;
+  traces.forEach((trace, index) => {
+    if (index > 0) state = closeReplayStateLeases(state);
+    state = replayOneTrace(
+      state,
+      trace,
+      index === 0 ? requireFirstRecords : true,
+      index === 0 && allowOpaquePrefixCloses,
+    );
+  });
+  return state;
+}
+
+function assertReplayMatchesSnapshot(state: EngineState, snapshot: SaveSnapshot): void {
+  const stateWorldConfig = snapshot.versions.contract_revision === "1.1"
+    ? state.worldConfig
+    : unmarkedWorldConfig(state.worldConfig);
+  if (state.world.run_id !== snapshot.run_id ||
+      !canonicalEqual(stateWorldConfig, snapshot.world_config) ||
+      !canonicalEqual(state.profiles, snapshot.profiles) ||
+      !canonicalEqual(state.world, snapshot.state) ||
+      !canonicalEqual(state.memories, snapshot.memories) ||
+      !canonicalEqual(state.events, snapshot.events) ||
+      state.eventChainHead !== snapshot.event_chain_head) {
+    replayMismatch("replayed terminal snapshot mismatch");
+  }
+}
+
+function replayInitialState(
+  snapshot: SaveSnapshot,
+  initialStarts: readonly ResolvedStart[],
+  originRunId: string,
+  rulesetVersion: RulesetVersion,
+): EngineState {
+  const explicitBody = {
+    world_config: snapshot.world_config,
+    profiles: snapshot.profiles,
+    seed: snapshot.seed,
+    starts: initialStarts.map((start) => ({
+      character_id: start.character_id,
+      location_id: start.location_id,
+    })),
+  } as unknown as CreateRunBody;
+  let initialized: InitialRunState | undefined;
+  try {
+    const explicit = createInitialState(explicitBody, originRunId, snapshot.seed, rulesetVersion);
+    if (canonicalEqual(explicit.initialStarts, initialStarts)) initialized = explicit;
+  } catch {
+    // An omitted starts field intentionally uses the pinned legacy initializer.
+  }
+  if (initialized === undefined) {
+    try {
+      const legacy = createInitialState({
+        world_config: snapshot.world_config,
+        profiles: snapshot.profiles,
+        seed: snapshot.seed,
+      } as CreateRunBody, originRunId, snapshot.seed, rulesetVersion);
+      if (canonicalEqual(legacy.initialStarts, initialStarts)) initialized = legacy;
+    } catch {
+      // Report one stable replay-evidence diagnostic below.
+    }
+  }
+  if (initialized === undefined) replayMismatch("initial_starts do not reproduce the pinned initializer");
+  return initialized.state;
+}
+
+interface ValidatedPortableReplay {
+  readonly state: EngineState;
+  readonly evidence: WriterEvidence;
+  readonly initialStarts: readonly ResolvedStart[] | undefined;
+}
+
+function validateVersionedReplay(snapshot: SaveSnapshot): ValidatedPortableReplay {
+  const trace = snapshot.replay_trace;
+  const starts = snapshot.initial_starts;
+  if (trace === undefined || starts === undefined || snapshot.resume_evidence === undefined) {
+    replayMismatch("1.1 snapshot is missing replay evidence");
+  }
+  const ruleset = snapshot.versions.ruleset_version;
+  if (!isRulesetVersion(ruleset)) throw new AppError("VERSION_UNSUPPORTED");
+  const traces = [trace, ...(snapshot.replay_segments ?? [])].map(normalizedTraceRecords);
+  const initial = replayInitialState(snapshot, starts, traces[0]?.origin_run_id ?? snapshot.run_id, ruleset);
+  const state = replayTraceChain(initial, traces, true);
+  assertReplayMatchesSnapshot(state, snapshot);
+  let observed: ResumeEvidence;
+  try {
+    observed = resumeEvidenceFromState(state);
+  } catch {
+    replayMismatch("replayed state cannot produce resume evidence");
+  }
+  if (!canonicalEqual(observed, snapshot.resume_evidence)) {
+    replayMismatch("resume_evidence does not match replayed state");
+  }
+  const expectedRecords = traces.flatMap((candidate) => candidate.decision_records ?? [])
+    .map((record) => remapDecisionRecord(record, snapshot.run_id))
+    .sort((left, right) => left.order - right.order);
+  if (!canonicalEqual(expectedRecords, snapshot.decision_records ?? [])) {
+    replayMismatch("top-level decision_records mismatch");
+  }
+  return {
+    state,
+    evidence: { kind: "1.1", replayTrace: traces[0] as ReplayTrace, replaySegments: traces.slice(1) },
+    initialStarts: starts,
+  };
+}
+
+function validateRestoreReplay(envelope: RestoreWithEvidence): ValidatedPortableReplay {
+  const snapshot = envelope.snapshot;
+  const ruleset = snapshot.versions.ruleset_version;
+  if (!isRulesetVersion(ruleset)) throw new AppError("VERSION_UNSUPPORTED");
+  const traces = [envelope.replay_trace, ...(envelope.replay_segments ?? [])]
+    .map(normalizedTraceRecords);
+  const initial = replayInitialState(
+    snapshot,
+    envelope.initial_starts,
+    traces[0]?.origin_run_id ?? snapshot.run_id,
+    ruleset,
+  );
+  const state = replayTraceChain(initial, traces, envelope.replay_trace.decision_records !== undefined);
+  assertReplayMatchesSnapshot(state, snapshot);
+  return {
+    state,
+    evidence: {
+      kind: "restore",
+      initialStarts: envelope.initial_starts,
+      replayTrace: traces[0] as ReplayTrace,
+      replaySegments: traces.slice(1),
+    },
+    initialStarts: envelope.initial_starts,
+  };
+}
+
+function validateResumedReplay(envelope: ResumedLegacyEnvelope): ValidatedPortableReplay {
+  const snapshot = envelope.snapshot as SaveSnapshot;
+  const prefixSnapshot = envelope.prefix_snapshot as SaveSnapshot;
+  const marker = envelope.resume_start;
+  const snapshotImmutable = {
+    schema_version: snapshot.schema_version,
+    versions: snapshot.versions,
+    seed: snapshot.seed,
+    world_config: snapshot.world_config,
+    profiles: snapshot.profiles,
+  };
+  const prefixImmutable = {
+    schema_version: prefixSnapshot.schema_version,
+    versions: prefixSnapshot.versions,
+    seed: prefixSnapshot.seed,
+    world_config: prefixSnapshot.world_config,
+    profiles: prefixSnapshot.profiles,
+  };
+  if (snapshot.run_id !== prefixSnapshot.run_id ||
+      !canonicalEqual(snapshotImmutable, prefixImmutable) ||
+      snapshot.versions.ruleset_version !== marker.prefix_ruleset_version) {
+    replayMismatch("resumed prefix immutable fields mismatch");
+  }
+  if (!isRulesetVersion(marker.prefix_ruleset_version)) {
+    throw new AppError("VERSION_UNSUPPORTED");
+  }
+  const prefixEvents = snapshot.events.filter((event) => event.seq <= marker.prefix_through_seq);
+  const prefix: SaveSnapshot = {
+    ...structuredClone(prefixSnapshot),
+    events: prefixEvents,
+    event_chain_head: marker.prefix_event_chain_head,
+  };
+  if (!snapshotHistoryIsValid(prefix) ||
+      prefix.state.state_version !== marker.prefix_state_version ||
+      prefix.state.sim_tick !== marker.prefix_sim_tick ||
+      prefix.state.state_hash !== marker.prefix_state_hash ||
+      prefix.state.last_event_seq !== marker.prefix_through_seq ||
+      eventChainHead(prefixEvents) !== marker.prefix_event_chain_head) {
+    replayMismatch("resumed prefix marker mismatch");
+  }
+  const firstVersion = prefixEvents[0]?.state_version ?? marker.prefix_state_version;
+  if (marker.unverified_state_versions.from !== firstVersion ||
+      marker.unverified_state_versions.to !== marker.prefix_state_version) {
+    replayMismatch("resumed unverified_state_versions mismatch");
+  }
+  refuseLossyRestore(legacyRestoreIssues(prefix));
+  const prefixState = stateFromSnapshot(
+    prefix,
+    prefix.run_id,
+    undefined,
+    versionsFromSnapshot(prefix),
+  );
+  const writerEventValidator = validatorFor<CommittedEvent>("WriterEvent11");
+  for (const event of snapshot.events.filter((candidate) =>
+    candidate.seq > marker.prefix_through_seq)) {
+    if (!writerEventValidator(event)) replayMismatch("post-resume event is not WriterEvent11");
+  }
+  const traces = envelope.replay_segments.map(normalizedTraceRecords);
+  const state = replayTraceChain(prefixState, traces, true, true);
+  assertReplayMatchesSnapshot(state, snapshot);
+  return {
+    state,
+    evidence: {
+      kind: "resumed",
+      prefixSnapshot: structuredClone(prefixSnapshot),
+      resumeStart: structuredClone(marker),
+      replaySegments: traces,
+    },
+    initialStarts: undefined,
+  };
+}
+
+function rebindResumedEvidence(
+  evidence: WriterEvidence,
+  sourceSnapshot: SaveSnapshot,
+  runId: string,
+  saveId: string,
+  createdAt: string,
+): WriterEvidence {
+  if (evidence.kind !== "resumed") return evidence;
+  const prefixEvents = sourceSnapshot.events
+    .filter((event) => event.seq <= evidence.resumeStart.prefix_through_seq)
+    .map((event) => ({ ...event, run_id: runId }));
+  const prefixHead = eventChainHead(prefixEvents);
+  return {
+    ...evidence,
+    prefixSnapshot: {
+      ...structuredClone(evidence.prefixSnapshot),
+      save_id: saveId,
+      run_id: runId,
+      created_at: createdAt,
+      state: { ...evidence.prefixSnapshot.state, run_id: runId },
+      events: [],
+      event_chain_head: prefixHead,
+    },
+    resumeStart: {
+      ...evidence.resumeStart,
+      prefix_event_chain_head: prefixHead,
+    },
+  };
 }
 
 // A response that fails its own contract is a server bug: report INTERNAL, and with COG_DEBUG_ERRORS=1 log which
@@ -1636,7 +2562,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   const leaseSeconds = options.leaseSeconds ?? 120;
   const graceTicks = options.decisionGraceTicks ?? 5;
   const maxModelCalls = options.maxModelCalls ?? 3;
-  const app = Fastify({ logger: false });
+  const semanticAttemptLimit = options.semanticAttemptLimit;
+  if (semanticAttemptLimit !== undefined &&
+      (!Number.isInteger(semanticAttemptLimit) || semanticAttemptLimit < 1 || semanticAttemptLimit > 3)) {
+    throw new RangeError("Invalid semantic attempt limit.");
+  }
+  const app = Fastify({ logger: false, bodyLimit: PORTABLE_SAVE_LIMIT_BYTES * 16 });
   await app.register(cookie);
   const players = new WeakMap<FastifyRequest, string>();
   const queues = new Map<string, Promise<void>>();
@@ -1685,6 +2616,110 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return run;
   }
 
+  function writerForOperation(run: StoredRun): WriterEvidence | undefined {
+    return run.writerEvidence ?? resumeWriterForLegacy(run);
+  }
+
+  function beginWriterAtLegacyLeaseBoundary(
+    run: StoredRun,
+    initialState: EngineState,
+  ): {
+    readonly state: EngineState;
+    readonly writerEvidence: WriterEvidence | undefined;
+    readonly expiredDecisionIds: readonly string[];
+    readonly started: boolean;
+  } {
+    if (run.writerEvidence !== undefined) {
+      return {
+        state: initialState,
+        writerEvidence: run.writerEvidence,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    if (run.writerStarted) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    const openDecisions = database.openDecisions(run.runId);
+    if (openDecisions.length === 0) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    let writerEvidence = resumeWriterForLegacy(run);
+    if (writerEvidence === undefined) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    let state = initialState;
+    const expiredDecisionIds: string[] = [];
+    for (const decision of openDecisions) {
+      const beforeClose = state;
+      const requeue = storedDecisionHasCause(state, decision);
+      state = requeue
+        ? invalidateDecisionLease(state, decision)
+        : discardDecisionLease(state, decision);
+      writerEvidence = appendWriterStep(writerEvidence, {
+        op: "close_lease",
+        decision_id: decision.decisionId,
+        requeue,
+      }, beforeClose, state);
+      expiredDecisionIds.push(decision.decisionId);
+    }
+    return { state, writerEvidence, expiredDecisionIds, started: true };
+  }
+
+  function completedDecisionRecord(
+    run: StoredRun,
+    decision: StoredDecision,
+    outcome: "model" | "fallback",
+    result: CommitResult,
+    abandon?: AbandonRequest,
+  ): DramaticDecisionRecord {
+    if (decision.sourceEventId === null || !isDramaticPendingDecision({
+      actor_id: decision.actorId,
+      reason: decision.reason as PendingDecision["reason"],
+      source_event_id: decision.sourceEventId,
+      not_before_tick: decision.issuedTick,
+    })) {
+      throw new AppError("INTERNAL");
+    }
+    const dispatchIds = database.budgetRequests(run.runId)
+      .filter((request) => request.decisionId === decision.decisionId)
+      .map((request) => request.requestId);
+    return {
+      decision_id: decision.decisionId,
+      actor_id: decision.actorId,
+      reason: decision.reason as DramaticDecisionRecord["reason"],
+      source_event_id: decision.sourceEventId,
+      issued_tick: decision.issuedTick,
+      order: decision.order,
+      outcome,
+      ...(abandon === undefined
+        ? {}
+        : { abandon_reason: abandon.reason, attempts_used: abandon.attempts_used }),
+      dispatch_kind: dispatchIds.length > 0
+        ? "paid"
+        : run.schedulerMode === "mock"
+          ? "mock"
+          : "none",
+      dispatch_ids: dispatchIds as DramaticDecisionRecord["dispatch_ids"],
+      result: structuredClone(result) as DramaticDecisionRecord["result"],
+    };
+  }
+
   function loadInvalidatedSourcesOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
     const currentEvents = new Map(run.state.events.map((event) => [event.event_id, JSON.stringify(event)]));
     return new Set(database.loadInvalidatedDecisions(run.runId).flatMap((decision) =>
@@ -1703,15 +2738,24 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (clock.now().getTime() > decision.expiresAtMs) {
       if (decision.status === "open") {
         const prepared = deferBusyPendingDecisions(run.state);
-        const invalidated = storedDecisionHasCause(prepared, decision)
+        const requeue = storedDecisionHasCause(prepared, decision);
+        const invalidated = requeue
           ? invalidateDecisionLease(prepared, decision)
           : discardDecisionLease(prepared, decision);
+        const writer = run.writerEvidence;
+        const recorded = writer === undefined
+          ? undefined
+          : appendWriterStep(writer, {
+              op: "close_lease",
+              decision_id: decision.decisionId,
+              requeue,
+            }, prepared, invalidated);
         database.commitState(
           run.runId,
           invalidated,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds: [decision.decisionId] },
+          { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
         );
       }
       throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
@@ -1721,12 +2765,20 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     }
     if (!storedDecisionHasCause(run.state, decision)) {
       const discarded = discardDecisionLease(run.state, decision);
+      const writer = run.writerEvidence;
+      const recorded = writer === undefined
+        ? undefined
+        : appendWriterStep(writer, {
+            op: "close_lease",
+            decision_id: decision.decisionId,
+            requeue: false,
+          }, run.state, discarded);
       database.commitState(
         run.runId,
         discarded,
         run.state.events.length,
         run.state.memories.length,
-        { expiredDecisionIds: [decision.decisionId] },
+        { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
       );
       throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
     }
@@ -1756,6 +2808,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     }
     const error = caught instanceof AppError
       ? caught
+      : (isRecord(caught) && caught["code"] === "FST_ERR_CTP_BODY_TOO_LARGE")
+        ? new AppError("SCHEMA_INVALID", {
+            status: 413,
+            retryable: false,
+            hint: "stop",
+          })
       : (isRecord(caught) && (caught["code"] === "FST_ERR_CTP_INVALID_JSON" || caught["statusCode"] === 400))
         ? new AppError("SCHEMA_INVALID")
         : new AppError("INTERNAL");
@@ -1790,6 +2848,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
     })();
     const versions = runVersionsForCreate(body);
+    const writerEvidence: WriterEvidence = {
+      kind: "1.1",
+      replayTrace: createReplayTrace(initialized.state),
+      replaySegments: [],
+    };
     database.createRun(
       runId,
       playerId(request),
@@ -1799,6 +2862,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       versions,
       initialized.initialStarts,
       body.scheduler_mode ?? "paid",
+      writerEvidence,
     );
     const response: CreateRunResponse = {
       schema_version: "cog.v1",
@@ -1849,6 +2913,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/advance", async (request) =>
     withRunLock(request.params.runId, () => {
       const run = continuableRun(request, request.params.runId);
+      let writerEvidence = run.writerEvidence;
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       // TODO(slice D, 06 §7.2): gate advance on the paid/mock ledger and
       // freeze hard-stopped runs. Slice A deliberately leaves advance unchanged.
@@ -1858,16 +2923,29 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         deferBusyPendingDecisions(run.state),
         previouslyLeasedSources,
       );
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, reconciledState);
+      reconciledState = writerBoundary.state;
+      writerEvidence = writerBoundary.writerEvidence;
       const open: StoredDecision[] = [];
-      const expiredDecisionIds: string[] = [];
+      const expiredDecisionIds = [...writerBoundary.expiredDecisionIds];
+      const boundaryDecisionIds = new Set(writerBoundary.expiredDecisionIds);
       for (const decision of database.openDecisions(run.runId)) {
+        if (boundaryDecisionIds.has(decision.decisionId)) continue;
         const hasCause = storedDecisionHasCause(reconciledState, decision);
         if (hasCause && now <= decision.expiresAtMs && canActorDecideNow(reconciledState, decision.actorId)) {
           open.push(decision);
         } else {
+          const beforeClose = reconciledState;
           reconciledState = hasCause
             ? invalidateDecisionLease(reconciledState, decision)
             : discardDecisionLease(reconciledState, decision);
+          if (writerEvidence !== undefined) {
+            writerEvidence = appendWriterStep(writerEvidence, {
+              op: "close_lease",
+              decision_id: decision.decisionId,
+              requeue: hasCause,
+            }, beforeClose, reconciledState);
+          }
           expiredDecisionIds.push(decision.decisionId);
         }
       }
@@ -1903,7 +2981,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             reconciledState,
             run.state.events.length,
             run.state.memories.length,
-            { expiredDecisionIds },
+            { expiredDecisionIds, writerEvidence },
           );
         }
         printChainEndReasons(reconciledState);
@@ -1920,6 +2998,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         },
       );
       const advancedTicks = advanced.newState.world.sim_tick - reconciledState.world.sim_tick;
+      writerEvidence ??= writerForOperation(run);
+      if (writerEvidence !== undefined) {
+        writerEvidence = appendWriterStep(
+          writerEvidence,
+          { op: "advance", ticks: advancedTicks },
+          reconciledState,
+          advanced.newState,
+        );
+      }
       const response: AdvanceResponse = {
         schema_version: "cog.v1",
         state_version: advanced.newState.world.state_version,
@@ -1935,7 +3022,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         advanced.newState,
         run.state.events.length,
         run.state.memories.length,
-        { expiredDecisionIds },
+        { expiredDecisionIds, writerEvidence },
       );
       printChainEndReasons(advanced.newState);
       return response;
@@ -1944,23 +3031,38 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/decisions", async (request, reply) =>
     withRunLock(request.params.runId, () => {
       const run = continuableRun(request, request.params.runId);
+      let writerEvidence = run.writerEvidence;
       const body = validateBody<DecisionRequest>("DecisionRequest", request.body);
       if (!run.state.world.characters.some((character) => character.character_id === body.actor_id)) {
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
       if (body.kind !== "character_action") return reply.status(204).send();
-      const existing = database.getOpenDecision(run.runId, body.actor_id);
       const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
       let decisionState = sanitizeDecisionState(
         deferBusyPendingDecisions(run.state),
         previouslyLeasedSources,
       );
-      const expiredDecisionIds: string[] = [];
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
+      decisionState = writerBoundary.state;
+      writerEvidence = writerBoundary.writerEvidence;
+      const expiredDecisionIds = [...writerBoundary.expiredDecisionIds];
+      const existing = writerBoundary.started
+        ? undefined
+        : database.getOpenDecision(run.runId, body.actor_id);
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
-          decisionState = storedDecisionHasCause(decisionState, existing)
+          const beforeClose = decisionState;
+          const requeue = storedDecisionHasCause(decisionState, existing);
+          decisionState = requeue
             ? invalidateDecisionLease(decisionState, existing)
             : discardDecisionLease(decisionState, existing);
+          if (writerEvidence !== undefined) {
+            writerEvidence = appendWriterStep(writerEvidence, {
+              op: "close_lease",
+              decision_id: existing.decisionId,
+              requeue,
+            }, beforeClose, decisionState);
+          }
           expiredDecisionIds.push(existing.decisionId);
         } else {
           decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
@@ -1970,7 +3072,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           decisionState,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds },
+          { expiredDecisionIds, writerEvidence },
         );
         return reply.status(204).send();
       }
@@ -1986,14 +3088,27 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
               run.state.memories.length,
             );
           }
+          if (existing.context.semantic_attempt_limit !== undefined) {
+            reply.header("X-COG-Paid-Dispatch", "1");
+            reply.header("X-COG-Cause-Id", proposalHash(existing.context.trigger));
+          }
           reply.status(201);
           return existing.context;
         }
       }
       if (existing !== undefined) {
-        decisionState = storedDecisionHasCause(decisionState, existing)
+        const beforeClose = decisionState;
+        const requeue = storedDecisionHasCause(decisionState, existing);
+        decisionState = requeue
           ? invalidateDecisionLease(decisionState, existing)
           : discardDecisionLease(decisionState, existing);
+        if (writerEvidence !== undefined) {
+          writerEvidence = appendWriterStep(writerEvidence, {
+            op: "close_lease",
+            decision_id: existing.decisionId,
+            requeue,
+          }, beforeClose, decisionState);
+        }
         expiredDecisionIds.push(existing.decisionId);
       } else {
         decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
@@ -2010,7 +3125,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             decisionState,
             run.state.events.length,
             run.state.memories.length,
-            { expiredDecisionIds },
+            { expiredDecisionIds, writerEvidence },
           );
         }
         return reply.status(204).send();
@@ -2023,9 +3138,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         decisionId,
         turnId: decisionOrder,
         leaseExpiresAt: expiresAt.toISOString(),
-        trigger,
-        maxModelCalls,
-      });
+          trigger,
+          maxModelCalls,
+          ...(semanticAttemptLimit === undefined ? {} : { semanticAttemptLimit }),
+        });
       const context = issued.context;
       if (!decisionContextValidator(context)) throw selfCheckFailure("decisionContextValidator", decisionContextValidator.errors);
       const decision: StoredDecision = {
@@ -2049,7 +3165,26 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         sourceEvent: decisionState.events.find((event) =>
           event.event_id === trigger.source_event_id) ?? null,
       };
-      database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds);
+      writerEvidence ??= writerForOperation(run);
+      if (writerEvidence !== undefined) {
+        writerEvidence = appendWriterStep(writerEvidence, {
+          op: "issue",
+          decision_id: decisionId,
+          trigger: structuredClone(trigger),
+          issue_profile: "dramatic",
+          ...(context.semantic_attempt_limit === undefined
+            ? {}
+            : { semantic_attempt_limit: context.semantic_attempt_limit }),
+          order: decisionOrder,
+          lease_expires_at: expiresAt.toISOString(),
+          max_model_calls: context.max_model_calls,
+        }, decisionState, issued.newState);
+      }
+      database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds, writerEvidence);
+      if (context.semantic_attempt_limit !== undefined) {
+        reply.header("X-COG-Paid-Dispatch", "1");
+        reply.header("X-COG-Cause-Id", proposalHash(context.trigger));
+      }
       reply.status(201);
       return context;
     }));
@@ -2075,11 +3210,29 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(unknownField(actionProposalValidator.errors) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       const proposal = request.body;
-      const decision = verifyDecision(run, request.params.decisionId);
+      let decision = verifyDecision(run, request.params.decisionId);
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
         });
+      }
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, run.state);
+      if (writerBoundary.started) {
+        database.commitState(
+          run.runId,
+          writerBoundary.state,
+          run.state.events.length,
+          run.state.memories.length,
+          {
+            expiredDecisionIds: writerBoundary.expiredDecisionIds,
+            writerEvidence: writerBoundary.writerEvidence,
+          },
+        );
+        decision = verifyDecision({
+          ...run,
+          state: writerBoundary.state,
+          writerEvidence: writerBoundary.writerEvidence,
+        }, request.params.decisionId);
       }
       if (!storedDecisionHasCause(run.state, decision)) {
         throw new AppError("DECISION_EXPIRED", {
@@ -2135,20 +3288,25 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, proposal.proposal_id);
+      let writerEvidence = run.writerEvidence;
+      const record = completedDecisionRecord(run, decision, "model", result);
+      if (writerEvidence !== undefined) {
+        writerEvidence = appendWriterStep(
+          writerEvidence,
+          { op: "model", proposal: structuredClone(proposal) },
+          run.state,
+          applied.newState,
+        );
+        writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
+      }
       database.commitState(run.runId, applied.newState, run.state.events.length, run.state.memories.length, {
         decisionId: decision.decisionId,
         proposal: { proposalId: proposal.proposal_id, proposalHash: hash, result },
         decisionOutcome: {
           kind: "model",
-          value: {
-            actor_id: decision.actorId,
-            reason: decision.reason,
-            source_event_id: decision.sourceEventId,
-            issued_tick: decision.issuedTick,
-            order: decision.order,
-            result,
-          },
+          value: record,
         },
+        writerEvidence,
       });
       return result;
     }),
@@ -2159,45 +3317,74 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     async (request, reply) => withRunLock(request.params.runId, () => {
       const run = continuableRun(request, request.params.runId);
       const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
-      const decision = verifyDecision(run, request.params.decisionId);
-      const decisionState = deferBusyPendingDecisions(run.state);
+      let decision = verifyDecision(run, request.params.decisionId);
+      let decisionState = deferBusyPendingDecisions(run.state);
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
+      decisionState = writerBoundary.state;
+      if (writerBoundary.started) {
+        database.commitState(
+          run.runId,
+          decisionState,
+          run.state.events.length,
+          run.state.memories.length,
+          {
+            expiredDecisionIds: writerBoundary.expiredDecisionIds,
+            writerEvidence: writerBoundary.writerEvidence,
+          },
+        );
+        decision = verifyDecision({
+          ...run,
+          state: decisionState,
+          writerEvidence: writerBoundary.writerEvidence,
+        }, request.params.decisionId);
+      }
       if (!canActorDecideNow(decisionState, decision.actorId)) {
         const requeued = invalidateDecisionLease(decisionState, decision);
+        const writerEvidence = run.writerEvidence === undefined
+          ? undefined
+          : appendWriterStep(run.writerEvidence, {
+              op: "close_lease",
+              decision_id: decision.decisionId,
+              requeue: true,
+            }, decisionState, requeued);
         database.commitState(
           run.runId,
           requeued,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds: [decision.decisionId] },
+          { expiredDecisionIds: [decision.decisionId], writerEvidence },
         );
         return reply.status(204).send();
       }
       if (isDecisionStale(decisionState, staleCheckRecord(decisionState, decision))) {
         throw new AppError("STALE_CONTEXT", { details: { run_id: run.runId, decision_id: decision.decisionId } });
       }
+      const fallbackProposalId = id("prp");
       const applied = applyFallback(
         decisionState,
         decision.decisionId,
-        id("prp"),
+        fallbackProposalId,
         decision.contextDigest,
       );
       if (!applied.ok) throw new AppError(applied.error.code, { violations: applied.error.violations });
       const result = commitResult(decisionState, applied.newState, applied.events, decision.decisionId, null);
+      let writerEvidence = run.writerEvidence;
+      const record = completedDecisionRecord(run, decision, "fallback", result, abandon);
+      if (writerEvidence !== undefined) {
+        writerEvidence = appendWriterStep(writerEvidence, {
+          op: "fallback",
+          decision_id: decision.decisionId,
+          proposal_id: fallbackProposalId,
+        }, decisionState, applied.newState);
+        writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
+      }
       database.commitState(run.runId, applied.newState, decisionState.events.length, decisionState.memories.length, {
         decisionId: decision.decisionId,
         decisionOutcome: {
           kind: "fallback",
-          value: {
-            actor_id: decision.actorId,
-            reason: decision.reason,
-            source_event_id: decision.sourceEventId,
-            issued_tick: decision.issuedTick,
-            order: decision.order,
-            abandon_reason: abandon.reason,
-            attempts_used: abandon.attempts_used,
-            result,
-          },
+          value: record,
         },
+        writerEvidence,
       });
       return result;
     }),
@@ -2225,17 +3412,61 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const label = request.body["label"];
       if (typeof label !== "string" || label.length > 60) throw new AppError("SCHEMA_INVALID");
       const saveId = id("sav");
-      const snapshot = snapshotFor(run, saveId, label, clock.now().toISOString());
-      database.createSave(snapshot, playerId(request), run.state, run.versions, run.initialStarts);
+      const createdAt = clock.now().toISOString();
+      let resumeEvidence: ResumeEvidence;
+      try {
+        resumeEvidence = resumeEvidenceFromState(run.state);
+      } catch (error) {
+        if (error instanceof ResumeEvidenceError && error.restoreIssue !== undefined) {
+          refuseLossyRestore([error.restoreIssue]);
+        }
+        throw error;
+      }
+      const snapshot = snapshotFor(run, saveId, label, createdAt);
+      database.createSave(
+        snapshot,
+        playerId(request),
+        run.state,
+        run.versions,
+        resumeEvidence,
+        run.initialStarts,
+        run.writerEvidence,
+      );
       reply.status(201);
       return { schema_version: "cog.v1", save_id: saveId };
     }));
 
-  app.get<{ Params: { saveId: string } }>("/v1/saves/:saveId/export", async (request) => {
+  app.get<{ Params: { saveId: string }; Querystring: { format?: string } }>(
+    "/v1/saves/:saveId/export",
+    async (request, reply) => {
     const snapshot = database.getSave(request.params.saveId, playerId(request));
     if (snapshot === undefined) throw new AppError("RUN_NOT_FOUND");
     if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
-    return snapshot;
+    if (request.query.format === undefined) return snapshot;
+    if (request.query.format !== "portable") throw new AppError("SCHEMA_INVALID");
+    const evidence = database.getSaveWriterEvidence(request.params.saveId, playerId(request));
+    if (evidence === undefined && legacyRestoreIssues(snapshot).length > 0) {
+      refuseLossyRestore([{
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: "private save boundary has no cold replay transaction evidence",
+      }]);
+    }
+    const portable = evidence === undefined
+      ? snapshot
+      : replayEvidenceForPortable(snapshot, evidence);
+    const validator = validatorFor<ImportBody>("ImportBody");
+    if (!validator(portable)) throw selfCheckFailure("ImportBody", validator.errors);
+    const bytes = utf8Bytes(JSON.stringify(portable)).length;
+    reply.header("X-COG-Portable-Bytes", String(bytes));
+    reply.header("X-COG-Portable-Limit", String(PORTABLE_SAVE_LIMIT_BYTES));
+    if (bytes > PORTABLE_SAVE_LIMIT_BYTES) {
+      throw new AppError("SCHEMA_INVALID", {
+        status: 413,
+        retryable: false,
+        hint: "stop",
+      });
+    }
+    return portable;
   });
 
   // P1 addition: load-in-place is required by spec 5.14/acceptance 5 but is absent from the spec 6.1 endpoint table.
@@ -2253,8 +3484,56 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       ensureSupportedRunVersions(versions);
       const initialStarts = database.getSaveInitialStarts(request.params.saveId, ownerId);
       const savedState = database.getSaveState(request.params.saveId, ownerId);
-      const restored = stateFromSnapshot(snapshot, run.runId, savedState, undefined, versions);
-      database.loadSave(run.runId, restored, snapshot, versions, initialStarts);
+      const storedEvidence = database.getSaveResumeEvidence(request.params.saveId, ownerId);
+      let writerEvidence = database.getSaveWriterEvidence(request.params.saveId, ownerId);
+      if (writerEvidence === undefined && snapshot.versions.contract_revision === "1.1") {
+        writerEvidence = validateVersionedReplay(snapshot).evidence;
+      }
+      let restored: EngineState;
+      const restoreOptions = {
+        rulesetVersion: versions.ruleset_version as RulesetVersion,
+        worldConfig: run.state.worldConfig,
+      };
+      if (storedEvidence !== undefined) {
+        restored = stateFromSnapshotAndResumeEvidence(snapshot, storedEvidence, restoreOptions);
+      } else if (savedStateMatchesSnapshot(savedState, snapshot)) {
+        try {
+          const generatedEvidence = resumeEvidenceFromState(savedState);
+          restored = stateFromSnapshotAndResumeEvidence(snapshot, generatedEvidence, restoreOptions);
+        } catch (error) {
+          if (!(error instanceof ResumeEvidenceError) || error.restoreIssue === undefined) throw error;
+          if (!error.privateStateFallbackAllowed) {
+            refuseLossyRestore([error.restoreIssue]);
+            throw error;
+          }
+          restored = stateFromSnapshot(snapshot, run.runId, savedState, versions);
+          if (restored.world.state_hash !== snapshot.state.state_hash ||
+              stateHash(restored.world) !== snapshot.state.state_hash) {
+            refuseLossyRestore([error.restoreIssue]);
+            throw error;
+          }
+        }
+      } else {
+        refuseLossyRestore(legacyRestoreIssues(snapshot));
+        restored = stateFromSnapshot(snapshot, run.runId, undefined, versions);
+      }
+      if (writerEvidence !== undefined) {
+        writerEvidence = closeWriterLeases(writerEvidence, restored);
+        restored = closeReplayStateLeases(restored);
+        writerEvidence = writerEvidenceWithHighWater(
+          writerEvidence,
+          run.decisionOrderHighWater,
+        );
+      }
+      database.loadSave(
+        run.runId,
+        restored,
+        snapshot,
+        versions,
+        initialStarts,
+        writerEvidence,
+        run.decisionOrderHighWater,
+      );
       return {
         schema_version: "cog.v1",
         run_id: run.runId,
@@ -2266,51 +3545,58 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     });
   });
 
-  app.post("/v1/saves/import", async (request, reply) => {
-    const snapshot = validateBody<SaveSnapshot>("SaveSnapshot", request.body);
+  app.post("/v1/saves/import", { bodyLimit: PORTABLE_SAVE_LIMIT_BYTES }, async (request, reply) => {
+    const body = validateBody<ImportBody>("ImportBody", request.body);
+    const resumed = isRecord(body) && "resume_start" in body
+      ? body as unknown as ResumedLegacyEnvelope
+      : undefined;
+    const restore = resumed === undefined && isRecord(body) && "snapshot" in body
+      ? body as RestoreWithEvidence
+      : undefined;
+    const snapshot = (resumed?.snapshot ?? restore?.snapshot ?? body) as SaveSnapshot;
     const snapshotVersions = versionsFromSnapshot(snapshot);
     validateSnapshotInitialStarts(snapshot);
     ensureSupportedRunVersions(snapshotVersions);
-    rejectUnsupportedRestoreEvidence(snapshot);
-    if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
-    const ownerId = playerId(request);
-    const localSnapshot = database.getSave(snapshot.save_id, ownerId);
-    const exactLocalExport = localSnapshot !== undefined &&
-      canonicalJson(localSnapshot as unknown as CanonicalJsonValue) ===
-        canonicalJson(snapshot as unknown as CanonicalJsonValue);
-    const localState = exactLocalExport
-      ? database.getSaveState(snapshot.save_id, ownerId)
-      : undefined;
-    const versions = exactLocalExport
-      ? database.getSaveVersions(snapshot.save_id, ownerId) ?? snapshotVersions
-      : snapshotVersions;
-    if (exactLocalExport) assertStoredVersionsMatchSnapshot(snapshot, versions);
-    ensureSupportedRunVersions(versions);
-    const initialStarts = exactLocalExport
-      ? database.getSaveInitialStarts(snapshot.save_id, ownerId) ?? snapshot.initial_starts
-      : snapshot.initial_starts;
-    const knownOpenLeaseSources = new Map<string, Set<string>>();
-    if (savedStateMatchesSnapshot(localState, snapshot)) {
-      for (const decision of Object.values(localState.runtime.decisions)) {
-        const sourceEventId = decision.trigger.source_event_id;
-        if (sourceEventId === null) continue;
-        const sources = knownOpenLeaseSources.get(decision.actorId) ?? new Set<string>();
-        sources.add(sourceEventId);
-        knownOpenLeaseSources.set(decision.actorId, sources);
+    if (!snapshotHistoryIsValid(snapshot)) replayMismatch("snapshot event or chain history mismatch");
+    let restored: ValidatedPortableReplay | undefined;
+    if (resumed !== undefined) {
+      restored = validateResumedReplay(resumed);
+    } else if (restore !== undefined) {
+      if (snapshot.initial_starts !== undefined &&
+          !canonicalEqual(snapshot.initial_starts, restore.initial_starts)) {
+        replayMismatch("inner and outer initial_starts mismatch");
       }
+      if (snapshot.replay_trace !== undefined &&
+          !canonicalEqual(snapshot.replay_trace, restore.replay_trace)) {
+        replayMismatch("inner and outer replay_trace mismatch");
+      }
+      restored = validateRestoreReplay(restore);
+    } else if (snapshot.versions.contract_revision === "1.1") {
+      restored = validateVersionedReplay(snapshot);
+    } else {
+      refuseLossyRestore(legacyRestoreIssues(snapshot));
     }
+    const ownerId = playerId(request);
+    const versions = snapshotVersions;
+    ensureSupportedRunVersions(versions);
+    const initialStarts = restored?.initialStarts ?? snapshot.initial_starts;
     const runId = id("run");
     const saveId = id("sav");
     const createdAt = clock.now().toISOString();
-    const state = stateFromSnapshot(
+    let sourceState = restored?.state ?? stateFromSnapshot(
       snapshot,
-      runId,
+      snapshot.run_id,
       undefined,
-      knownOpenLeaseSources,
       versions,
-      exactLocalExport ? localState?.worldConfig : undefined,
+      undefined,
     );
-    const importedSnapshot: SaveSnapshot = {
+    let writerEvidence = restored?.evidence;
+    if (writerEvidence !== undefined) {
+      writerEvidence = closeWriterLeases(writerEvidence, sourceState);
+      sourceState = closeReplayStateLeases(sourceState);
+    }
+    const state = remapEngineState(sourceState, runId);
+    let importedSnapshot: SaveSnapshot = {
       ...snapshot,
       save_id: saveId,
       run_id: runId,
@@ -2319,6 +3605,24 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       events: state.events,
       event_chain_head: state.eventChainHead,
     };
+    let orderHighWater = 0;
+    if (writerEvidence !== undefined) {
+      orderHighWater = replayOrderHighWater(writerTraces(writerEvidence));
+      writerEvidence = rebindResumedEvidence(
+        writerEvidence,
+        snapshot,
+        runId,
+        saveId,
+        createdAt,
+      );
+      writerEvidence = appendWriterSegment(writerEvidence, state, orderHighWater);
+      importedSnapshot = attachVersionedEvidence(
+        importedSnapshot,
+        state,
+        writerEvidence,
+        initialStarts,
+      );
+    }
     if (!saveSnapshotValidator(importedSnapshot) || !snapshotHistoryIsValid(importedSnapshot)) {
       throw new AppError("INTERNAL");
     }
@@ -2331,6 +3635,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       createdAt,
       versions,
       initialStarts,
+      writerEvidence,
+      orderHighWater,
     );
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };

@@ -4,7 +4,8 @@
     "rootDir": ".",
     "types": [
       "node"
-    ]
+    ],
+    "erasableSyntaxOnly": true
   },
   "include": [
     "src/**/*.ts",

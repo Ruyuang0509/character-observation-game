@@ -277,7 +277,7 @@ function restoreLastExclusivePosition(
 ): void {
   const character = characterById(draft, actorId);
   const fallback = action.lastExclusivePosition;
-  if (character === undefined || fallback === undefined ||
+  if (character === undefined || fallback === undefined || fallback === null ||
       !isOccupiedByOther(draft, actorId, character.position) ||
       isOccupiedByOther(draft, actorId, fallback) ||
       isReservedByOther(draft, actorId, fallback) ||

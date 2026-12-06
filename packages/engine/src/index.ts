@@ -104,6 +104,12 @@ export {
 } from "./rulesets.js";
 export { SeededRng } from "./rng.js";
 export {
+  ResumeEvidenceError,
+  resumeEvidenceFromState,
+  stateFromSnapshotAndResumeEvidence,
+  type ResumeEvidenceRestoreOptions,
+} from "./resume-evidence.js";
+export {
   enqueuePendingDecision,
   type EnqueuePendingDecisionOptions,
 } from "./mutations.js";
@@ -152,6 +158,14 @@ export {
   withStateHash,
 } from "./state.js";
 export { computePendingDecisions } from "./triggers.js";
+export {
+  appendReplayDecisionRecord,
+  appendReplayStep,
+  createReplayTrace,
+  replayOpenLeases,
+  replayOrderHighWater,
+  type ReplayOpenLease,
+} from "./replay.js";
 export type {
   AdvanceOptions,
   AdvanceResult,

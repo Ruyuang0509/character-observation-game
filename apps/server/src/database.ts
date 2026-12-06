@@ -3,7 +3,11 @@ import Database from "better-sqlite3";
 import type {
   CommitResult,
   DecisionContext,
+  DramaticDecisionRecord,
   Memory,
+  ReplayTrace,
+  ResumeStart,
+  ResumeEvidence,
   ResolvedStart,
   SaveSnapshot,
   UsageReport,
@@ -11,6 +15,7 @@ import type {
 import {
   EMPTY_EVENT_CHAIN_HASH,
   nextEventChainHash,
+  resumeEvidenceFromState,
   type CanonicalJsonValue,
   type EngineState,
 } from "@cog/engine";
@@ -28,6 +33,9 @@ interface RunRow {
   scheduler_mode: SchedulerMode | null;
   versions_json: string;
   initial_starts_json: string | null;
+  writer_evidence_json: string | null;
+  writer_started: number;
+  decision_order_high_water: number;
 }
 
 interface DecisionRow {
@@ -65,9 +73,30 @@ interface SaveRow {
   player_id: string;
   snapshot_json: string;
   engine_state_json: string | null;
+  resume_evidence_json: string | null;
   versions_json: string | null;
   initial_starts_json: string | null;
+  writer_evidence_json: string | null;
 }
+
+export type WriterEvidence =
+  | {
+      readonly kind: "1.1";
+      readonly replayTrace: ReplayTrace;
+      readonly replaySegments: readonly ReplayTrace[];
+    }
+  | {
+      readonly kind: "restore";
+      readonly initialStarts: readonly ResolvedStart[];
+      readonly replayTrace: ReplayTrace;
+      readonly replaySegments: readonly ReplayTrace[];
+    }
+  | {
+      readonly kind: "resumed";
+      readonly prefixSnapshot: SaveSnapshot;
+      readonly resumeStart: ResumeStart;
+      readonly replaySegments: readonly ReplayTrace[];
+    };
 
 export type SchedulerMode = "paid" | "mock";
 
@@ -147,6 +176,9 @@ export interface StoredRun {
   readonly schedulerMode: SchedulerMode;
   readonly versions: RunVersions;
   readonly initialStarts: readonly ResolvedStart[] | undefined;
+  readonly writerEvidence: WriterEvidence | undefined;
+  readonly writerStarted: boolean;
+  readonly decisionOrderHighWater: number;
 }
 
 export interface StoredDecision {
@@ -295,6 +327,7 @@ export interface CommitStateOptions {
     readonly kind: string;
     readonly value: unknown;
   };
+  readonly writerEvidence?: WriterEvidence | undefined;
 }
 
 const EMPTY_USAGE: UsageReport = {
@@ -307,6 +340,20 @@ const EMPTY_USAGE: UsageReport = {
 function usageTokenTotal(usage: UsageReport): number {
   return usage.input_tokens + usage.output_tokens +
     (usage.cache_read_input_tokens ?? 0) + (usage.cache_write_input_tokens ?? 0);
+}
+
+function decisionRecordForRun(
+  record: DramaticDecisionRecord,
+  runId: string,
+): DramaticDecisionRecord {
+  return {
+    ...structuredClone(record),
+    result: {
+      ...structuredClone(record.result),
+      run_id: runId,
+      events: record.result.events.map((event) => ({ ...event, run_id: runId })),
+    },
+  } as DramaticDecisionRecord;
 }
 
 function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageReport {
@@ -419,6 +466,18 @@ function parsedInitialStarts(value: string | null | undefined): readonly Resolve
     : JSON.parse(value) as ResolvedStart[];
 }
 
+function parsedWriterEvidence(value: string | null | undefined): WriterEvidence | undefined {
+  return value === undefined || value === null || value === ""
+    ? undefined
+    : JSON.parse(value) as WriterEvidence;
+}
+
+function writerEvidenceTraces(evidence: WriterEvidence): readonly ReplayTrace[] {
+  return evidence.kind === "resumed"
+    ? evidence.replaySegments
+    : [evidence.replayTrace, ...evidence.replaySegments];
+}
+
 function parseRun(row: RunRow): StoredRun {
   const parsedState = JSON.parse(row.state_json) as EngineState;
   // A persisted state without a private ruleset marker predates rs_m6.3.
@@ -441,6 +500,9 @@ function parseRun(row: RunRow): StoredRun {
     schedulerMode: row.scheduler_mode ?? "paid",
     versions: parsedVersions(row.versions_json, state),
     initialStarts: parsedInitialStarts(row.initial_starts_json),
+    writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
+    writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
+    decisionOrderHighWater: row.decision_order_high_water,
   };
 }
 
@@ -562,7 +624,10 @@ export class GameDatabase {
         timeline_generation INTEGER NOT NULL DEFAULT 0,
         scheduler_mode TEXT NOT NULL DEFAULT 'paid' CHECK (scheduler_mode IN ('paid', 'mock')),
         versions_json TEXT NOT NULL DEFAULT '',
-        initial_starts_json TEXT
+        initial_starts_json TEXT,
+        writer_evidence_json TEXT,
+        writer_started INTEGER NOT NULL DEFAULT 0,
+        decision_order_high_water INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS events (
         run_id TEXT NOT NULL,
@@ -620,9 +685,19 @@ export class GameDatabase {
         run_id TEXT NOT NULL,
         snapshot_json TEXT NOT NULL,
         engine_state_json TEXT,
+        resume_evidence_json TEXT,
         versions_json TEXT,
         initial_starts_json TEXT,
+        writer_evidence_json TEXT,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS decision_records (
+        run_id TEXT NOT NULL,
+        segment_index INTEGER NOT NULL,
+        decision_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (run_id, segment_index, decision_id),
+        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS run_budgets (
         run_id TEXT PRIMARY KEY,
@@ -683,13 +758,21 @@ export class GameDatabase {
     this.ensureColumn("decisions", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("decisions", "source_event_json", "TEXT");
     this.ensureColumn("saves", "engine_state_json", "TEXT");
+    this.ensureColumn("saves", "resume_evidence_json", "TEXT");
     this.ensureColumn("saves", "versions_json", "TEXT");
     this.ensureColumn("saves", "initial_starts_json", "TEXT");
+    this.ensureColumn("saves", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "timeline_generation", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "scheduler_mode", "TEXT NOT NULL DEFAULT 'paid'");
     this.ensureColumn("runs", "versions_json", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "initial_starts_json", "TEXT");
+    this.ensureColumn("runs", "writer_evidence_json", "TEXT");
+    this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
+    this.raw.prepare(
+      "UPDATE runs SET writer_started = 1 WHERE writer_evidence_json IS NOT NULL",
+    ).run();
     this.raw.prepare("UPDATE runs SET scheduler_mode = 'paid' WHERE scheduler_mode IS NULL").run();
     const maxTokensAdded = this.ensureColumn(
       "run_budgets",
@@ -906,6 +989,25 @@ export class GameDatabase {
       .run(token, playerId, createdAt);
   }
 
+  private syncDecisionRecordsUnsafe(runId: string, evidence: WriterEvidence | undefined): void {
+    this.raw.prepare("DELETE FROM decision_records WHERE run_id = ?").run(runId);
+    if (evidence === undefined) return;
+    const insert = this.raw.prepare(`
+      INSERT INTO decision_records(run_id, segment_index, decision_id, record_json)
+      VALUES (?, ?, ?, ?)
+    `);
+    writerEvidenceTraces(evidence).forEach((trace, segmentIndex) => {
+      for (const record of trace.decision_records ?? []) {
+        insert.run(
+          runId,
+          segmentIndex,
+          record.decision_id,
+          JSON.stringify(decisionRecordForRun(record, runId)),
+        );
+      }
+    });
+  }
+
   createRun(
     runId: string,
     playerId: string,
@@ -915,13 +1017,16 @@ export class GameDatabase {
     versions: RunVersions,
     initialStarts?: readonly ResolvedStart[],
     schedulerMode: SchedulerMode = "paid",
+    writerEvidence?: WriterEvidence,
+    decisionOrderHighWater = 0,
   ): void {
     const transaction = this.raw.transaction(() => {
       this.raw.prepare(`
         INSERT INTO runs(
           run_id, player_id, seed, state_json, usage_json, created_at,
-          timeline_id, timeline_generation, scheduler_mode, versions_json, initial_starts_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+          timeline_id, timeline_generation, scheduler_mode, versions_json, initial_starts_json,
+          writer_evidence_json, writer_started, decision_order_high_water
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
       `).run(
         runId,
         playerId,
@@ -933,6 +1038,9 @@ export class GameDatabase {
         schedulerMode,
         JSON.stringify(versions),
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
+        writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
+        decisionOrderHighWater,
       );
       this.raw.prepare(`
         INSERT INTO run_budgets(
@@ -944,6 +1052,7 @@ export class GameDatabase {
         this.#defaultBudgetLimits.maxUsdNanos,
         this.#defaultBudgetLimits.maxTokens,
       );
+      this.syncDecisionRecordsUnsafe(runId, writerEvidence);
     });
     transaction();
   }
@@ -1340,9 +1449,11 @@ export class GameDatabase {
 
   nextDecisionOrder(runId: string): number {
     const row = this.raw.prepare(`
-      SELECT COALESCE(MAX(decision_order), COUNT(*)) AS decision_order
-      FROM decisions WHERE run_id = ?
-    `).get(runId) as { decision_order: number };
+      SELECT MAX(
+        COALESCE((SELECT MAX(decision_order) FROM decisions WHERE run_id = ?), 0),
+        COALESCE((SELECT decision_order_high_water FROM runs WHERE run_id = ?), 0)
+      ) AS decision_order
+    `).get(runId, runId) as { decision_order: number };
     return row.decision_order + 1;
   }
 
@@ -1351,10 +1462,22 @@ export class GameDatabase {
     state: EngineState,
     decision: StoredDecision,
     expiredDecisionIds: readonly string[] = [],
+    writerEvidence?: WriterEvidence,
   ): void {
     const transaction = this.raw.transaction(() => {
-      this.raw.prepare("UPDATE runs SET state_json = ? WHERE run_id = ?")
-        .run(JSON.stringify(state), runId);
+      this.raw.prepare(`
+        UPDATE runs SET state_json = ?,
+          writer_evidence_json = ?,
+          writer_started = MAX(writer_started, ?),
+          decision_order_high_water = MAX(decision_order_high_water, ?)
+        WHERE run_id = ?
+      `).run(
+        JSON.stringify(state),
+        writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
+        decision.order,
+        runId,
+      );
       this.expireDecisionRows(expiredDecisionIds);
       this.raw.prepare(`
         INSERT INTO decisions(
@@ -1382,6 +1505,7 @@ export class GameDatabase {
         decision.timelineId,
         decision.sourceEvent === null ? null : JSON.stringify(decision.sourceEvent),
       );
+      this.syncDecisionRecordsUnsafe(runId, writerEvidence);
     });
     transaction();
   }
@@ -1409,7 +1533,10 @@ export class GameDatabase {
   }
 
   openDecisions(runId: string): StoredDecision[] {
-    return (this.raw.prepare("SELECT * FROM decisions WHERE run_id = ? AND status = 'open'")
+    return (this.raw.prepare(
+      "SELECT * FROM decisions WHERE run_id = ? AND status = 'open' " +
+      "ORDER BY decision_order, decision_id",
+    )
       .all(runId) as DecisionRow[]).map(parseDecision);
   }
 
@@ -1429,8 +1556,30 @@ export class GameDatabase {
   commitState(runId: string, state: EngineState, oldEventCount: number, oldMemoryCount: number, options: CommitStateOptions = {}): void {
     const newEventRows = eventsWithChainHashes(state.events).slice(oldEventCount);
     const transaction = this.raw.transaction(() => {
-      this.raw.prepare("UPDATE runs SET state_json = ? WHERE run_id = ?")
-        .run(JSON.stringify(state), runId);
+      const previous = this.raw.prepare("SELECT state_json, writer_evidence_json FROM runs WHERE run_id = ?")
+        .get(runId) as { state_json: string; writer_evidence_json: string | null } | undefined;
+      const previousState = previous === undefined ? undefined : JSON.parse(previous.state_json) as EngineState;
+      const unrecordedWorldBatch = options.writerEvidence === undefined &&
+        previous?.writer_evidence_json !== null &&
+        previousState !== undefined &&
+        (previousState.world.state_version !== state.world.state_version ||
+          previousState.world.state_hash !== state.world.state_hash ||
+          previousState.eventChainHead !== state.eventChainHead);
+      if (options.writerEvidence !== undefined || unrecordedWorldBatch) {
+        this.raw.prepare(
+          "UPDATE runs SET state_json = ?, writer_evidence_json = ?, " +
+          "writer_started = MAX(writer_started, ?) WHERE run_id = ?",
+        )
+          .run(
+            JSON.stringify(state),
+            options.writerEvidence === undefined ? null : JSON.stringify(options.writerEvidence),
+            options.writerEvidence === undefined ? 0 : 1,
+            runId,
+          );
+      } else {
+        this.raw.prepare("UPDATE runs SET state_json = ? WHERE run_id = ?")
+          .run(JSON.stringify(state), runId);
+      }
       const eventInsert = this.raw.prepare(`
         INSERT INTO events(run_id, seq, event_json, chain_hash) VALUES (?, ?, ?, ?)
       `);
@@ -1463,6 +1612,9 @@ export class GameDatabase {
           JSON.stringify(options.proposal.result),
           new Date().toISOString(),
         );
+      }
+      if (options.writerEvidence !== undefined || unrecordedWorldBatch) {
+        this.syncDecisionRecordsUnsafe(runId, options.writerEvidence);
       }
     });
     transaction();
@@ -1501,29 +1653,32 @@ export class GameDatabase {
     playerId: string,
     state: EngineState,
     versions: RunVersions,
+    resumeEvidence: ResumeEvidence,
     initialStarts?: readonly ResolvedStart[],
+    writerEvidence?: WriterEvidence,
   ): void {
     this.raw.prepare(`
       INSERT INTO saves(
         save_id, player_id, run_id, snapshot_json, engine_state_json,
-        versions_json, initial_starts_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        resume_evidence_json, versions_json, initial_starts_json, writer_evidence_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       snapshot.save_id,
       playerId,
       snapshot.run_id,
       JSON.stringify(snapshot),
       JSON.stringify(state),
+      JSON.stringify(resumeEvidence),
       JSON.stringify(versions),
       initialStarts === undefined ? null : JSON.stringify(initialStarts),
+      writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
       snapshot.created_at,
     );
   }
 
   getSave(saveId: string, playerId: string): SaveSnapshot | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
-      FROM saves WHERE save_id = ? AND player_id = ?
+      SELECT * FROM saves WHERE save_id = ? AND player_id = ?
     `)
       .get(saveId, playerId) as SaveRow | undefined;
     return row === undefined ? undefined : JSON.parse(row.snapshot_json) as SaveSnapshot;
@@ -1531,18 +1686,25 @@ export class GameDatabase {
 
   getSaveState(saveId: string, playerId: string): EngineState | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
-      FROM saves WHERE save_id = ? AND player_id = ?
+      SELECT * FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     return row?.engine_state_json === null || row?.engine_state_json === undefined
       ? undefined
       : JSON.parse(row.engine_state_json) as EngineState;
   }
 
+  getSaveResumeEvidence(saveId: string, playerId: string): ResumeEvidence | undefined {
+    const row = this.raw.prepare(`
+      SELECT * FROM saves WHERE save_id = ? AND player_id = ?
+    `).get(saveId, playerId) as SaveRow | undefined;
+    return row?.resume_evidence_json === null || row?.resume_evidence_json === undefined
+      ? undefined
+      : JSON.parse(row.resume_evidence_json) as ResumeEvidence;
+  }
+
   getSaveVersions(saveId: string, playerId: string): RunVersions | undefined {
     const row = this.raw.prepare(`
-      SELECT snapshot_json, engine_state_json, versions_json, initial_starts_json, player_id
-      FROM saves WHERE save_id = ? AND player_id = ?
+      SELECT * FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     if (row === undefined) return undefined;
     if (row.versions_json !== null && row.versions_json !== "") {
@@ -1562,12 +1724,25 @@ export class GameDatabase {
 
   getSaveInitialStarts(saveId: string, playerId: string): readonly ResolvedStart[] | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
-      FROM saves WHERE save_id = ? AND player_id = ?
+      SELECT * FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     if (row === undefined) return undefined;
     return parsedInitialStarts(row.initial_starts_json) ??
       (JSON.parse(row.snapshot_json) as SaveSnapshot).initial_starts;
+  }
+
+  getSaveWriterEvidence(saveId: string, playerId: string): WriterEvidence | undefined {
+    const row = this.raw.prepare("SELECT * FROM saves WHERE save_id = ? AND player_id = ?")
+      .get(saveId, playerId) as SaveRow | undefined;
+    return parsedWriterEvidence(row?.writer_evidence_json);
+  }
+
+  decisionRecords(runId: string): DramaticDecisionRecord[] {
+    const rows = this.raw.prepare(`
+      SELECT record_json FROM decision_records WHERE run_id = ?
+      ORDER BY segment_index, rowid
+    `).all(runId) as Array<{ record_json: string }>;
+    return rows.map((row) => JSON.parse(row.record_json) as DramaticDecisionRecord);
   }
 
   loadSave(
@@ -1576,6 +1751,8 @@ export class GameDatabase {
     snapshot: SaveSnapshot,
     versions: RunVersions,
     initialStarts?: readonly ResolvedStart[],
+    writerEvidence?: WriterEvidence,
+    decisionOrderHighWater = 0,
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
@@ -1587,7 +1764,9 @@ export class GameDatabase {
       this.raw.prepare(`
         UPDATE runs
         SET seed = ?, state_json = ?, timeline_id = ?, timeline_generation = ?,
-            versions_json = ?, initial_starts_json = ?
+            versions_json = ?, initial_starts_json = ?, writer_evidence_json = ?,
+            writer_started = MAX(writer_started, ?),
+            decision_order_high_water = MAX(decision_order_high_water, ?)
         WHERE run_id = ?
       `).run(
         snapshot.seed,
@@ -1596,6 +1775,9 @@ export class GameDatabase {
         nextGeneration,
         JSON.stringify(versions),
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
+        writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
+        decisionOrderHighWater,
         runId,
       );
 
@@ -1631,6 +1813,7 @@ export class GameDatabase {
           deleteProposal.run(runId, row.proposal_id);
         }
       }
+      this.syncDecisionRecordsUnsafe(runId, writerEvidence);
     });
     transaction();
   }
@@ -1644,10 +1827,24 @@ export class GameDatabase {
     createdAt: string,
     versions: RunVersions,
     initialStarts?: readonly ResolvedStart[],
+    writerEvidence?: WriterEvidence,
+    decisionOrderHighWater = 0,
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
+    const resumeEvidence = resumeEvidenceFromState(state);
     const transaction = this.raw.transaction(() => {
-      this.createRun(runId, playerId, seed, state, createdAt, versions, initialStarts);
+      this.createRun(
+        runId,
+        playerId,
+        seed,
+        state,
+        createdAt,
+        versions,
+        initialStarts,
+        "paid",
+        writerEvidence,
+        decisionOrderHighWater,
+      );
       const eventInsert = this.raw.prepare(`
         INSERT INTO events(run_id, seq, event_json, chain_hash) VALUES (?, ?, ?, ?)
       `);
@@ -1660,7 +1857,15 @@ export class GameDatabase {
       for (const memory of state.memories) {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
-      this.createSave(snapshot, playerId, state, versions, initialStarts);
+      this.createSave(
+        snapshot,
+        playerId,
+        state,
+        versions,
+        resumeEvidence,
+        initialStarts,
+        writerEvidence,
+      );
     });
     transaction();
   }

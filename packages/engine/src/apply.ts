@@ -61,7 +61,7 @@ function releaseAction(
         !isOccupiedByOther(draft, characterId, tile) &&
         !isReservedByOther(draft, characterId, tile));
     const fallback = forward ?? runtime.lastExclusivePosition;
-    if (fallback !== undefined &&
+    if (fallback !== undefined && fallback !== null &&
         !isOccupiedByOther(draft, characterId, fallback) &&
         !isReservedByOther(draft, characterId, fallback)) {
       replaceCharacter(draft, characterId, (entry) => ({
