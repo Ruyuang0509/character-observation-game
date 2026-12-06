@@ -1,0 +1,624 @@
+{
+  "schema_version": "legacy-baseline-manifest.v1",
+  "writers": [
+    {
+      "commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "server_source": ".codex-run/legacy/87c5eda/apps/server/src/server.ts",
+      "mock_provider_source": ".codex-run/legacy/87c5eda/apps/web/src/mock-provider.ts"
+    },
+    {
+      "commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "server_source": ".codex-run/legacy/42d04b5/apps/server/src/server.ts",
+      "mock_provider_source": ".codex-run/legacy/42d04b5/apps/web/src/mock-provider.ts"
+    }
+  ],
+  "seeds": [
+    "5f2c9a7e13b40d68",
+    "a17c0de5b1a5e001"
+  ],
+  "search_limit_ticks_per_seed": 2000,
+  "files": [
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-digests.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "digests",
+      "bytes": 394612,
+      "sha256": "7878f767f95464221e9e08662feaca5494fc21de448f6461fe437c0da334b95b",
+      "description": "Independent response-time digest list with 1725 committed batches."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-divergence.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "divergence",
+      "bytes": 73257,
+      "sha256": "f9432b47cac0ac37b375b0d1c11f8a47a4327e4607ac2db8075d0cfa21cbf81c",
+      "description": "Current rs_m6.3 replay first diverged at state_version 181."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-001.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 863484,
+      "sha256": "b0976df200ec4d4ca10ea7d28d3f0a7806f57b03e72f499dd21f02c5fee5b9a7",
+      "description": "Transaction tape segment 1/14, exchanges 0-308."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-002.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 868671,
+      "sha256": "52b4eb46a4a9079ce54d0426a3200e34a4f8db9318cf867b8f489144a4054a88",
+      "description": "Transaction tape segment 2/14, exchanges 309-453."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-003.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 859892,
+      "sha256": "6554a8d8913f9554fbd85c64929ada32ad00d7e2d9abc503e03212672bb07a63",
+      "description": "Transaction tape segment 3/14, exchanges 454-630."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-004.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 859571,
+      "sha256": "19a44ce92c75cf126d5d25f57191da808e5b9918f55d5943c183d9a9a45db4a0",
+      "description": "Transaction tape segment 4/14, exchanges 631-798."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-005.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 868690,
+      "sha256": "847e77bba926ca9d61eed3d4bca1aa592ebd01bd728da497e8edbd8947e74b74",
+      "description": "Transaction tape segment 5/14, exchanges 799-971."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-006.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 860697,
+      "sha256": "bd2577aa5965b67ec9cf9bd4233371d879bf838bf96ed30a209e8650675c8ea0",
+      "description": "Transaction tape segment 6/14, exchanges 972-1144."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-007.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 868124,
+      "sha256": "fb73b1621ababfb50944586aeed6fafb74d1bd2ab5df8fdea97236b01d8e982d",
+      "description": "Transaction tape segment 7/14, exchanges 1145-1317."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-008.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 868579,
+      "sha256": "2fbcd9111a67f7db4f6cf5fed2bc60d514c1b09d4cede5576f4fdb09b1d932af",
+      "description": "Transaction tape segment 8/14, exchanges 1318-1486."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-009.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 865459,
+      "sha256": "e9eab6c8d8862378b780c40e8d3858a1f5960957aa88d246dfbc50efdc5f9462",
+      "description": "Transaction tape segment 9/14, exchanges 1487-1649."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-010.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 858759,
+      "sha256": "dd6523e06fdc8a437bfd1826d76c39be4f204fb6adfb721c1a874d6f2bc85830",
+      "description": "Transaction tape segment 10/14, exchanges 1650-1821."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-011.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 867884,
+      "sha256": "50d27c36545102d7a1ecd246c1f5dd527c34e309fbdc1d203ba40afb9e563c6a",
+      "description": "Transaction tape segment 11/14, exchanges 1822-2000."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-012.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 863710,
+      "sha256": "aa88a74f2fa7cf15f969876f615fbb14ac7e17488a86ff1c2c8379b8a0a6165e",
+      "description": "Transaction tape segment 12/14, exchanges 2001-2176."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-013.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 864487,
+      "sha256": "b25e9f848cd90b6e316fee1188a6cdd64fcbe2570f9b7ae8ebbcbf7308291259",
+      "description": "Transaction tape segment 13/14, exchanges 2177-2343."
+    },
+    {
+      "path": "42d04b5-5f2c9a7e13b40d68-tape-014.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 789632,
+      "sha256": "8d56c386d0bcc67c03378a6827c33b6377980b60e1dc74e315242a4abce6905d",
+      "description": "Transaction tape segment 14/14, exchanges 2344-2504."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-digests.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "digests",
+      "bytes": 441260,
+      "sha256": "18a5bd1a91e3f2d8a1774b7d0aec4cd793347534c888dd6dabe68e875d76a978",
+      "description": "Independent response-time digest list with 1926 committed batches."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-001.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 866777,
+      "sha256": "a983a193934acac0e5c7451fd5e37a4a864e51b5a854df19f4002379f124eabd",
+      "description": "Transaction tape segment 1/18, exchanges 0-164."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-002.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 866625,
+      "sha256": "241000f3e47c71d371bb7c1eac814cbb31dfa4d626cbdacf2ffd022714476f55",
+      "description": "Transaction tape segment 2/18, exchanges 165-346."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-003.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 859659,
+      "sha256": "83751459da4c84aedb87295d364a87862331f1754daf525af402d0e9a896f92d",
+      "description": "Transaction tape segment 3/18, exchanges 347-523."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-004.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 863493,
+      "sha256": "ef8d393f722517407363f336f276520d191604e6f47baf36f0332d46bae12c20",
+      "description": "Transaction tape segment 4/18, exchanges 524-697."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-005.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 860859,
+      "sha256": "b01c2747086cca034e54e97d03b0329d4907fc0af84f59088226c1fb253a95be",
+      "description": "Transaction tape segment 5/18, exchanges 698-871."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-006.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865577,
+      "sha256": "35ff92609ea01e0b054c567cc3ea955f9368cf8fcab520f4734e9b7b16a58cb6",
+      "description": "Transaction tape segment 6/18, exchanges 872-1040."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-007.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 863735,
+      "sha256": "1f490c75b00847473db60c081f31e0ed38eaa6bd9337db2983c890fca8fa7f15",
+      "description": "Transaction tape segment 7/18, exchanges 1041-1222."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-008.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 867181,
+      "sha256": "60487b4a8b390f801bd84ee52b2d100886a02deef6079f2533d7c004cfe0f717",
+      "description": "Transaction tape segment 8/18, exchanges 1223-1393."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-009.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 858343,
+      "sha256": "48f1f24ce0284203693a116893212b93a029101be5c77d5085e38d098c42208d",
+      "description": "Transaction tape segment 9/18, exchanges 1394-1555."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-010.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 867446,
+      "sha256": "df0c490819ac194549498488fa884aecc11d68fafdc73336085db4b4f693d596",
+      "description": "Transaction tape segment 10/18, exchanges 1556-1721."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-011.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865953,
+      "sha256": "15f9c9951a56c00989f0bb78a0a5f9ac22ec08e009180413a8ed4f6ce58296a8",
+      "description": "Transaction tape segment 11/18, exchanges 1722-1891."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-012.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865852,
+      "sha256": "9a69c7a26d7d9e2227b3a929ae54ceaff9052f3b0fc293b0177b9751645de8cd",
+      "description": "Transaction tape segment 12/18, exchanges 1892-2060."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-013.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 868149,
+      "sha256": "ee4fd4d682e97aca1f9a41e05488c8dd41dc9543db5007043f09d37b80391b52",
+      "description": "Transaction tape segment 13/18, exchanges 2061-2224."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-014.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865756,
+      "sha256": "d4f085dc989bd10fde267ff98269c1dc8d903384a71bd8526afeccd53d238e57",
+      "description": "Transaction tape segment 14/18, exchanges 2225-2386."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-015.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865631,
+      "sha256": "dcf604064247af0d7b47a56e1c00bc486521f6346393d764cb74348ae60ec5c2",
+      "description": "Transaction tape segment 15/18, exchanges 2387-2552."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-016.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 860941,
+      "sha256": "952c5e4c86483018d4e3edc3df1f7be3dbe6a380526dd53545ce2604c6d8661f",
+      "description": "Transaction tape segment 16/18, exchanges 2553-2707."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-017.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 868144,
+      "sha256": "8191fd0e0ee380469d4651d9aa2389fee0429266f47910bce10d128a6bd3b295",
+      "description": "Transaction tape segment 17/18, exchanges 2708-2871."
+    },
+    {
+      "path": "42d04b5-a17c0de5b1a5e001-tape-018.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 74135,
+      "sha256": "17d841d1491e2a24be0b3873380ec411468dd822cae4151886c385787a6e42bf",
+      "description": "Transaction tape segment 18/18, exchanges 2872-2887."
+    },
+    {
+      "path": "42d04b5-snapshot-a.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-a",
+      "bytes": 15246,
+      "sha256": "281e69a5a870cd684c99dd7fa93ce31842a439e5c960f8183261f0656e4f0683",
+      "description": "建局及 claim 後、第一次 advance 前的普通切點；沒有進行中的動作或事件。"
+    },
+    {
+      "path": "42d04b5-snapshot-b.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-b",
+      "bytes": 65879,
+      "sha256": "39417b4ad9e381550b15473c465525bfe6915dc12c024146cda6d53595c8a63c",
+      "description": "角色 chr_azhe 正在執行非發話動作 move_to；意圖由 evt_000069 設定，完成事件尚未發生。"
+    },
+    {
+      "path": "42d04b5-snapshot-c.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-c",
+      "bytes": 197987,
+      "sha256": "e053c5bc015faf99262d76e89d6c28b7f9355788459e6f4437740adc921b1661",
+      "description": "chr_xiaoqing 的原承諾路徑含 chr_wenwen 當下佔用格 15,5；path_rerouted 後仍在行走。"
+    },
+    {
+      "path": "42d04b5-snapshot-d.json",
+      "writer_commit": "42d04b5",
+      "ruleset": "rs_m6.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "snapshot-d",
+      "bytes": 68414,
+      "sha256": "b5b2bc68ba8aca7b734e79bd87e57ae01f3a072023e3bf1b0332e6d371ee80e0",
+      "description": "itm_umbrella 的 built-in owner 是 chr_azhe，公開狀態的 holder 已是 chr_wenwen。"
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-digests.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "digests",
+      "bytes": 182023,
+      "sha256": "d9ecbbb06d784d8ce8caf8f2621defce3529efce0720970d69a4643291b77c31",
+      "description": "Independent response-time digest list with 801 committed batches."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-divergence.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "divergence",
+      "bytes": 1177,
+      "sha256": "46db1ccc6f038083e9a453d2a2eb7bf1363801f72f168f4fd5e6cc851d098643",
+      "description": "Current rs_m6.3 replay first diverged at state_version 0."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-001.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 859533,
+      "sha256": "9d38eb8fd6ee4aae8da23d81c9ab15af0f2c72fe8ac63f19943f678a443521ef",
+      "description": "Transaction tape segment 1/8, exchanges 0-181."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-002.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 865991,
+      "sha256": "05a742ec2d988634887cc287921bac74efccc006a4fa6e5461cc93d71901b520",
+      "description": "Transaction tape segment 2/8, exchanges 182-358."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-003.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 862852,
+      "sha256": "68a8bf32301032fc504ffeddb150e00aef64f82a0aa95d531d882e9000d18600",
+      "description": "Transaction tape segment 3/8, exchanges 359-523."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-004.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 868660,
+      "sha256": "71e45c338b3b3e9e81547dbf7365447819fea43466f27fe68aa891ed16a37d68",
+      "description": "Transaction tape segment 4/8, exchanges 524-689."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-005.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 863996,
+      "sha256": "4c97036b645b8aec297bc651775f554073f6958b0dfc2436894cfcdea711bfca",
+      "description": "Transaction tape segment 5/8, exchanges 690-856."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-006.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 866392,
+      "sha256": "7a79e5b65bc1a4f9bcd9d17dfa85fea3183d77a77bbee87ec709de176eaf58a1",
+      "description": "Transaction tape segment 6/8, exchanges 857-1019."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-007.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 867748,
+      "sha256": "7f2beaf6602bca70d8d234d84a7856d6e9c01256a5c242f0711fe2aa092b6f34",
+      "description": "Transaction tape segment 7/8, exchanges 1020-1183."
+    },
+    {
+      "path": "87c5eda-5f2c9a7e13b40d68-tape-008.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 144400,
+      "sha256": "39d844990d56f7a618f6ec566f9dce2cdc6b4293ec4ea7f7d519aa87fe9f0963",
+      "description": "Transaction tape segment 8/8, exchanges 1184-1209."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-digests.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "digests",
+      "bytes": 181889,
+      "sha256": "21c29a8e88bbe90b7d10205bdc8d448186ccc75999686c396ca24c0c8490e42d",
+      "description": "Independent response-time digest list with 801 committed batches."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-001.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 868114,
+      "sha256": "e44ded76e8e22fe16219d887c565d051b4de41b5bd5cdd733bc2e9710da8d7d8",
+      "description": "Transaction tape segment 1/7, exchanges 0-199."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-002.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 865454,
+      "sha256": "d718edd8f98d251cd5dd9ecd7e8defacb2aa91afb59c85a9aeb8b3f769b87136",
+      "description": "Transaction tape segment 2/7, exchanges 200-384."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-003.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 862985,
+      "sha256": "a508dd83dc29d35c79f756337a01be4421b8772d2cefa37302335596b503dbb5",
+      "description": "Transaction tape segment 3/7, exchanges 385-557."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-004.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 864078,
+      "sha256": "82dbe80acb1a838ed4504b089f70ff1f7a49e59e3106a341003b5eac6c698832",
+      "description": "Transaction tape segment 4/7, exchanges 558-737."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-005.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 867471,
+      "sha256": "41e02dd79de812ce1ab6dde13984a4d54cb1a29bb632f32240b1f57c959090f5",
+      "description": "Transaction tape segment 5/7, exchanges 738-921."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-006.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 866710,
+      "sha256": "a342058918af9d4ea5ec0cfda0e0f73282f9a9b20518bae7764cd50983e61eea",
+      "description": "Transaction tape segment 6/7, exchanges 922-1101."
+    },
+    {
+      "path": "87c5eda-a17c0de5b1a5e001-tape-007.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 484691,
+      "sha256": "a40b60087cc8be659971552b0144165e970d1a0eb408b42db8b4cdb1e4a583ef",
+      "description": "Transaction tape segment 7/7, exchanges 1102-1204."
+    },
+    {
+      "path": "87c5eda-snapshot-a.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-a",
+      "bytes": 10056,
+      "sha256": "ba0ea0b4e5b5cb21d031af8e3a68c834f7439e6465dd9bcdfdc6e3766f13e8b5",
+      "description": "建局及 claim 後、第一次 advance 前的普通切點；沒有進行中的動作或事件。"
+    },
+    {
+      "path": "87c5eda-snapshot-b.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-b",
+      "bytes": 10752,
+      "sha256": "219e69fc575bee2ac4cb3412189bf4441fe2940be69a66e37d0e4ff16132032a",
+      "description": "角色 chr_azhe 正在執行非發話動作 move_to；意圖由 evt_000001 設定，完成事件尚未發生。"
+    },
+    {
+      "path": "87c5eda-snapshot-d.json",
+      "writer_commit": "87c5eda",
+      "ruleset": "rs_core.1",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-d",
+      "bytes": 95198,
+      "sha256": "4a8017ca34cba3676ca1f483b0e3323ebd52fc66e556bf2cee857eb30e4a80a7",
+      "description": "itm_umbrella 的 built-in owner 是 chr_azhe，公開狀態的 holder 已是 chr_xiaoqing。"
+    }
+  ]
+}
