@@ -12,7 +12,7 @@ The working directory is a clone of the repo on branch `claude/project-thread-gr
 - UX: `docs/ux/ux-spec.md`, `docs/ux/decisions/consensus.md` (direction 「雨夜劇場 × 公寓手記」), `docs/ux/review.md`, `docs/ux/open-questions.md`.
 - Map redesign: `docs/ux/map/map-spec.md`, `docs/ux/map/consensus.md` (20×12 grid, 8 zones, real walls and doors, 14 objects, time-of-day/rain lighting, front-end only; keep 20×12 only if 4x-speed recognition >= 90%).
 - Code: `packages/engine`, `packages/contracts`, `packages/provider-anthropic`, `apps/server`, `apps/web`, `tests/`, `tools/eval-batch`, `docs/contracts/`. The step-3 playtest build is commit `87c5eda` (the working tree contains it plus later docs commits).
-- RimWorld pawn-behaviour reverse-engineering study (zh-TW, decompile-confirmed): `D:\Softwares\Claude\second brain system\workspace\cog-research\rimworld\reverse-engineering.md` (read-only). Key conclusion: everyday behaviour comes from a fixed-order think tree plus need/priority scores and job drivers; storyteller pacing is a separate system; a model should only appear at dramatic moments.
+- RimWorld pawn-behaviour reverse-engineering study (zh-TW, decompile-confirmed): `<PC workspace>/cog-research/rimworld/reverse-engineering.md` (read-only). Key conclusion: everyday behaviour comes from a fixed-order think tree plus need/priority scores and job drivers; storyteller pacing is a separate system; a model should only appear at dramatic moments.
 
 ## Agreed plan so far (project memory "prototype-plan", 2026-12-04)
 

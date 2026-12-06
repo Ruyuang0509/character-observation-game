@@ -1,4 +1,4 @@
-已完成[《觀察屋首版可玩原型｜驗收與風險》](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/05-verification-and-risks.md>)。
+已完成[《觀察屋首版可玩原型｜驗收與風險》](<docs/plan/05-verification-and-risks.md>)。
 
 規格 §12 的十項驗收中，**6 項有直接測試斷言，2 項僅部分覆蓋，2 項缺少驗收證據**。部分覆蓋的是從事件重建世界，以及舞台上的泡泡與位置是否和事件一致。不同種子能否產生不同故事、角色表現能否通過盲評，仍待驗證。
 
