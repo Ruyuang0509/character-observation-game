@@ -8,6 +8,7 @@ import {
   appStatus,
   currentActionActivityLabel,
   displayedAppStatus,
+  isObservationStartEligible,
   isEventLogNearBottom,
   playbackStatusTransition,
   sceneUtterancesForPrefix,
@@ -230,5 +231,30 @@ describe("playback status", () => {
     })).toEqual(appStatus("另一個分頁已接手", "error"));
     const error = appStatus("載入失敗。", "error");
     expect(displayedAppStatus(error, DEFAULT_STATUS_CONTEXT)).toBe(error);
+  });
+});
+
+describe("observation start eligibility", () => {
+  const ELIGIBLE = {
+    worldLoaded: true,
+    replaying: false,
+    lockLost: false,
+    stopped: false,
+    providerUsable: true,
+  } as const;
+
+  it("allows playback only when every start requirement is satisfied", () => {
+    expect(isObservationStartEligible(ELIGIBLE)).toBe(true);
+    expect(isObservationStartEligible({ ...ELIGIBLE, lockLost: true })).toBe(false);
+    expect(isObservationStartEligible({ ...ELIGIBLE, stopped: true })).toBe(false);
+    expect(isObservationStartEligible({ ...ELIGIBLE, providerUsable: false })).toBe(false);
+  });
+
+  it("rejects continue after a background pause before a world is loaded", () => {
+    expect(isObservationStartEligible({ ...ELIGIBLE, worldLoaded: false })).toBe(false);
+  });
+
+  it("rejects continue after a background pause during replay", () => {
+    expect(isObservationStartEligible({ ...ELIGIBLE, replaying: true })).toBe(false);
   });
 });

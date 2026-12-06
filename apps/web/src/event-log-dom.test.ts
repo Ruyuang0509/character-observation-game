@@ -67,4 +67,26 @@ describe("event log DOM following", () => {
       follower.dispose();
     }
   });
+
+  it("snaps to the bottom as soon as a paused log re-enters the follow zone", () => {
+    const log = new EventLogElement();
+    const jump = new JumpButtonElement();
+    const follower = attachEventLogFollower(
+      log as unknown as HTMLElement,
+      jump as unknown as HTMLButtonElement,
+    );
+    try {
+      follower.followNewEvents();
+      log.userScrollsTo(20);
+      expect(jump.hidden).toBe(false);
+
+      log.userScrollsTo(log.scrollHeight - log.clientHeight - 30);
+
+      expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+      expect(jump.hidden).toBe(true);
+      expect(follower.isFollowing()).toBe(true);
+    } finally {
+      follower.dispose();
+    }
+  });
 });

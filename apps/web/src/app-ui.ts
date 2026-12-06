@@ -88,6 +88,7 @@ export function attachEventLogFollower(
   };
   const handleScroll = (): void => {
     following = isEventLogNearBottom(log);
+    if (following) log.scrollTop = log.scrollHeight;
     syncJumpControl();
   };
   const resumeFollowing = (): void => {
@@ -196,6 +197,24 @@ export interface AppStatusContext {
   readonly stopMessage: string | null;
   readonly budgetUsage: BudgetUsage;
   readonly budgetLimits: BudgetLimits;
+}
+
+export interface ObservationStartEligibility {
+  readonly worldLoaded: boolean;
+  readonly replaying: boolean;
+  readonly lockLost: boolean;
+  readonly stopped: boolean;
+  readonly providerUsable: boolean;
+}
+
+export function isObservationStartEligible(
+  eligibility: ObservationStartEligibility,
+): boolean {
+  return eligibility.worldLoaded
+    && !eligibility.replaying
+    && !eligibility.lockLost
+    && !eligibility.stopped
+    && eligibility.providerUsable;
 }
 
 /** Resolve transient notices against the authoritative state that can block playback. */

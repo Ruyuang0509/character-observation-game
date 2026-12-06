@@ -28,6 +28,7 @@ import {
   appStatus,
   currentActionActivityLabel,
   displayedAppStatus,
+  isObservationStartEligible,
   playbackStatusTransition,
   sceneUtterancesForPrefix,
   type EventLogFollower,
@@ -186,6 +187,13 @@ export function App(): React.JSX.Element {
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
   const [activeWorldConfig, setActiveWorldConfig] = useState<WorldConfig>(BUILT_IN_WORLD_CONFIG);
+  const observationStartEligible = isObservationStartEligible({
+    worldLoaded: world !== null,
+    replaying,
+    lockLost,
+    stopped: schedulerStop !== null,
+    providerUsable: providerKind !== "anthropic" || hasApiKey,
+  });
 
   const api = useRef(new ApiClient());
   const mockProvider = useRef(new MockProvider());
@@ -202,10 +210,12 @@ export function App(): React.JSX.Element {
   const eventLogRef = useRef<HTMLOListElement | null>(null);
   const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
   const eventLogFollower = useRef<EventLogFollower | null>(null);
+  const observationStartEligibleRef = useRef(observationStartEligible);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const replayResult = useRef<boolean | null>(null);
+  observationStartEligibleRef.current = observationStartEligible;
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
   // The real-model budget. Only Claude calls count toward it and only it is
@@ -459,7 +469,10 @@ export function App(): React.JSX.Element {
         const runId = api.current.runId;
         return runId === null || await activeUsageReports.flush(runId);
       },
-    }, { budgetGuard: activeBudgetGuard });
+    }, {
+      budgetGuard: activeBudgetGuard,
+      canStart: () => observationStartEligibleRef.current,
+    });
     scheduler.current = instance;
     return () => {
       instance.stop();
@@ -783,6 +796,7 @@ export function App(): React.JSX.Element {
     ));
   };
   const startObservation = (): boolean => {
+    if (!observationStartEligible) return false;
     const currentScheduler = scheduler.current;
     if (currentScheduler === null) return false;
     currentScheduler.start();
@@ -822,21 +836,13 @@ export function App(): React.JSX.Element {
         <button
           type="button"
           onClick={startObservation}
-          disabled={world === null
-            || lockLost
-            || replaying
-            || schedulerStop !== null
-            || (providerKind === "anthropic" && !hasApiKey)}
+          disabled={!observationStartEligible}
         >開始</button>
         <button type="button" onClick={pauseObservation} disabled={world === null}>暫停</button>
         <button
           type="button"
           onClick={() => scheduler.current?.step()}
-          disabled={world === null
-            || lockLost
-            || replaying
-            || schedulerStop !== null
-            || (providerKind === "anthropic" && !hasApiKey)}
+          disabled={!observationStartEligible}
         >單步</button>
         {([0.5, 1, 2, 4] as const).map((value) => (
           <button
@@ -852,7 +858,7 @@ export function App(): React.JSX.Element {
         {needsResume && (
           <button
             type="button"
-            disabled={lockLost || schedulerStop !== null}
+            disabled={!observationStartEligible}
             onClick={() => {
               if (startObservation()) setNeedsResume(false);
             }}

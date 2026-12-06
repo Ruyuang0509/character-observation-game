@@ -88,7 +88,7 @@ function withCookBesideTable(): EngineState {
 describe("shared meal activity text", () => {
   it("names companions in stable character-id order when a meal starts", () => {
     expect(actionStartedText(
-      withTableCompanions(),
+      withEatingCompanions(),
       "chr_xiaoqing",
       SHARED_MEAL,
     )).toBe("小晴、阿哲和文文在餐桌一起吃東西。");
@@ -113,10 +113,10 @@ describe("shared meal activity text", () => {
     )).toBe("小晴吃完了東西。");
   });
 
-  it("describes a cook beside the table as present at start but not as having eaten", () => {
+  it("does not name a cook beside the table as a meal companion", () => {
     const state = withCookBesideTable();
     expect(actionStartedText(state, "chr_xiaoqing", SHARED_MEAL))
-      .toBe("小晴和阿哲在餐桌一起吃東西。");
+      .toBe("小晴在餐桌吃東西。");
     expect(actionCompletedText(state, "chr_xiaoqing", SHARED_MEAL))
       .toBe("小晴吃完了東西。");
   });
