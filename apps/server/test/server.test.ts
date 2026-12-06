@@ -19,9 +19,7 @@ import type {
 import {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
-  CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
-  PLAN_COMPLETE_CHAIN_LIMIT,
   SeededRng,
   advance,
   apply,
@@ -1588,7 +1586,7 @@ describe("Milestone 3 HTTP API", () => {
       quietClaim.body.run_lock_epoch,
     );
     const quietExport = await client.json<SaveSnapshot>("/v1/saves/" + quietSave.body.save_id + "/export");
-    expect(quietExport.body.versions.ruleset_version).toBe(CURRENT_RULESET_VERSION);
+    expect(quietExport.body.versions.ruleset_version).toBe("rs_m6.3");
     const quietImport = await client.post<{ run_id: string }>("/v1/saves/import", quietExport.body);
     expect(quietImport.response.status).toBe(201);
     expect(storedState(app, quietImport.body.run_id).pendingDecisions).toEqual([]);
@@ -2138,8 +2136,8 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(saved.response.status).toBe(201);
     const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
-    expect(exported.body.versions.ruleset_version).toBe(CURRENT_RULESET_VERSION);
-    expect(beforeSave.runtime.rulesetVersion).toBe(CURRENT_RULESET_VERSION);
+    expect(exported.body.versions.ruleset_version).toBe("rs_m6.3");
+    expect(beforeSave.runtime.rulesetVersion).toBe("rs_m6.3");
     expect(beforeSave.runtime.planCompleteBudget).toBeDefined();
 
     const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
@@ -2156,7 +2154,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(importedState.runtime.planCompleteBudget).toEqual(
       beforeSave.runtime.planCompleteBudget,
     );
-    expect(importedState.runtime.rulesetVersion).toBe(CURRENT_RULESET_VERSION);
+    expect(importedState.runtime.rulesetVersion).toBe("rs_m6.3");
     expect(importedState.pendingDecisions.find((pending) =>
       pending.actor_id === actorId && pending.reason === "plan_complete")).toEqual(expectedPending);
 
@@ -2166,7 +2164,7 @@ describe("Milestone 3 HTTP API", () => {
       proposalPrefix: string,
     ): Promise<{ readonly events: CommittedEvent[]; readonly state: EngineState }> => {
       const baseEventCount = storedState(app, runId).events.length;
-      for (let continuation = 2; continuation <= PLAN_COMPLETE_CHAIN_LIMIT; continuation += 1) {
+      for (let continuation = 2; continuation <= 12; continuation += 1) {
         const current = storedState(app, runId);
         const queued = current.pendingDecisions.find((pending) =>
           pending.actor_id === actorId && pending.reason === "plan_complete");
@@ -2199,7 +2197,7 @@ describe("Milestone 3 HTTP API", () => {
             proposalPrefix + String(continuation).padStart(2, "0"),
             {
               ...waitOutput(1),
-              intent: continuation === PLAN_COMPLETE_CHAIN_LIMIT
+              intent: continuation === 12
                 ? "這次是最後一步"
                 : "繼續這段安排",
             },
@@ -2211,11 +2209,11 @@ describe("Milestone 3 HTTP API", () => {
           .toMatchObject({ count: continuation });
         expect(progressed.pendingDecisions.some((pending) =>
           pending.actor_id === actorId && pending.reason === "plan_complete"))
-          .toBe(continuation < PLAN_COMPLETE_CHAIN_LIMIT);
+          .toBe(continuation < 12);
       }
       const completed = storedState(app, runId);
       expect(completed.runtime.planCompleteChains?.[actorId])
-        .toMatchObject({ count: PLAN_COMPLETE_CHAIN_LIMIT });
+        .toMatchObject({ count: 12 });
       expect(completed.pendingDecisions.some((pending) =>
         pending.actor_id === actorId && pending.reason === "plan_complete")).toBe(false);
       const noNextLease = await client.post<DecisionContext>(
@@ -2292,6 +2290,224 @@ describe("Milestone 3 HTTP API", () => {
       .toEqual(unbroken.state.runtime.planCompleteBudget);
     expect(loadedSegment.state.pendingDecisions).toEqual(unbroken.state.pendingDecisions);
     expect(importedSegment.state.pendingDecisions).toEqual(unbroken.state.pendingDecisions);
+
+    // Reviewer regression: seed 5f2c9a7e13b40d68 reached tick 1453 with
+    // Xiaoqing busy while addressed sources evt_000181 and evt_000190 arrived.
+    // Live enqueue kept evt_000181, then its committed action consumed it; a
+    // portable replay must not revive evt_000190.
+    const seedBody = createBody("wld_seed_5f2c9a7e13b40d68_queue");
+    seedBody["seed"] = "5f2c9a7e13b40d68";
+    const seedCreated = await client.post<{ run_id: string }>("/v1/runs", seedBody);
+    expect(seedCreated.response.status).toBe(201);
+    const seedClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + seedCreated.body.run_id + "/claim",
+      {},
+    );
+    expect(seedClaim.response.status).toBe(200);
+    const seedRunId = seedCreated.body.run_id;
+    const seedEpoch = seedClaim.body.run_lock_epoch;
+    const seedBase = storedState(app, seedRunId);
+    const seedActorId = "chr_xiaoqing";
+    const seedActor = seedBase.world.characters.find((character) =>
+      character.character_id === seedActorId);
+    if (seedActor === undefined) throw new Error("Missing Xiaoqing in seed regression fixture.");
+    const seedEvent = (
+      seq: number,
+      type: CommittedEvent["type"],
+      overrides: Partial<CommittedEvent> = {},
+    ): CommittedEvent => ({
+      event_id: "evt_" + String(seq).padStart(6, "0"),
+      run_id: seedRunId,
+      seq,
+      state_version: seedBase.world.state_version + 1,
+      tick: 1_440,
+      type,
+      actor_id: null,
+      payload: { kind: "movement_timing" },
+      source: "system",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: [],
+      log_text: "固定種子回歸夾具事件。",
+      ...overrides,
+    });
+    const seedEvents: CommittedEvent[] = [];
+    for (let seq = 1; seq <= 179; seq += 1) seedEvents.push(seedEvent(seq, "environment_event"));
+    seedEvents.push(seedEvent(180, "action_started", {
+      tick: 1_444,
+      actor_id: seedActorId,
+      payload: {
+        action_type: "interact_with",
+        target_id: "obj_bed_xiaoqing",
+        affordance_id: "aff_sleep_xiaoqing",
+        end_tick: 1_453,
+        path: [seedActor.position],
+        reserved_object_ids: ["obj_bed_xiaoqing"],
+      },
+      source: "rule",
+      log_text: "小晴正在不可中斷的工作中。",
+    }));
+    const firstAddressed = seedEvent(181, "utterance", {
+      tick: 1_445,
+      actor_id: "chr_azhe",
+      payload: {
+        conversation_id: "cnv_seed_queue_181",
+        addressee_ids: [seedActorId],
+        text: "小晴，等你忙完請回我。",
+        tone: "neutral",
+        shared_fact_id: null,
+      },
+      perceived_by: ["chr_azhe", seedActorId],
+      log_text: "阿哲請小晴忙完後回應。",
+    });
+    seedEvents.push(firstAddressed);
+    for (let seq = 182; seq <= 189; seq += 1) {
+      seedEvents.push(seedEvent(seq, "environment_event", { tick: 1_450 }));
+    }
+    const secondAddressed = seedEvent(190, "utterance", {
+      tick: 1_452,
+      actor_id: "chr_wenwen",
+      payload: {
+        conversation_id: "cnv_seed_queue_190",
+        addressee_ids: [seedActorId],
+        text: "小晴，我也有事想問你。",
+        tone: "neutral",
+        shared_fact_id: null,
+      },
+      perceived_by: ["chr_wenwen", seedActorId],
+      log_text: "文文也請小晴回應。",
+    });
+    seedEvents.push(secondAddressed);
+    seedEvents.push(seedEvent(191, "action_completed", {
+      tick: 1_453,
+      actor_id: seedActorId,
+      payload: {
+        payload_version: "action_completed.m6e.v1",
+        action_type: "interact_with",
+        target_id: "obj_bed_xiaoqing",
+      },
+      source: "rule",
+      cause_event_ids: ["evt_000180"],
+      perceived_by: [seedActorId],
+      log_text: "小晴忙完了。",
+    }));
+    let seedChainHead = EMPTY_EVENT_CHAIN_HASH;
+    for (const committed of seedEvents) {
+      seedChainHead = nextEventChainHash(
+        seedChainHead,
+        committed as unknown as CanonicalJsonValue,
+      );
+    }
+    const firstPending: PendingDecision = {
+      actor_id: seedActorId,
+      reason: "addressed",
+      source_event_id: firstAddressed.event_id,
+      not_before_tick: 1_453,
+    };
+    const secondPending: PendingDecision = {
+      actor_id: seedActorId,
+      reason: "addressed",
+      source_event_id: secondAddressed.event_id,
+      not_before_tick: 1_453,
+    };
+    let seedFixture = withStateHash({
+      ...seedBase,
+      world: {
+        ...seedBase.world,
+        sim_tick: 1_453,
+        state_version: seedBase.world.state_version + 2,
+        last_event_seq: 191,
+        environment: { ...seedBase.world.environment, next_director_tick: 10_000 },
+      },
+      events: seedEvents,
+      eventChainHead: seedChainHead,
+      // Live addPending coalesced the second addressed source while the first
+      // remained queued behind the non-interruptible action.
+      pendingDecisions: [firstPending],
+    });
+    seedFixture = {
+      ...seedFixture,
+      runtime: runtimeWithPlanCompleteReset(seedFixture, firstPending),
+    };
+    seedFixture = {
+      ...seedFixture,
+      runtime: runtimeWithPlanCompleteReset(seedFixture, secondPending),
+    };
+    app.gameDatabase.commitState(
+      seedRunId,
+      seedFixture,
+      seedBase.events.length,
+      seedBase.memories.length,
+    );
+
+    const seedLease = await decision(client, seedRunId, seedEpoch, seedActorId);
+    expect(seedLease.trigger).toEqual({
+      reason: "addressed",
+      source_event_id: "evt_000181",
+    });
+    expect((await submit(
+      client,
+      seedRunId,
+      seedEpoch,
+      seedLease,
+      proposal(seedLease, "prp_seedqueue1453", waitOutput(1)),
+    )).response.status).toBe(200);
+    const seedBoundary = storedState(app, seedRunId);
+    expect(seedBoundary.world.sim_tick).toBe(1_453);
+    expect(seedBoundary.pendingDecisions.filter((pending) =>
+      pending.actor_id === seedActorId && pending.reason === "addressed")).toEqual([]);
+
+    const seedSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + seedRunId + "/saves",
+      { label: "seed 5f2c9a7e13b40d68 tick 1453" },
+      seedEpoch,
+    );
+    expect(seedSave.response.status).toBe(201);
+    const seedExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + seedSave.body.save_id + "/export",
+    );
+    const seedImport = await client.post<{ run_id: string }>("/v1/saves/import", seedExport.body);
+    expect(seedImport.response.status).toBe(201);
+    const seedImportClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + seedImport.body.run_id + "/claim",
+      {},
+    );
+    expect(seedImportClaim.response.status).toBe(200);
+    expect(storedState(app, seedImport.body.run_id).pendingDecisions)
+      .toEqual(seedBoundary.pendingDecisions);
+
+    const continueSeed = async (
+      runId: string,
+      epoch: number,
+    ): Promise<{ readonly events: CommittedEvent[]; readonly state: EngineState }> => {
+      const beforeCount = storedState(app, runId).events.length;
+      const progressed = await client.post(
+        "/v1/runs/" + runId + "/advance",
+        { schema_version: "cog.v1", max_ticks: 5 },
+        epoch,
+      );
+      expect(progressed.response.status).toBe(200);
+      const state = storedState(app, runId);
+      return { events: state.events.slice(beforeCount), state };
+    };
+    const seedUnbroken = await continueSeed(seedRunId, seedEpoch);
+    const seedLoaded = await client.post(
+      "/v1/saves/" + seedSave.body.save_id + "/load",
+      {},
+      seedEpoch,
+    );
+    expect(seedLoaded.response.status).toBe(200);
+    expect(storedState(app, seedRunId).pendingDecisions).toEqual(seedBoundary.pendingDecisions);
+    const seedLoadedSegment = await continueSeed(seedRunId, seedEpoch);
+    const seedImportedSegment = await continueSeed(
+      seedImport.body.run_id,
+      seedImportClaim.body.run_lock_epoch,
+    );
+    expect(normalized(seedLoadedSegment.events)).toEqual(normalized(seedUnbroken.events));
+    expect(normalized(seedImportedSegment.events)).toEqual(normalized(seedUnbroken.events));
+    expect(seedLoadedSegment.state.pendingDecisions).toEqual(seedUnbroken.state.pendingDecisions);
+    expect(seedImportedSegment.state.pendingDecisions).toEqual(seedUnbroken.state.pendingDecisions);
   });
 
   it("replays and continues an rs_m6.2 save with the old two-action rule and no bucket", async () => {
@@ -2356,26 +2572,108 @@ describe("Milestone 3 HTTP API", () => {
       count: 1,
       deadlineUsed: false,
     });
+    const expectedPending = restored.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete");
+    expect(expectedPending).toBeDefined();
+    const expectedCompletion = restored.events.find((event) =>
+      event.event_id === expectedPending?.source_event_id);
+    expect(expectedPending?.reason).toBe("plan_complete");
+    expect(expectedCompletion?.type).toBe("action_completed");
+    expect(expectedPending?.source_event_id).toBe(expectedCompletion?.event_id);
+    expect(expectedPending?.not_before_tick).toBe(expectedCompletion?.tick);
 
-    const second = await decision(
-      client,
-      imported.body.run_id,
+    const segmentSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "legacy mid-chain equivalence" },
       claimed.body.run_lock_epoch,
-      actorId,
     );
-    expect((await submit(
-      client,
+    expect(segmentSave.response.status).toBe(201);
+    const segmentExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + segmentSave.body.save_id + "/export",
+    );
+    expect(segmentExport.body.versions.ruleset_version).toBe("rs_m6.2");
+    const portable = await client.post<{ run_id: string }>("/v1/saves/import", segmentExport.body);
+    expect(portable.response.status).toBe(201);
+    const portableClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + portable.body.run_id + "/claim",
+      {},
+    );
+    expect(portableClaim.response.status).toBe(200);
+
+    const resolveLegacyFinal = async (
+      runId: string,
+      epoch: number,
+      proposalId: string,
+    ): Promise<{ readonly events: CommittedEvent[]; readonly state: EngineState }> => {
+      const baseEventCount = storedState(app, runId).events.length;
+      const second = await decision(client, runId, epoch, actorId);
+      expect(second.trigger).toEqual({
+        reason: expectedPending?.reason,
+        source_event_id: expectedPending?.source_event_id,
+      });
+      expect((await submit(
+        client,
+        runId,
+        epoch,
+        second,
+        proposal(second, proposalId, { ...waitOutput(1), intent: "舊鏈最後一步" }),
+      )).response.status).toBe(200);
+      await finishCurrentAction(runId, epoch);
+      const completed = storedState(app, runId);
+      expect(completed.runtime.planCompleteChains?.[actorId]).toMatchObject({ count: 2 });
+      expect(completed.runtime.planCompleteBudget).toBeUndefined();
+      expect(completed.pendingDecisions.some((pending) =>
+        pending.actor_id === actorId && pending.reason === "plan_complete")).toBe(false);
+      const noThirdLease = await client.post<DecisionContext>(
+        "/v1/runs/" + runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        epoch,
+      );
+      expect(noThirdLease.response.status).toBe(204);
+      return { events: completed.events.slice(baseEventCount), state: completed };
+    };
+
+    const unbroken = await resolveLegacyFinal(
       imported.body.run_id,
       claimed.body.run_lock_epoch,
-      second,
-      proposal(second, "prp_legacycontinue2", { ...waitOutput(1), intent: "舊鏈最後一步" }),
-    )).response.status).toBe(200);
-    await finishCurrentAction(imported.body.run_id, claimed.body.run_lock_epoch);
-    const completed = storedState(app, imported.body.run_id);
-    expect(completed.runtime.planCompleteChains?.[actorId]).toMatchObject({ count: 2 });
-    expect(completed.runtime.planCompleteBudget).toBeUndefined();
-    expect(completed.pendingDecisions.some((pending) =>
-      pending.actor_id === actorId && pending.reason === "plan_complete")).toBe(false);
+      "prp_legacylive02",
+    );
+    const loaded = await client.post(
+      "/v1/saves/" + segmentSave.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const loadedBoundary = storedState(app, imported.body.run_id);
+    expect(loadedBoundary.runtime.rulesetVersion).toBe("rs_m6.2");
+    expect(loadedBoundary.runtime.planCompleteBudget).toBeUndefined();
+    expect(loadedBoundary.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete")).toEqual(expectedPending);
+    const loadedSegment = await resolveLegacyFinal(
+      imported.body.run_id,
+      claimed.body.run_lock_epoch,
+      "prp_legacyload02",
+    );
+    const portableSegment = await resolveLegacyFinal(
+      portable.body.run_id,
+      portableClaim.body.run_lock_epoch,
+      "prp_legacyimpt02",
+    );
+    const normalizedLegacy = (events: readonly CommittedEvent[]) => events.map((event) => ({
+      event_id: event.event_id,
+      tick: event.tick,
+      type: event.type,
+      actor_id: event.actor_id,
+      payload: event.payload,
+      source: event.source,
+      cause_event_ids: event.cause_event_ids,
+      perceived_by: event.perceived_by,
+      log_text: event.log_text,
+    }));
+    expect(normalizedLegacy(loadedSegment.events)).toEqual(normalizedLegacy(unbroken.events));
+    expect(normalizedLegacy(portableSegment.events)).toEqual(normalizedLegacy(unbroken.events));
+    expect(loadedSegment.state.pendingDecisions).toEqual(unbroken.state.pendingDecisions);
+    expect(portableSegment.state.pendingDecisions).toEqual(unbroken.state.pendingDecisions);
 
     const legacySave = await client.post<{ save_id: string }>(
       "/v1/runs/" + imported.body.run_id + "/saves",
@@ -2528,7 +2826,7 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(save.response.status).toBe(201);
     const exported = await client.json<SaveSnapshot>("/v1/saves/" + save.body.save_id + "/export");
-    expect(exported.body.versions.ruleset_version).toBe(CURRENT_RULESET_VERSION);
+    expect(exported.body.versions.ruleset_version).toBe("rs_m6.3");
     const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
     expect(imported.response.status).toBe(201);
     const restored = storedState(app, imported.body.run_id);
@@ -3210,6 +3508,85 @@ describe("Milestone 3 HTTP API", () => {
     expect(afterBoundary.response.status).toBe(200);
     expect(afterBoundary.body["dispatch_authorized"]).toBe(true);
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(401);
+  });
+
+  it("computes retry_after_ms from the 400th newest permit in an overfull ledger", async () => {
+    let now = Date.parse("2026-12-06T00:00:00.000Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({
+      clock,
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 600, maxUsd: 1_000, maxTokens: 100_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_rate_cap_staggered");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const body = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+      request_variant: "initial",
+      retry_of_request_id: null,
+    };
+    const baseRequestId = "req-rate-stagger-base";
+    expect((await client.put(
+      "/v1/runs/" + runId + "/budget/requests/" + baseRequestId,
+      body,
+      epoch,
+    )).response.status).toBe(200);
+
+    // Model a pre-upgrade ledger: create 401 permits while the base row is
+    // exactly outside each historical reservation's rolling window, then age
+    // them into one staggered in-window fixture.
+    app.gameDatabase.raw.prepare(
+      "UPDATE budget_requests SET created_at = ? WHERE run_id = ? AND request_id = ?",
+    ).run(new Date(now - 60 * 60 * 1_000).toISOString(), runId, baseRequestId);
+    seedHistoricalPermits(
+      app,
+      runId,
+      context.decision_id,
+      baseRequestId,
+      400,
+      new Date(now - 30 * 60 * 1_000).toISOString(),
+      "stagger",
+    );
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(401);
+
+    const youngCreatedAt = new Date(now - 60 * 1_000).toISOString();
+    const oldestCreatedAt = new Date(now - 29 * 60 * 1_000).toISOString();
+    app.gameDatabase.raw.prepare(
+      "UPDATE budget_requests SET created_at = ? WHERE run_id = ?",
+    ).run(youngCreatedAt, runId);
+    app.gameDatabase.raw.prepare(
+      "UPDATE budget_requests SET created_at = ? WHERE run_id = ? AND request_id = ?",
+    ).run(oldestCreatedAt, runId, baseRequestId);
+
+    const requestPath = "/v1/runs/" + runId + "/budget/requests/req-rate-stagger-next";
+    const refused = await client.put<ErrorResponse>(requestPath, body, epoch);
+    expectError(refused, "RATE_LIMITED", 429);
+    expect(refused.body.error.retry_hint).toEqual({
+      kind: "wait_and_retry",
+      retry_after_ms: 29 * 60 * 1_000,
+      attempts_left: 0,
+    });
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(401);
+
+    now += 29 * 60 * 1_000 - 1;
+    const stillEarly = await client.put<ErrorResponse>(requestPath, body, epoch);
+    expectError(stillEarly, "RATE_LIMITED", 429);
+    expect(stillEarly.body.error.retry_hint).toEqual({
+      kind: "wait_and_retry",
+      retry_after_ms: 1,
+      attempts_left: 0,
+    });
+
+    now += 1;
+    const admitted = await client.put<Record<string, unknown>>(requestPath, body, epoch);
+    expect(admitted.response.status).toBe(200);
+    expect(admitted.body["dispatch_authorized"]).toBe(true);
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(402);
   });
 
   it("counts retries and usage-unknown permits in the rolling cap without double-counting replays", async () => {

@@ -130,10 +130,6 @@ async function resolveDecision(
       targetId: output.target_id,
       violationCodes: result.error.violations.map((violation) => violation.code),
     });
-    // A decision opened earlier in this tick can be legitimately superseded
-    // when another actor commits a fresher dramatic starter. Its lease is gone;
-    // the next loop will open the replacement work.
-    if (result.error.code === "DECISION_NOT_FOUND") return state;
     if (result.error.code === "STALE_CONTEXT") {
       const refreshed = openDecision(state, opened.pending, nextSequence());
       state = refreshed.state;

@@ -111,9 +111,12 @@ function refilledBudget(
     : budget.updatedTick;
   const elapsed = targetTick - budget.updatedTick;
   const missing = budgetCapacityFixed(rules) - budget.tokensFixed;
-  const refillFixed = elapsed >= Math.ceil(missing / rules.bucketRefillPerHour)
+  // `missing` is bounded by the small fixed-point bucket capacity. Short-circuit
+  // before multiplying very large tick deltas, then saturate with integer-only
+  // arithmetic for the ordinary case.
+  const refillFixed = elapsed >= missing
     ? missing
-    : elapsed * rules.bucketRefillPerHour;
+    : Math.min(missing, elapsed * rules.bucketRefillPerHour);
   return {
     tokensFixed: budget.tokensFixed + refillFixed,
     updatedTick: targetTick,

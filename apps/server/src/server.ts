@@ -992,8 +992,13 @@ function rebuiltPendingFromEvents(
   planReplay: PlanCompleteChainReplay,
 ): PendingDecision[] {
   const queue: PendingDecision[] = [];
+  const inferredLeasedSources = new Set<string>();
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
+  const eventuallyConsumedSources = new Set(events.flatMap((event) =>
+    event.type === "action_started" || event.type === "decision_fallback"
+      ? event.cause_event_ids
+      : []));
   const sortQueue = (): void => {
     queue.sort((left, right) =>
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
@@ -1009,10 +1014,32 @@ function rebuiltPendingFromEvents(
     const deferred = actorBusy?.interruptible === false
       ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actorBusy.endTick) }
       : pending;
-    if (existing === undefined) queue.push(deferred);
-    else if (actorBusy?.interruptible === false && existing.not_before_tick < actorBusy.endTick) {
+    if (existing !== undefined &&
+        actorBusy?.interruptible === false &&
+        existing.not_before_tick < actorBusy.endTick) {
       const index = queue.indexOf(existing);
       queue[index] = { ...existing, not_before_tick: actorBusy.endTick };
+    } else if (existing === undefined) {
+      const queuedForReason = queue.find((entry) =>
+        entry.actor_id === pending.actor_id &&
+        entry.reason === pending.reason &&
+        (entry.source_event_id === null || !inferredLeasedSources.has(entry.source_event_id)));
+      if (queuedForReason === undefined) {
+        queue.push(deferred);
+      } else {
+        const queuedSource = queuedForReason.source_event_id;
+        const firstWasLeased = actorBusy?.interruptible !== false &&
+          queuedSource !== null &&
+          eventuallyConsumedSources.has(queuedSource);
+        if (firstWasLeased) {
+          inferredLeasedSources.add(queuedSource);
+          queue.push(deferred);
+        } else if (actorBusy?.interruptible === false &&
+            queuedForReason.not_before_tick < actorBusy.endTick) {
+          const index = queue.indexOf(queuedForReason);
+          queue[index] = { ...queuedForReason, not_before_tick: actorBusy.endTick };
+        }
+      }
     }
     sortQueue();
   };
@@ -1030,7 +1057,12 @@ function rebuiltPendingFromEvents(
         PENDING_PRIORITY[right.pending.reason] - PENDING_PRIORITY[left.pending.reason] ||
         left.pending.not_before_tick - right.pending.not_before_tick);
     const consumed = candidates[0];
-    if (consumed !== undefined) queue.splice(consumed.index, 1);
+    if (consumed !== undefined) {
+      if (consumed.pending.source_event_id !== null) {
+        inferredLeasedSources.delete(consumed.pending.source_event_id);
+      }
+      queue.splice(consumed.index, 1);
+    }
   };
 
   events.forEach((event, index) => {

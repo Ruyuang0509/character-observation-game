@@ -13,6 +13,7 @@ import {
   planCompleteSlotAvailable,
   rebuildPlanCompleteBudget,
   rebuildPlanCompleteChains,
+  replayPlanCompleteChains,
   runtimeWithConsumedPlanCompleteBudget,
   runtimeWithRefilledPlanCompleteBudget,
   runtimeWithPlanCompleteReset,
@@ -35,6 +36,12 @@ import {
 } from "./helpers.js";
 
 let decisionSequence = 0;
+
+const EXPECTED_CHAIN_LIMIT = 12;
+const EXPECTED_BUCKET_REFILL_PER_HOUR = 13;
+const EXPECTED_BUCKET_BURST = 24;
+const EXPECTED_BUCKET_TOKEN_FIXED = 60;
+const EXPECTED_BUCKET_CAPACITY_FIXED = 1_440;
 
 function pendingFor(state: EngineState, actorId: string, reason?: PendingDecision["reason"]): PendingDecision {
   const pending = state.pendingDecisions.find((entry) =>
@@ -181,18 +188,22 @@ function chainEntry(
 }
 
 describe("plan_complete chain cap", () => {
+  it("pins the rs_m6.3 chain limit at 12 independently of production aliases", () => {
+    expect(PLAN_COMPLETE_CHAIN_LIMIT).toBe(12);
+  });
+
   it("lets twelve continued model actions finish, then opens no thirteenth decision and resumes routines", () => {
     let state = beginChain();
     expect(pendingFor(state, "chr_xiaoqing", "plan_complete")).toBeDefined();
 
     let lastActionEnd: number | undefined;
-    for (let continuation = 1; continuation <= PLAN_COMPLETE_CHAIN_LIMIT; continuation += 1) {
+    for (let continuation = 1; continuation <= EXPECTED_CHAIN_LIMIT; continuation += 1) {
       state = commitPending(
         state,
         "chr_xiaoqing",
         outputFor("wait", {
           wait_minutes: 1,
-          intent: continuation === PLAN_COMPLETE_CHAIN_LIMIT ? "最後一步" : "再做一步",
+          intent: continuation === EXPECTED_CHAIN_LIMIT ? "最後一步" : "再做一步",
         }),
         "plan_complete",
       );
@@ -203,7 +214,7 @@ describe("plan_complete chain cap", () => {
       lastActionEnd = character(state, "chr_xiaoqing").current_action?.end_tick;
       expect(lastActionEnd).toBeDefined();
       state = finishAction(state, "chr_xiaoqing");
-      if (continuation < PLAN_COMPLETE_CHAIN_LIMIT) {
+      if (continuation < EXPECTED_CHAIN_LIMIT) {
         const nextContinuation = pendingFor(state, "chr_xiaoqing", "plan_complete");
         const completion = state.events.find((entry) =>
           entry.event_id === nextContinuation.source_event_id);
@@ -234,6 +245,7 @@ describe("plan_complete chain cap", () => {
     expect(state.runtime.planCompleteBudget).toBeUndefined();
     expect(pendingFor(state, "chr_xiaoqing", "plan_complete")).toBeDefined();
 
+    let lastActionEnd: number | undefined;
     for (let continuation = 1; continuation <= 2; continuation += 1) {
       state = commitPending(
         state,
@@ -248,13 +260,35 @@ describe("plan_complete chain cap", () => {
         count: continuation,
         deadlineUsed: false,
       });
+      lastActionEnd = character(state, "chr_xiaoqing").current_action?.end_tick;
+      expect(lastActionEnd).toBeDefined();
       state = finishAction(state, "chr_xiaoqing");
+      if (continuation < 2) {
+        const nextContinuation = pendingFor(state, "chr_xiaoqing", "plan_complete");
+        const completion = state.events.find((entry) =>
+          entry.event_id === nextContinuation.source_event_id);
+        expect(nextContinuation.reason).toBe("plan_complete");
+        expect(completion?.type).toBe("action_completed");
+        expect(nextContinuation.source_event_id).toBe(completion?.event_id);
+        expect(nextContinuation.not_before_tick).toBe(completion?.tick);
+      }
     }
 
     expect(state.pendingDecisions.some((pending) =>
       pending.actor_id === "chr_xiaoqing" && pending.reason === "plan_complete")).toBe(false);
     expect(character(state, "chr_xiaoqing").short_term_intent).toBeNull();
     expect(character(state, "chr_xiaoqing").current_action).not.toBeNull();
+    const completion = [...state.events].reverse().find((entry) =>
+      entry.type === "action_completed" &&
+      entry.actor_id === "chr_xiaoqing" &&
+      entry.tick === lastActionEnd);
+    const routine = state.events.find((entry) =>
+      entry.type === "action_started" &&
+      entry.actor_id === "chr_xiaoqing" &&
+      entry.source === "rule" &&
+      completion !== undefined && entry.seq > completion.seq);
+    expect(completion).toBeDefined();
+    expect(routine).toBeDefined();
   });
 
   it("counts only committed model actions, not leases, rejected retries, or fallbacks", () => {
@@ -338,14 +372,21 @@ describe("plan_complete chain cap", () => {
 });
 
 describe("household plan_complete continuation budget", () => {
+  it("pins R=13, B=24 and their fixed-point values independently of production aliases", () => {
+    expect(PLAN_COMPLETE_BUDGET_REFILL_PER_HOUR).toBe(13);
+    expect(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED / PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED).toBe(24);
+    expect(PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED).toBe(60);
+    expect(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED).toBe(1_440);
+  });
+
   it("shares a 24-token burst across every continuation and refuses the next one", () => {
     let state = kitchenState();
-    for (let token = 1; token <= 24; token += 1) {
+    for (let token = 1; token <= EXPECTED_BUCKET_BURST; token += 1) {
       const result = runtimeWithConsumedPlanCompleteBudget(state);
       expect(result.consumed).toBe(true);
       state = { ...state, runtime: result.runtime };
       expect(state.runtime.planCompleteBudget?.tokensFixed)
-        .toBe(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED - token * PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED);
+        .toBe(EXPECTED_BUCKET_CAPACITY_FIXED - token * EXPECTED_BUCKET_TOKEN_FIXED);
     }
 
     const empty = runtimeWithConsumedPlanCompleteBudget(state);
@@ -377,8 +418,8 @@ describe("household plan_complete continuation budget", () => {
         runtime: runtimeWithRefilledPlanCompleteBudget(state, tick),
       };
       expect(state.runtime.planCompleteBudget?.tokensFixed)
-        .toBe(PLAN_COMPLETE_BUDGET_REFILL_PER_HOUR * 60);
-      for (let token = 0; token < PLAN_COMPLETE_BUDGET_REFILL_PER_HOUR; token += 1) {
+        .toBe(EXPECTED_BUCKET_REFILL_PER_HOUR * EXPECTED_BUCKET_TOKEN_FIXED);
+      for (let token = 0; token < EXPECTED_BUCKET_REFILL_PER_HOUR; token += 1) {
         const consumed = runtimeWithConsumedPlanCompleteBudget(state);
         expect(consumed.consumed).toBe(true);
         state = { ...state, runtime: consumed.runtime };
@@ -405,8 +446,8 @@ describe("household plan_complete continuation budget", () => {
       start.world.sim_tick + 200_000,
     );
 
-    expect(once.planCompleteBudget?.tokensFixed).toBe(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED);
-    expect(twice.planCompleteBudget?.tokensFixed).toBe(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED);
+    expect(once.planCompleteBudget?.tokensFixed).toBe(EXPECTED_BUCKET_CAPACITY_FIXED);
+    expect(twice.planCompleteBudget?.tokensFixed).toBe(EXPECTED_BUCKET_CAPACITY_FIXED);
   });
 
   it("ends a chain with bucket_empty when less than one token is available", () => {
@@ -416,7 +457,7 @@ describe("household plan_complete continuation budget", () => {
       runtime: {
         ...base.runtime,
         planCompleteBudget: {
-          tokensFixed: PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED,
+          tokensFixed: EXPECTED_BUCKET_TOKEN_FIXED,
           updatedTick: base.world.sim_tick,
         },
       },
@@ -481,8 +522,8 @@ describe("plan_complete resets", () => {
         runtime: {
           ...base.runtime,
           planCompleteChains: {
-            chr_xiaoqing: chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }),
-            chr_azhe: chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }),
+            chr_xiaoqing: chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }),
+            chr_azhe: chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }),
           },
         },
       };
@@ -495,7 +536,7 @@ describe("plan_complete resets", () => {
         threadResetCauseEventIds: [],
       });
       expect(resetRuntime.planCompleteChains?.["chr_azhe"])
-        .toEqual(chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }));
+        .toEqual(chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }));
 
       const afterOneDecision: EngineState = {
         ...capped,
@@ -513,6 +554,81 @@ describe("plan_complete resets", () => {
       };
       expect(runtimeWithPlanCompleteReset(afterOneDecision, pending).planCompleteChains?.["chr_xiaoqing"]?.count)
         .toBe(1);
+    },
+  );
+
+  it.each(["addressed", "interrupted", "perceived_event"] as const)(
+    "keeps the full capped %s reset assertions under rs_m6.2",
+    (reason) => {
+      const base = legacyState();
+      const source = event(
+        base,
+        1,
+        reason === "addressed"
+          ? "utterance"
+          : reason === "interrupted"
+            ? "action_interrupted"
+            : "environment_event",
+        reason === "addressed"
+          ? {
+              actor_id: "chr_azhe",
+              payload: { addressee_ids: ["chr_xiaoqing"] },
+              perceived_by: ["chr_azhe", "chr_xiaoqing"],
+            }
+          : reason === "interrupted"
+            ? { actor_id: "chr_xiaoqing" }
+            : {
+                payload: { kind: "env_power_flicker" },
+                perceived_by: ["chr_xiaoqing"],
+              },
+      );
+      const pending: PendingDecision = {
+        actor_id: "chr_xiaoqing",
+        reason,
+        source_event_id: source.event_id,
+        not_before_tick: base.world.sim_tick,
+      };
+      const capped: EngineState = {
+        ...base,
+        events: [source],
+        runtime: {
+          ...base.runtime,
+          planCompleteChains: {
+            chr_xiaoqing: chainEntry({ count: 2, deadlineUsed: true }),
+            chr_azhe: chainEntry({ count: 2, deadlineUsed: true }),
+          },
+        },
+      };
+      expect(capped.runtime.planCompleteBudget).toBeUndefined();
+      const resetRuntime = runtimeWithPlanCompleteReset(capped, pending);
+      expect(resetRuntime.planCompleteChains?.["chr_xiaoqing"]).toEqual({
+        count: 0,
+        deadlineUsed: false,
+        lastResetEventSeq: 1,
+        starterEventId: source.event_id,
+        threadResetCauseEventIds: [],
+      });
+      expect(resetRuntime.planCompleteChains?.["chr_azhe"])
+        .toEqual(chainEntry({ count: 2, deadlineUsed: true }));
+
+      const afterOneDecision: EngineState = {
+        ...capped,
+        runtime: {
+          ...resetRuntime,
+          planCompleteChains: {
+            ...resetRuntime.planCompleteChains,
+            chr_xiaoqing: chainEntry({
+              count: 1,
+              lastResetEventSeq: 1,
+              starterEventId: source.event_id,
+            }),
+          },
+        },
+      };
+      expect(runtimeWithPlanCompleteReset(
+        afterOneDecision,
+        pending,
+      ).planCompleteChains?.["chr_xiaoqing"]?.count).toBe(1);
     },
   );
 
@@ -555,8 +671,8 @@ describe("plan_complete resets", () => {
       runtime: {
         ...base.runtime,
         planCompleteChains: {
-          chr_xiaoqing: chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }),
-          chr_azhe: chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }),
+          chr_xiaoqing: chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }),
+          chr_azhe: chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }),
         },
       },
     };
@@ -592,7 +708,100 @@ describe("plan_complete resets", () => {
       actor_id: "chr_azhe",
     });
     expect(nonParticipant.planCompleteChains?.["chr_azhe"])
-      .toEqual(chainEntry({ count: PLAN_COMPLETE_CHAIN_LIMIT, deadlineUsed: true }));
+      .toEqual(chainEntry({ count: EXPECTED_CHAIN_LIMIT, deadlineUsed: true }));
+
+    const repeatedBeat = event(base, 3, "thread_progressed", {
+      payload: { thread_id: "thr_fixture", status: "escalating" },
+      cause_event_ids: [thread.event_id],
+    });
+    const repeatedState: EngineState = {
+      ...counted,
+      events: [...counted.events, repeatedBeat],
+    };
+    expect(runtimeWithPlanCompleteReset(repeatedState, {
+      ...pending,
+      source_event_id: repeatedBeat.event_id,
+    }).planCompleteChains?.["chr_xiaoqing"]?.count).toBe(1);
+  });
+
+  it("keeps the full capped thread-participant reset assertions under rs_m6.2", () => {
+    const base = legacyState();
+    const external = event(base, 1, "environment_event");
+    const thread = event(base, 2, "thread_progressed", {
+      payload: { thread_id: "thr_fixture", status: "escalating" },
+      cause_event_ids: [external.event_id],
+    });
+    const pending: PendingDecision = {
+      actor_id: "chr_xiaoqing",
+      reason: "thread_beat",
+      source_event_id: thread.event_id,
+      not_before_tick: base.world.sim_tick,
+    };
+    const capped: EngineState = {
+      ...base,
+      events: [external, thread],
+      world: {
+        ...base.world,
+        threads: [{
+          thread_id: "thr_fixture",
+          kind: "environment",
+          title: "測試故事線",
+          participant_ids: ["chr_xiaoqing"],
+          status: "escalating",
+          opened_event_id: thread.event_id,
+          opened_tick: base.world.sim_tick,
+          deadline_tick: base.world.sim_tick + 60,
+          conditions: [{
+            condition_id: "cond_fixture",
+            type: "event_type_occurred",
+            params: { event_type: "environment_event" },
+          }],
+          beat_event_ids: [thread.event_id],
+          escalation_level: 1,
+        }],
+      },
+      runtime: {
+        ...base.runtime,
+        planCompleteChains: {
+          chr_xiaoqing: chainEntry({ count: 2, deadlineUsed: true }),
+          chr_azhe: chainEntry({ count: 2, deadlineUsed: true }),
+        },
+      },
+    };
+    expect(capped.runtime.planCompleteBudget).toBeUndefined();
+    const resetRuntime = runtimeWithPlanCompleteReset(capped, pending);
+    expect(resetRuntime.planCompleteChains?.["chr_xiaoqing"]).toEqual({
+      count: 0,
+      deadlineUsed: false,
+      lastResetEventSeq: 1,
+      starterEventId: external.event_id,
+      threadResetCauseEventIds: [external.event_id],
+    });
+
+    const counted: EngineState = {
+      ...capped,
+      runtime: {
+        ...resetRuntime,
+        planCompleteChains: {
+          ...resetRuntime.planCompleteChains,
+          chr_xiaoqing: chainEntry({
+            count: 1,
+            lastResetEventSeq: 1,
+            starterEventId: external.event_id,
+            threadResetCauseEventIds: [external.event_id],
+          }),
+        },
+      },
+    };
+    expect(runtimeWithPlanCompleteReset(counted, pending)
+      .planCompleteChains?.["chr_xiaoqing"]?.count).toBe(1);
+
+    const nonParticipant = runtimeWithPlanCompleteReset(counted, {
+      ...pending,
+      actor_id: "chr_azhe",
+    });
+    expect(nonParticipant.planCompleteChains?.["chr_azhe"])
+      .toEqual(chainEntry({ count: 2, deadlineUsed: true }));
 
     const repeatedBeat = event(base, 3, "thread_progressed", {
       payload: { thread_id: "thr_fixture", status: "escalating" },
@@ -685,7 +894,7 @@ describe("reply deadlines in a plan_complete chain", () => {
     const wait = state.runtime.awaitingReply?.["chr_xiaoqing"];
     expect(wait).toBeDefined();
     expect(state.runtime.planCompleteBudget?.tokensFixed)
-      .toBe(PLAN_COMPLETE_BUDGET_CAPACITY_FIXED - PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED);
+      .toBe(1_380);
     if (wait === undefined) return;
 
     state = advance(
@@ -713,17 +922,43 @@ describe("reply deadlines in a plan_complete chain", () => {
 
     const secondWait = state.runtime.awaitingReply?.["chr_xiaoqing"];
     expect(secondWait).toBeDefined();
+    // The second wait reserves its token when it opens, before its deadline is
+    // known to be unanswered.
+    expect(state.runtime.planCompleteBudget?.tokensFixed).toBe(1_380);
+    expect(rebuildPlanCompleteBudget(
+      state.events,
+      state.world.sim_tick,
+      state.world.threads,
+    )).toEqual(state.runtime.planCompleteBudget);
     expect(state.pendingDecisions.some((pending) =>
       pending.actor_id === "chr_xiaoqing" && pending.reason === "plan_complete")).toBe(false);
     if (secondWait === undefined) return;
 
-    const later = advance(
+    state = advance(
       state,
       secondWait.untilTick - state.world.sim_tick,
       new SeededRng(state.world.rng_state),
     ).newState;
-    expect(pendingFor(later, "chr_xiaoqing", "plan_complete")).toBeDefined();
-    expect(character(later, "chr_xiaoqing").short_term_intent).toBeNull();
+    expect(pendingFor(state, "chr_xiaoqing", "plan_complete")).toBeDefined();
+    expect(character(state, "chr_xiaoqing").short_term_intent).toBeNull();
+
+    state = commitPending(
+      state,
+      "chr_xiaoqing",
+      outputFor("talk_to", {
+        target_id: "chr_azhe",
+        utterance: "第二次截止也照常計入。",
+        intent: "仍可繼續",
+      }),
+      "plan_complete",
+    );
+    expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({
+      count: 2,
+      deadlineUsed: true,
+    });
+    state = finishAction(state, "chr_xiaoqing");
+    expect(state.runtime.awaitingReply?.["chr_xiaoqing"]).toBeDefined();
+    expect(state.runtime.planCompleteBudget?.tokensFixed).toBe(1_380);
   });
 
   it("keeps the one-deadline terminal rule under rs_m6.2", () => {
@@ -784,6 +1019,12 @@ describe("reply deadlines in a plan_complete chain", () => {
     );
     state = advance(state, 1, new SeededRng(state.world.rng_state)).newState;
     expect(state.runtime.awaitingReply?.["chr_xiaoqing"]).toBeDefined();
+    expect(state.runtime.planCompleteBudget?.tokensFixed).toBe(1_380);
+    expect(rebuildPlanCompleteBudget(
+      state.events,
+      state.world.sim_tick,
+      state.world.threads,
+    )).toEqual(state.runtime.planCompleteBudget);
 
     state = commitPending(
       state,
@@ -795,6 +1036,101 @@ describe("reply deadlines in a plan_complete chain", () => {
     expect(state.pendingDecisions.some((pending) =>
       pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toBe(true);
     expect(planCompleteChainFor(state, "chr_xiaoqing")).toMatchObject({ count: 0, deadlineUsed: false });
+    expect(state.runtime.planCompleteBudget?.tokensFixed).toBe(1_380);
+    const replayed = replayPlanCompleteChains(
+      state.events,
+      state.world.threads,
+      state.world.sim_tick,
+    );
+    expect(replayed.budget).toEqual(state.runtime.planCompleteBudget);
+    expect(replayed.state["chr_xiaoqing"]).toMatchObject({ count: 0, deadlineUsed: false });
+  });
+
+  it("replays wait supersession without refunding its reserved token or consuming a slot", () => {
+    const base = kitchenState();
+    const starter = event(base, 1, "environment_event", {
+      tick: 1_080,
+      payload: { kind: "env_power_flicker" },
+      perceived_by: ["chr_xiaoqing"],
+    });
+    const completion = event(base, 2, "action_completed", {
+      tick: 1_081,
+      actor_id: "chr_xiaoqing",
+      payload: { action_type: "talk_to", target_id: "chr_azhe" },
+      perceived_by: ["chr_xiaoqing", "chr_azhe"],
+    });
+    const superseding = event(base, 3, "environment_event", {
+      tick: 1_084,
+      payload: { kind: "env_power_flicker" },
+      perceived_by: ["chr_xiaoqing"],
+    });
+
+    const replayed = replayPlanCompleteChains(
+      [starter, completion, superseding],
+      base.world.threads,
+      superseding.tick,
+    );
+    expect(replayed.budget).toEqual({ tokensFixed: 1_419, updatedTick: 1_084 });
+    expect(replayed.state["chr_xiaoqing"]).toMatchObject({
+      count: 0,
+      deadlineUsed: false,
+      starterEventId: superseding.event_id,
+    });
+    expect(replayed.sourceOwnerByEventId[completion.event_id]).toBe(starter.event_id);
+  });
+
+  it("replays fixed-point refill during a reply wait before any deadline slot commits", () => {
+    const base = kitchenState();
+    const events: CommittedEvent[] = [];
+    let seq = 0;
+    for (let reservation = 1; reservation < EXPECTED_BUCKET_BURST; reservation += 1) {
+      seq += 1;
+      const starter = event(base, seq, "environment_event", {
+        tick: 1_081,
+        payload: { kind: "env_power_flicker", reservation },
+        perceived_by: ["chr_xiaoqing"],
+      });
+      events.push(starter);
+      seq += 1;
+      events.push(event(base, seq, "action_completed", {
+        tick: 1_081,
+        actor_id: "chr_xiaoqing",
+        payload: { action_type: "wait", target_id: "none", plan_completed: true },
+        cause_event_ids: [starter.event_id],
+      }));
+    }
+    seq += 1;
+    const talkStarter = event(base, seq, "environment_event", {
+      tick: 1_081,
+      payload: { kind: "env_power_flicker", reservation: EXPECTED_BUCKET_BURST },
+      perceived_by: ["chr_xiaoqing"],
+    });
+    events.push(talkStarter);
+    seq += 1;
+    const talkCompletion = event(base, seq, "action_completed", {
+      tick: 1_081,
+      actor_id: "chr_xiaoqing",
+      payload: { action_type: "talk_to", target_id: "chr_azhe" },
+      cause_event_ids: [talkStarter.event_id],
+      perceived_by: ["chr_xiaoqing", "chr_azhe"],
+    });
+    events.push(talkCompletion);
+
+    const opened = replayPlanCompleteChains(
+      events,
+      base.world.threads,
+      talkCompletion.tick,
+    );
+    expect(opened.budget).toEqual({ tokensFixed: 0, updatedTick: 1_081 });
+    expect(opened.continuationAllowedEventIds.has(talkCompletion.event_id)).toBe(true);
+
+    const atDeadline = replayPlanCompleteChains(
+      events,
+      base.world.threads,
+      talkCompletion.tick + REPLY_WAIT_TICKS,
+    );
+    expect(atDeadline.budget).toEqual({ tokensFixed: 104, updatedTick: 1_089 });
+    expect(atDeadline.state["chr_xiaoqing"]).toMatchObject({ count: 0, deadlineUsed: false });
   });
 
   it("supersedes an already-issued deadline when a fresh reply arrives at tick 1089", () => {

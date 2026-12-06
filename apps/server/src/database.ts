@@ -902,20 +902,21 @@ export class GameDatabase {
     if (!Number.isFinite(nowMs)) throw new RangeError("Budget reservation time must be ISO-8601.");
     const cutoff = new Date(nowMs - MODEL_CALL_RATE_WINDOW_MS).toISOString();
     const row = this.raw.prepare(
-      "SELECT COUNT(*) AS permit_count, MIN(created_at) AS oldest_created_at " +
-      "FROM budget_requests WHERE run_id = ? AND created_at > ?",
-    ).get(runId, cutoff) as {
-      permit_count: number;
-      oldest_created_at: string | null;
-    };
-    if (row.permit_count < MODEL_CALL_RATE_CAP) {
+      "SELECT created_at FROM budget_requests " +
+      "WHERE run_id = ? AND created_at > ? " +
+      "ORDER BY created_at DESC, request_id DESC LIMIT 1 OFFSET ?",
+    ).get(runId, cutoff, MODEL_CALL_RATE_CAP - 1) as { created_at: string } | undefined;
+    if (row === undefined) {
       return { reached: false, retryAfterMs: 0 };
     }
-    const oldestMs = row.oldest_created_at === null ? nowMs : Date.parse(row.oldest_created_at);
+    // An upgraded ledger may already contain more than 400 in-window permits.
+    // The oldest expiry is then too early; the 400th newest is the first expiry
+    // that makes one more reservation legal.
+    const boundaryMs = Date.parse(row.created_at);
     return {
       reached: true,
-      retryAfterMs: Number.isFinite(oldestMs)
-        ? Math.max(1, oldestMs + MODEL_CALL_RATE_WINDOW_MS - nowMs)
+      retryAfterMs: Number.isFinite(boundaryMs)
+        ? Math.max(1, boundaryMs + MODEL_CALL_RATE_WINDOW_MS - nowMs)
         : MODEL_CALL_RATE_WINDOW_MS,
     };
   }
