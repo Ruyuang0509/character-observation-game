@@ -333,11 +333,22 @@ dd {
   margin: 0;
 }
 
+.event-log-shell {
+  position: relative;
+}
+
 .event-log {
   max-height: 32rem;
   margin: 0;
   overflow: auto;
   padding-left: var(--space-6);
+}
+
+.event-log-jump {
+  position: absolute;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  box-shadow: var(--shadow-panel);
 }
 
 .event-log li {

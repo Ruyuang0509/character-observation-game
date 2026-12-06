@@ -1627,7 +1627,7 @@ function BubbleOverlay({
       observer.disconnect();
     };
   }, []);
-  const visibleUtterances = useMemo(() => utterances.slice(-2).flatMap((utterance) => {
+  const visibleUtterances = useMemo(() => utterances.flatMap((utterance) => {
     const position = projection.renderedPositions[utterance.actorId];
     return position === undefined ? [] : [{ utterance, position }];
   }), [projection.renderedPositions, utterances]);

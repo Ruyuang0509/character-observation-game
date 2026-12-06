@@ -21,6 +21,70 @@ function affordanceLabel(state: EngineState, output: ModelOutput): string {
     entry.affordance_id === output.affordance_id)?.label ?? "使用物件";
 }
 
+const SHARED_MEAL_AFFORDANCE_ID = "aff_share_table";
+
+/**
+ * A companion is an active non-actor who has reserved the target table, is
+ * currently using its shared-meal affordance, or stands on one of the four
+ * orthogonally adjacent tiles in the table's location.
+ */
+function sharedMealCompanionIds(
+  state: EngineState,
+  actorId: string,
+  output: ModelOutput,
+): string[] {
+  const object = state.worldConfig.scene.objects.find((entry) =>
+    entry.object_id === output.target_id);
+  if (object === undefined) return [];
+  const runtimeObject = state.world.objects.find((entry) =>
+    entry.object_id === output.target_id);
+  const occupiedBy: readonly string[] = runtimeObject?.occupied_by ?? [];
+  return state.world.characters
+    .filter((character) => {
+      if (character.character_id === actorId || character.status !== "active") return false;
+      const action = character.current_action;
+      const isUsingTable = action?.action_type === "interact_with"
+        && action.target_id === output.target_id
+        && action.affordance_id === SHARED_MEAL_AFFORDANCE_ID;
+      const isReservedAtTable = occupiedBy.includes(character.character_id);
+      const isBesideTable = character.location_id === object.location_id
+        && Math.abs(character.position.x - object.tile.x)
+          + Math.abs(character.position.y - object.tile.y) === 1;
+      return isUsingTable || isReservedAtTable || isBesideTable;
+    })
+    .map((character) => character.character_id)
+    .sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+}
+
+function participantNames(
+  state: EngineState,
+  actorId: string,
+  companionIds: readonly string[],
+): string {
+  const names = [
+    profileName(state, actorId),
+    ...companionIds.map((companionId) => profileName(state, companionId)),
+  ];
+  if (names.length === 2) return names.join("和");
+  return names.slice(0, -1).join("、") + "和" + names.at(-1);
+}
+
+function sharedMealText(
+  state: EngineState,
+  actorId: string,
+  output: ModelOutput,
+  completed: boolean,
+): string {
+  const companions = sharedMealCompanionIds(state, actorId, output);
+  const target = targetName(state, output.target_id);
+  if (companions.length === 0) {
+    return profileName(state, actorId)
+      + (completed ? "吃完了東西。" : "在" + target + "吃東西。");
+  }
+  return participantNames(state, actorId, companions)
+    + (completed ? "一起吃完了東西。" : "在" + target + "一起吃東西。");
+}
+
 function completedActivityPhrase(activity: string): string {
   const phrases: Readonly<Record<string, string>> = {
     "睡一下": "睡了一會兒",
@@ -47,6 +111,9 @@ export function actionStartedText(
   const actorName = profileName(state, actorId);
   const target = targetName(state, output.target_id);
   if (output.action_type === "interact_with") {
+    if (output.affordance_id === SHARED_MEAL_AFFORDANCE_ID) {
+      return sharedMealText(state, actorId, output, false);
+    }
     const activity = affordanceLabel(state, output);
     return actorName + "開始在" + target + activity + "。";
   }
@@ -88,6 +155,9 @@ export function actionCompletedText(
     return actorName + "到了" + target + (isObject ? "旁。" : "。");
   }
   if (output.action_type === "interact_with") {
+    if (output.affordance_id === SHARED_MEAL_AFFORDANCE_ID) {
+      return sharedMealText(state, actorId, output, true);
+    }
     return actorName + completedActivityPhrase(affordanceLabel(state, output)) + "。";
   }
   if (output.action_type === "talk_to") {

@@ -54,7 +54,22 @@ function chooseAction(
     : `|${repair.kind}|${repair.details.join("|")}`));
   const choices = offeredChoices(context);
   const talkChoices = choices.filter((choice) => choice.action.action_type === "talk_to");
-  const pool = talkChoices.length > 0 && seed % 3 !== 0 ? talkChoices : choices;
+  const nonReservingChoices = choices.filter((choice) =>
+    choice.action.action_type === "wait"
+      || (choice.action.action_type === "move_to"
+        && choice.option.target_id.startsWith("loc_")));
+  const hasCompany = context.visible_state.characters_present.length > 0;
+  // When several actors can decide together, object reservations can make a
+  // sibling mock decision stale before it is submitted. Keep the normal mock
+  // varied with talk, location movement, and wait choices in company;
+  // interactions remain available whenever no one is present to talk to.
+  const pool = !hasCompany
+    ? choices
+    : talkChoices.length > 0 && (seed % 3 !== 0 || nonReservingChoices.length === 0)
+      ? talkChoices
+      : nonReservingChoices.length > 0
+        ? nonReservingChoices
+        : choices;
   const choice = pool[seed % pool.length];
   if (choice === undefined) throw new Error("決策情境沒有可執行的動作。");
   return choice;

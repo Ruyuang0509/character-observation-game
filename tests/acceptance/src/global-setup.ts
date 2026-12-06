@@ -7,6 +7,9 @@ import { createServer as createViteServer } from "vite";
 
 import { createServer as createGameServer } from "@cog/server";
 
+const webPort = Number(process.env["COG_ACCEPT_WEB_PORT"] ?? 5175);
+const gamePort = Number(process.env["COG_ACCEPT_GAME_PORT"] ?? 8791);
+
 function installApplicationLogCapture(applicationLogPath: string): () => void {
   const append = (chunk: string | Uint8Array): void => {
     appendFileSync(applicationLogPath, chunk);
@@ -81,17 +84,17 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
         error: error.message,
       }) + "\n", "utf8");
     });
-    await game.listen({ host: "127.0.0.1", port: 8791 });
+    await game.listen({ host: "127.0.0.1", port: gamePort });
     const web = await createViteServer({
       root: path.join(root, "apps", "web"),
       configFile: false,
       server: {
         host: "127.0.0.1",
-        port: 5175,
+        port: webPort,
         strictPort: true,
         proxy: {
           "/v1": {
-            target: "http://127.0.0.1:8791",
+            target: `http://127.0.0.1:${gamePort}`,
             changeOrigin: true,
           },
         },
