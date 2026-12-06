@@ -1,0 +1,1 @@
+[QA 終審報告](</D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/_reviews/06-final-qa.md>) 已完成，判定為 **REVISE**。剩餘兩項阻擋：指定測例抓不到重演時抄錯協商上限，舊局續玩後新增的備援結案原因也無法隨匯出檔還原。本輪已離線驗證契約、摘要與 SQLite 反例，未執行 M7 整合驗收。
