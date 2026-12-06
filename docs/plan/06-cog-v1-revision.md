@@ -1,6 +1,6 @@
 # 觀察屋｜M7 前的 cog.v1 契約修訂
 
-修訂：第 3 版（2026-12-06），已回應兩輪相容性與 QA 審查。
+修訂：第 4 版（2026-12-06），已回應三輪相容性與 QA 審查。
 
 **提案基準**　開發分支 `claude/project-thread-o34b9u`，指定快照 `2870695`。本文是交給契約、引擎、後端及前端實作者的修訂規格。M7 驗收的是在同一候選版上實際建局、存讀、匯入及回放的結果。依據為 `docs/p2/m6-brief.md:44–48`、`docs/plan/04-roadmap-milestones.md:79–87`、`docs/plan/02-spec-revision.md:88–96,125–146,189–200`。六項主持人裁決以 `docs/plan/README.md:38–47` 為準。
 
@@ -204,7 +204,7 @@ QA 在改 reader 前取得原寫者可執行產物、提交或雜湊、開局輸
     "properties": {
       "origin_run_id": {"$ref":"#/$defs/RunId"},
       "initial_state_hash": {"$ref":"#/$defs/Sha256"},
-
+      "decision_records": {"type":"array","items":{"$ref":"#/$defs/DramaticDecisionRecord"}},
       "origin_event_chain_head": {"$ref":"#/$defs/Sha256"},
       "order_high_water": {"type":"integer","minimum":0},
       "steps": {"type":"array","items":{"$ref":"#/$defs/ReplayStep"}},
@@ -282,7 +282,7 @@ QA 在改 reader 前取得原寫者可執行產物、提交或雜湊、開局輸
 
 server.test.ts、p1.spec.ts 必測同 tick 開租前／後兩份存檔、兩張租約反序結案、帶開放租約回溯、匯入立即重匯出、再匯入及續發。逐筆對 actor、來源、原 order、結果事件、每段 digest 與交界摘要；新 order 高於已發高水位，舊租約不可使用。依據為 apps/server/src/database.ts:1113–1118,1304–1356,1368–1384、apps/server/src/server.ts:1191–1223,1849–1870。
 
-08 的同一段先發未協商、再發已協商租約，兩張 max_model_calls 相同，後者將 semantic_attempt_limit 明寫為相同數字。冷重演逐張核原 digest、原 proposal 成功提交；只在前者補欄或在後者刪欄，必在該張摘要首度不合。引擎雜湊本文與驗提案見 packages/engine/src/context.ts:278–291,378–384、validation.ts:170–177。
+例 08 在同一段依序發三張租約，max_model_calls 均為 3，semantic_attempt_limit 依序省略、明寫 3、明寫 2。apps/server/test/server.test.ts 的 `replay_preserves_negotiated_limit`（M7 #6）封存三張原發件本文、各自的原 digest 與已接受的原 proposal。冷重演逐張比對欄位有無、實值及原摘要，三份原提案均須通過。反例分別只在第一張補 3、第二張刪欄、第三張把 2 改為 3；保持原摘要與提案不動，各次首差必在被改的租約，該張原提案驗證須回 CONTEXT_DIGEST_MISMATCH。validate.py 逐張對照獨立封存的值。引擎將整份情境納入摘要並於提交核對，見 packages/engine/src/context.ts:278–291,378–384、packages/engine/src/validation.ts:170–177。
 
 ## 4　同一交易邊界與不同切法的比較
 
@@ -372,6 +372,10 @@ server.test.ts、p1.spec.ts 必測同 tick 開租前／後兩份存檔、兩張�
 
 可攜匯出與匯入共用 ImportBody。GET /v1/saves/:saveId/export?format=portable 回 200 application/json；需要外附證據的舊局必回 RestoreWithEvidence，其餘可回自足的 SaveSnapshot。未指定 format 沿用 200 裸快照供舊讀者看歷史；新版下載／再匯入一律選 portable。import 在同一交易保存初始格、已核實首段、後續段及新局交界；GET 依所取存點輸出這些資料。snapshot 是該切點、依 §3.1 重映局別與鏈頭的快照，保留舊事件 payload 和原版本，側錄放外層；內外如重列證據必逐欄一致。validate.py 驗封套、切點、分段鏈與高水位；截短必要段或錯接局別，精確匯入回 422，無 run/save 落盤。
 
+未標記舊局首次以新寫者續玩時（含原地 load）另開續玩段。封套的 replay_trace 是原歷史；舊首段缺 decision_records 表示未記錄。每個 replay_segments 元素都帶該段截至存點的 decision_records，依 §6.2 寫完整結案列，尚無結案時寫 []。validate.py 與匯入器逐段按 decision_id 配對每個已提交的 model／fallback 步驟，核對發件起因、order、outcome、重演結果及內嵌事件；缺列、多列、重複或錯段即拒絕。截點與捨棄分支沿用 §3.1。匯入在建局交易內保存已驗的列，依 §6.2 重映結果及事件的 run_id，原樣保留 abandon_reason、attempts_used 的有無與值、dispatch_kind 及有序 dispatch_ids。派送識別只作歷史紀錄，不轉移預扣或送件權。含這些新列的未標記局即使裸檔足以推進，portable 仍須回封套。
+
+若裸檔缺必要證據、只有同局私有狀態足以 load，且無可供冷重演的交易帶，指定 portable 回 422 SCHEMA_INVALID，依上列格式在 restore_issues 以 REPLAY_EVIDENCE_MISSING 指出存點與缺少的交易邊界。apps/server/test/server.test.ts 的 `private_only_save_export` 對同一存點驗原地 load 200、普通 GET 200 且本文等於原快照、portable GET 為上述 422（retryable=false），最後再下載原檔，逐欄核對存點仍與原快照相同。現行存點僅存 snapshot_json 與 engine_state_json，GET 只回前者，見 apps/server/src/database.ts:1271–1282、apps/server/src/server.ts:1820–1837。
+
 ```json
 {
   "RestoreWithEvidence": {
@@ -382,7 +386,7 @@ server.test.ts、p1.spec.ts 必測同 tick 開租前／後兩份存檔、兩張�
       "snapshot": {"$ref":"#/$defs/SaveSnapshot"},
       "initial_starts": {"type":"array","items":{"$ref":"#/$defs/ResolvedStart"},"minItems":1,"maxItems":8},
       "replay_trace": {"$ref":"#/$defs/ReplayTrace"},
-      "replay_segments": {"type":"array","items":{"$ref":"#/$defs/ReplayTrace"}}
+      "replay_segments": {"type":"array","items":{"$ref":"#/$defs/ReplayTrace","type":"object","required":["decision_records"],"properties":{"decision_records":true}}}
     }
   },
   "ImportBody": {"oneOf":[{"$ref":"#/$defs/SaveSnapshot"},{"$ref":"#/$defs/RestoreWithEvidence"}]}
@@ -421,6 +425,8 @@ server.test.ts、p1.spec.ts 必測同 tick 開租前／後兩份存檔、兩張�
 **共用出口（#5、#6、§12(a)）。** 10-legacy-plan.json 是真正 rs_core.1 寫者的無旗標裸檔；DB 及交易帶另列 fixture，分別用同一檔測有無證據。在 apps/server/test/server.test.ts、tests/acceptance/src/p1.spec.ts 分別匯入三個舊檔：schema、原鏈及末態摘要先通過，每檔恰缺完成前意圖、路徑承諾或物主來源其中一項。乾淨分頁和資料庫沒有原局私有狀態；驗 422 SCHEMA_INVALID、對應 PLAN／PATH／OWNER_EVIDENCE_MISSING 與定位，原文可讀、run/save 筆數不增。原地 load 缺私有欄與曾近似匯入再存的檔亦須拒載，逐比原版號、鏈頭、待決及帳目不變。有充分材料的對照檔用同一入口成功；裸檔外附交易帶由 §5.1 的 RestoreWithEvidence 封套提供，不把 CommitResult 當舊檔欄位。預先記錄 actor、reason、事件及 tick，從 /decisions 取到預期起因；已消耗／已回覆為零，無人回話且可行動時恰一次，期限遇其他待辦延後。Python 核 fixture 對應與原因，HTTP 結果由 server 及冷匯入驗。
 
 10 的成功對照須有摘要正確的舊檔、原寫者發出的 idle/null 租約、原提案及獨立錄下的提交結果（舊形狀見 schema:746–754、apps/server/test/server.test.ts:1300–1313，該測試只模擬舊列）。空 DB A 附證匯入後立即 GET portable，將回應本文原樣 POST 到空 DB B，不另補 fixture；再測續玩一段後的同一往返。逐段核原 digest、CommitResult、各版摘要、各段鏈頭、撤租與 order 高水位；對照不中斷路徑的下一事件與待決，已提交的 idle 不再派發。裸檔省證的對照仍依上列缺證規則拒載。
+
+apps/server/test/server.test.ts 的 `portable_preserves_resumed_decision_records`（例 10、M7 #5、#6）用保留舊開放 payload 的同一無標記存點跑兩組 A→空 DB B。固定原世界、租約與內部 proposal ID，在 A 實際派送 mock 後分別以 timeout／1 次／一個派送 ID、refused／2 次／兩個不同的派送 ID 呼叫 abandon，確認兩組備援世界事件及 CommitResult 在局別正規化後相同。從 A 的已提交結案列獨立取預期，先核原因、次數與實際派送 ID，再將各自的 portable GET 本文原樣交給 B。兩組均須 201；查 B 已落盤的該段恰一列，並再匯出，僅正規化結果中的局別後逐欄比 A，包含 dispatch_kind、dispatch_ids 的順序與完整 result。只刪後段該列而保留步驟與事件，須 422 且無新增局／存檔。現行備援的輸入不含放棄原因，原因與次數另寫 outcome_json（apps/server/src/server.ts:1764–1785、apps/server/src/database.ts:1218–1224）。
 
 ### 5.2　路徑承諾與真正的避障嘗試
 
@@ -813,7 +819,7 @@ schema:718–744 的完成事件 payload 只驗為物件。現行 `packages/engi
 | GET R/events | owned；after_seq 預設 0（非負整數），limit 預設 100（1–500）→ 200 EventsPage；空頁沿用 after_seq | owner 後驗查詢，422 SCHEMA_INVALID |
 | POST R/decisions/:decisionId/proposals、…/abandon | epoch；ActionProposal／AbandonRequest → 200 CommitResult，abandon 另有 204 | 身分、租約、冪等及引擎錯誤依 §6.1–2 |
 | POST R/saves | epoch；CreateSaveRequest → 201 CreateSaveResponse，每次新建 | 422 SCHEMA_INVALID／UNKNOWN_FIELD |
-| GET /v1/saves/:saveId/export | owner；無本文 → 200 SaveSnapshot；format=portable 回 200 ImportBody，附證舊局必用 §5.1 封套 | 404 RUN_NOT_FOUND，自檢失敗 500 INTERNAL |
+| GET /v1/saves/:saveId/export | owner；無本文 → 200 SaveSnapshot；format=portable 回 200 ImportBody，附證舊局必用 §5.1 封套 | 404 RUN_NOT_FOUND，portable 缺還原證據 422 SCHEMA_INVALID（restore_issues 見 §5.1），自檢失敗 500 INTERNAL |
 | POST /v1/saves/:saveId/load | owner 查存檔與形狀，再查對應局 epoch、鏈與末態；忽略本文 → 200 LoadSaveResponse，每次成功切換時間線 | 404、423、422，版本不支援 400 |
 | POST /v1/saves/import | session；現行 SaveSnapshot，提議 ImportBody → 201 ImportSaveResponse，每次成功另建局與存檔 | 先形狀再歷史再還原，422／400；容量見 §8 |
 
@@ -1068,6 +1074,8 @@ schema:718–744 的完成事件 payload 只驗為物件。現行 `packages/engi
 
 建局 POST /v1/runs 的 scheduler_mode 為選填，升級的 web 明送玩家選的 paid 或 mock。目前兩種選擇的請求相同（apps/web/src/app.tsx:184,507,581、api.ts:91–98）。省略時採 paid，以原局付費帳為限；舊 DB 無模式亦如此，已升級的 mock 局明記 mock。import 新局預設 paid。建立局時一併落盤，第一個 advance 即生效，同局 load、重啟與換頁沿用；新 server 的 GET R 必回 scheduler_mode，舊回應可缺。mock 局不得領付費許可（409 IDEMPOTENCY_CONFLICT）。用同世界、卡、seed 建兩局，重啟後 GET 核所選模式，將付費額度設為零，在無戲劇屏障的同一切點，paid 的 advance 凍結、mock 恰推進要求的 tick，兩者無付費 POST。
 
+apps/server/test/server.test.ts 的 `omitted_scheduler_mode_uses_paid_budget` 另送舊 web 原樣的 {world_config, profiles}（apps/web/src/api.ts:91–98），重啟後 GET R 必為 paid。將付費 max_calls 設為 0，在無戲劇屏障的切點首次 advance 必回 stopped_by=budget，tick 與 state_version 不變。
+
 **驗證。** `16-budget-report.json` 放自訂上限、臨界 80%、雙項耗盡及未知用量；`negative/16-false-stop.json` 暫時保留全額卻報已花光。`validate.py` 用整數 nanos 重算三項餘額、閾值與停止原因，另驗 GET／PUT 的不同回應及負數。`apps/server/test/server.test.ts:2611–2740,2888–3010` 加零上限、三維度單獨與同時硬停、無額時直接呼叫 advance/decisions，並驗已核准的最後一筆可結算。`tests/acceptance/src/acceptance-9.spec.ts` 驗上限 5 次時第 4 次警告、第 5 次可送、第 6 次供應商 POST 為零，硬停點名、tick 不變、存檔與回放可用。對應 #8、#9。
 
 acceptance-9.spec.ts 在可推進且沒有決策屏障的世界，逐項跨 479→480 次及 399,999,999→400,000,000 nanos，另一項充足。479 次及 399,999,999 nanos 時分別斷言畫面無該維度警告、warning_limits 不含它，到線才出現並列入；比較警告前後 perceived_event、合法修復、次序與送件間隔，畫面同時列兩種餘額。另驗 600 次、500,000,000 nanos、兩者同到與 token 單獨先到，逐一對畫面及 exhausted_limits 精確集合。硬停按單步並直接呼叫 advance 均不動，POST 零增量；玩家仍可存檔、移動播放頭。調高限額／重整／換頁仍待明確恢復。
@@ -1205,6 +1213,8 @@ acceptance-9.spec.ts 在可推進且沒有決策屏障的世界，逐項跨 479�
 **跨頁接手。** 首次 PUT 前將 run、不可重用的起因 ID、語義嘗試序號（從 1）、傳輸次序、variant／父 ID、request_id、正規化許可本文及本文摘要原子寫入共用持久佇列。server 同時對 (run,cause_id,semantic_attempt,transport_order) 與 (run,request_id) 設唯一約束；不同 request_id 冒領同次回 409 IDEMPOTENCY_CONFLICT。接手先讀佇列及 GET budget 的相同身分；已 claim、回應遺失、結果未明一律保留待結算，不能用尚餘語義額度另編號重送。新語義修復只由已確認拒絕／解析結果開啟。語法錯（initial 帶父或 retry 缺父）422 SCHEMA_INVALID；父不存在、跨決策、已分支、回執不符或次序／上限不合回 409 ATTEMPTS_EXHAUSTED。新租約不得清除同一起因的已授權紀錄。
 
 每個語義嘗試由 initial（transport_order=1、無父）開始。後續子項須引用同 decision、同起因及語義序號的上一筆，次序恰加一，父鍵最多一子。truncation_retry 需父回執 max_tokens 且此前未加倍；provider_retry 需父回執 rate_limited（HTTP 429）或 overloaded（HTTP 529／503），沿用父的凍結本文、模型與輸出上限。每個語義嘗試最多兩次 provider_retry 及一次截斷加倍，共至多四次 POST；每次另鍵且全額預扣，遵守 Retry-After 與排程退避。缺可關聯的供應商回應 ID 或結果不明，保留原 hold，不開子項；重送同一許可仍無第二次送件權。現行重試見 apps/web/src/scheduler.ts:538–578，逐通預扣見 docs/plan/02-spec-revision.md:195。
+
+舊 budget_requests 的 CHECK 只收 initial、truncation_retry，ensureColumn 不會改寫既有 CHECK（apps/server/src/database.ts:497–530,562–577）。server 開庫升級須在同一 SQLite 交易重建該表，放寬 variant、複製原列並重建主外鍵、父子與冪等唯一索引；保留原鍵、本文雜湊、預扣、費率、claim 及結算資料。遷移可重開，缺乏可核實的派送關聯時仍保留 hold，依 §7.3 停止重試。apps/server/test/server.test.ts 的 `migrate_pending_permit_then_retry` 以原 DDL 建舊庫，留下有效租約的未結 initial 父單及可核對的原派送證據。升級、重開後，同鍵同本文仍回原許可識別且無送件權；登錄可關聯的 429／usage_unknown 回執後，新鍵 provider_retry 須寫入一次並只核一次送件權。再重送父、子鍵，均不再扣款；父單的美元、token hold 與原費率逐欄不變，總呼叫數與預扣只增加一張子單。
 
 每筆傳輸建立 request_id→provider 回應身分／摘要與四種用量的對應，落盤後才排 settlement。只有原呼叫的回應可結該列，缺欄一律 unknown，不能把 GET 列表、空值或另一通回應當零用量。BYOK 數字由玩家端回報，server 驗關聯與重送一致性，不能獨立證明供應商帳單真實。能力升級前停舊排程並排清／標未知在途，要求所有既開分頁重載，舊協定只能讀歷史及送既有對帳；達不到此切換條件就不宣稱舊分頁具伺服器預扣保證。遊戲後端無法阻止外部程式直接使用玩家金鑰。
 
@@ -1388,6 +1398,8 @@ GET BudgetEntry.pricing_evidence 回原 price_table_version、rate_source 與 to
 
 另以記憶體測例驗 legacy idle/null、同一戲劇 issue 省略／明寫協商上限、雙段 ImportBody、201 兩個標頭、provider_retry 父鍵、未標記 room_kind 及 1.1 內嵌事件。就例 01 移除 context_digest 後按引擎 canonical JSON 重算，原摘要為 fc0d015d…，只加 semantic_attempt_limit=3 即為 d519472a…。以上是結構與雜湊檢查；第 3 版未重跑 Python、HTTP 冷匯入或 M7 整合驗收。
 
+**第 4 版實測。** 以本機既有 Ajv 8.20.0 與 ajv-formats 3.0.1 重跑上述合併與嚴格編譯：29 個 JSON 片段、121 個具名定義均通過，原例 01–07 依套件映射全數通過。以未標記例 07 組封套測結構，第 3 版拒收後段的決策列，第 4 版接受 timeout 與 refused 兩組列，單刪後段 decision_records 或備援列 abandon_reason 均遭拒絕。依引擎的 canonical JSON 重算例 01，max_model_calls=3 時，省略協商值、明寫 3、明寫 2 的 SHA-256 依序以 fc0d015d、d519472a、c432fc3e 開頭。以 database.ts:497–530 的原 DDL 建 SQLite 記憶體庫，留一張 reserved 父單後再執行放寬條件的 CREATE TABLE IF NOT EXISTS，子單 provider_retry 仍觸發舊 CHECK。未執行 HTTP 冷匯入、實作後的資料庫遷移或 M7 驗收。
+
 ## 需要主持人裁決
 
 | 尚待拍板的實作選擇 | 建議 |
@@ -1486,3 +1498,14 @@ GET BudgetEntry.pricing_evidence 回原 price_table_version、rate_source 與 to
 | QA 回查首輪 4 | 應修 | 冰箱布丁無合法轉手起點 | 採納 | §5.3 分開內建冰箱與已持有的可重演初態，後者走合法 consume、真匯入與秘密事件。 |
 | QA 回查首輪 8 | 應修 | 警告常亮也可能過驗收 | 採納 | §7.2 明驗兩個門檻前無該維度警告，到線才出現；依 docs/plan/05-verification-and-risks.md:60。 |
 | 相容回查首輪 27 | 應修 | 既存超限檔的遷入 | 部分採納 | §8 將旁證算入總長並列分塊遷入驗法；支援容量與上限外範圍仍待主持人裁決。 |
+
+第三輪終審來自 docs/plan/_reviews/06-final-compat.md（相容）與 docs/plan/_reviews/06-final-qa.md（QA）。
+
+| 終審來源 | 等級 | 發現 | 判定與驗收位置 |
+|---|---|---|---|
+| 相容、QA | 阻擋 | 舊局續玩後的結案列在可攜往返中遺失 | 採納。§5.1 按段輸出與驗列，兩種相同結果的備援在第二個空庫逐欄對回原結案列。 |
+| QA 回查二輪 4 | 阻擋 | 抄用 max_model_calls 也能通過協商測例 | 採納。§3.1 以三張原提案驗省略、3、2，誤抄時必須定位第三張。 |
+| 相容、QA | 應修 | 舊帳本的 CHECK 拒收 provider_retry | 採納。§7.3 用未結父單驗升級、重開、原 hold 與子鍵只核一次。 |
+| 相容 | 應修 | 僅有私有存點時缺少 portable 匯出失敗契約 | 採納。§5.1、§7.1 同點驗原地載入、原檔下載與可攜缺證診斷。 |
+| QA 回查二輪 7 | 應修 | 明送 paid／mock 的建局測例漏驗舊請求 | 採納。§7.2 以省略模式的原本文驗 paid 與零額首步凍結。 |
+| 相容回查首輪 27 | 部分 | 既存超限檔的支援範圍 | 維持 §8 的分塊驗法，容量上限仍待主持人裁決。 |
