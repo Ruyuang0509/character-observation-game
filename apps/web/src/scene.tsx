@@ -1701,12 +1701,18 @@ export function ApartmentScene({
   const reportedTraceNotices = useRef(new Set<string>());
   const [traceNoticeVisible, setTraceNoticeVisible] = useState(false);
   useEffect(() => {
-    setTraceNoticeVisible(traceReduction.notices.length > 0);
+    let hasNewNotice = false;
     for (const notice of traceReduction.notices) {
       const key = notice.trace_id + ":" + notice.when;
       if (reportedTraceNotices.current.has(key)) continue;
       reportedTraceNotices.current.add(key);
+      hasNewNotice = true;
       console.warn(notice.message);
+    }
+    if (hasNewNotice) {
+      setTraceNoticeVisible(true);
+    } else if (traceReduction.notices.length === 0) {
+      setTraceNoticeVisible(false);
     }
   }, [traceReduction.notices]);
   const focusCandidate = useMemo(
