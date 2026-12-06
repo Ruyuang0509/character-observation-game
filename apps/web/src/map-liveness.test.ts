@@ -472,52 +472,6 @@ function auditStateWithDistinctSources(
   };
 }
 
-async function appendLegacyStaleLeaseRecoveryAudits(
-  provider: ProposalProvider,
-  providerRequests: readonly ProviderRequestRecord[],
-  rejections: Rejection[],
-  staleLeaseAudits: StaleLeaseAudit[],
-  nextSequence: () => number,
-): Promise<void> {
-  // rs_m6.3's merged fixed-seed trajectory has no stale leases. Keep the
-  // rs_m6.2 audit pinned to five real retry recoveries with committed causes,
-  // while the 600-tick trajectory below still runs unchanged under both rules.
-  for (let recovery = 0; recovery < 5; recovery += 1) {
-    const fixture = auditStateWithDistinctSources("rs_m6.2");
-    const trigger = fixture.triggers[0];
-    const singleTriggerState: EngineState = {
-      ...fixture.state,
-      pendingDecisions: [trigger],
-    };
-    const issued = openDecision(singleTriggerState, trigger, nextSequence());
-    const requested = await provider.request(issued.context);
-    if (requested.kind !== "success") {
-      throw new Error(`legacy stale audit request failed: ${requested.kind}`);
-    }
-    const output = whitelistModelOutput(requested.output);
-    if (output === null) throw new Error("legacy stale audit returned invalid output");
-    const staleState: EngineState = {
-      ...issued.state,
-      world: {
-        ...issued.state.world,
-        characters: issued.state.world.characters.map((character) =>
-          character.character_id === trigger.actor_id
-            ? { ...character, entity_version: character.entity_version + 1 }
-            : character) as WorldState["characters"],
-      },
-    };
-    await resolveDecision(
-      staleState,
-      { context: issued.context, pending: trigger, firstOutput: output },
-      provider,
-      providerRequests,
-      rejections,
-      staleLeaseAudits,
-      nextSequence,
-    );
-  }
-}
-
 describe("stale lease recovery audit", () => {
   it("reports a selected trigger dropped before openDecision as dropped", () => {
     const { state, triggers } = auditStateWithDistinctSources();
@@ -558,7 +512,33 @@ describe("stale lease recovery audit", () => {
 
 describe("apt4.0 mock provider liveness", () => {
   it("advances a fixed-seed run without repeated NO_PATH or ILLEGAL_ACTION decisions", async () => {
-    for (const rulesetVersion of ["rs_m6.3", "rs_m6.2"] as const) {
+    const trajectories = [
+      {
+        fixedSeed: "5f2c9a7e13b40d68",
+        rulesetVersion: "rs_m6.3",
+        runId: "run_builtinsample",
+        expectedStaleLeaseCounts: null,
+      },
+      {
+        fixedSeed: "5f2c9a7e13b40d68",
+        rulesetVersion: "rs_m6.2",
+        runId: "run_builtinsample",
+        expectedStaleLeaseCounts: null,
+      },
+      // Seed afd9d6906cdb1637040f89d14d363d08 under rs_m6.2 reaches a
+      // real shared-object conflict at tick 1316: Xiaoqing's fridge action
+      // commits before Wenwen's concurrently opened lease, which then retries.
+      // The map has no RNG tie in this window, while MockProvider hashes run_id
+      // through context_digest, so the run identity is pinned with the seed too.
+      {
+        fixedSeed: "afd9d6906cdb1637040f89d14d363d08",
+        rulesetVersion: "rs_m6.2",
+        runId: "run_afd9d6906cdb",
+        expectedStaleLeaseCounts: { retried: 1, superseded: 0, dropped: 0 },
+      },
+    ] as const;
+    for (const trajectory of trajectories) {
+      const { fixedSeed, rulesetVersion } = trajectory;
       const rawProvider = new MockProvider("normal");
       const providerRequests: ProviderRequestRecord[] = [];
       const provider: ProposalProvider & { readonly requestCount: number } = {
@@ -576,8 +556,8 @@ describe("apt4.0 mock provider liveness", () => {
       };
       const rejections: Rejection[] = [];
       const staleLeaseAudits: StaleLeaseAudit[] = [];
-      const fixedSeed = "5f2c9a7e13b40d68";
       let state = createBuiltInSample(fixedSeed, rulesetVersion);
+      state = { ...state, world: { ...state.world, run_id: trajectory.runId } };
       const initialTick = state.world.sim_tick;
       const resumeTicks = [1086, 1092, 1487, 1610];
       const resumeSnapshots = new Map<number, EngineState>();
@@ -620,16 +600,6 @@ describe("apt4.0 mock provider liveness", () => {
         }
       }
 
-      if (rulesetVersion === "rs_m6.2") {
-        await appendLegacyStaleLeaseRecoveryAudits(
-          provider,
-          providerRequests,
-          rejections,
-          staleLeaseAudits,
-          nextSequence,
-        );
-      }
-
       const repeatedRuleFailures = rejections.filter((rejection, index, entries) =>
         (rejection.code === "NO_PATH" || rejection.code === "ILLEGAL_ACTION") &&
         entries.some((candidate, candidateIndex) =>
@@ -665,9 +635,9 @@ describe("apt4.0 mock provider liveness", () => {
       expect(staleLeaseCounts.dropped).toBe(0);
       expect(staleLeaseCounts.retried + staleLeaseCounts.superseded)
         .toBe(staleLeaseAudits.length);
-      if (rulesetVersion === "rs_m6.2") {
+      if (trajectory.expectedStaleLeaseCounts !== null) {
         expect(staleLeaseAudits.length).toBeGreaterThan(0);
-        expect(staleLeaseCounts).toEqual({ retried: 5, superseded: 0, dropped: 0 });
+        expect(staleLeaseCounts).toEqual(trajectory.expectedStaleLeaseCounts);
       }
 
       expect([...resumeSnapshots.keys()]).toEqual(resumeTicks);

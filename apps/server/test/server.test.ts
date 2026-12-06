@@ -359,11 +359,12 @@ function queueAddressed(app: CogServer, runId: string, actorId = "chr_xiaoqing")
   return queueDramatic(app, runId, actorId, "addressed");
 }
 
-function enqueuePowerFlicker(
+function enqueuePowerFlickerForWitnesses(
   app: CogServer,
   runId: string,
-  actorId = "chr_xiaoqing",
-): PendingDecision {
+  actorIds: CommittedEvent["perceived_by"],
+): readonly PendingDecision[] {
+  if (actorIds.length === 0) throw new Error("A power flicker needs at least one witness.");
   const base = storedState(app, runId);
   const seq = base.world.last_event_seq + 1;
   const event: CommittedEvent = {
@@ -379,16 +380,16 @@ function enqueuePowerFlicker(
     decision_id: null,
     proposal_id: null,
     cause_event_ids: [],
-    perceived_by: [actorId],
+    perceived_by: actorIds,
     log_text: "燈光忽然閃爍。",
   };
-  const pending: PendingDecision = {
+  const pending = actorIds.map((actorId): PendingDecision => ({
     actor_id: actorId,
     reason: "perceived_event",
     source_event_id: event.event_id,
     not_before_tick: event.tick,
-  };
-  const withEvent: EngineState = {
+  }));
+  let enqueued: EngineState = {
     ...base,
     world: {
       ...base.world,
@@ -401,13 +402,24 @@ function enqueuePowerFlicker(
       event as unknown as CanonicalJsonValue,
     ),
   };
-  const enqueued = withStateHash(enqueuePendingDecision(withEvent, pending));
+  for (const trigger of pending) enqueued = enqueuePendingDecision(enqueued, trigger);
+  enqueued = withStateHash(enqueued);
   app.gameDatabase.commitState(
     runId,
     enqueued,
     base.events.length,
     base.memories.length,
   );
+  return pending;
+}
+
+function enqueuePowerFlicker(
+  app: CogServer,
+  runId: string,
+  actorId = "chr_xiaoqing",
+): PendingDecision {
+  const pending = enqueuePowerFlickerForWitnesses(app, runId, [actorId])[0];
+  if (pending === undefined) throw new Error("Missing power-flicker trigger.");
   return pending;
 }
 
@@ -2335,6 +2347,68 @@ describe("Milestone 3 HTTP API", () => {
       perceived_by: event.perceived_by,
       log_text: event.log_text,
     }));
+    const actorPending = (state: EngineState, pendingActorId: string): PendingDecision[] =>
+      state.pendingDecisions.filter((pending) => pending.actor_id === pendingActorId);
+    const dispatchSequence = async (
+      runId: string,
+      epoch: number,
+      actorIds: readonly string[],
+      proposalPrefix: string,
+    ): Promise<Array<{
+      readonly actor_id: string;
+      readonly status: 201 | 204;
+      readonly reason: PendingDecision["reason"] | null;
+      readonly source_event_id: string | null;
+    }>> => {
+      const steps: Array<{
+        readonly actor_id: string;
+        readonly status: 201 | 204;
+        readonly reason: PendingDecision["reason"] | null;
+        readonly source_event_id: string | null;
+      }> = [];
+      let proposalNumber = 0;
+      for (const pendingActorId of actorIds) {
+        let reachedNoContent = false;
+        for (let guard = 0; guard < 4; guard += 1) {
+          const opened = await client.post<DecisionContext>(
+            "/v1/runs/" + runId + "/decisions",
+            { schema_version: "cog.v1", actor_id: pendingActorId, kind: "character_action" },
+            epoch,
+          );
+          if (opened.response.status === 204) {
+            steps.push({
+              actor_id: pendingActorId,
+              status: 204,
+              reason: null,
+              source_event_id: null,
+            });
+            reachedNoContent = true;
+            break;
+          }
+          expect(opened.response.status).toBe(201);
+          steps.push({
+            actor_id: pendingActorId,
+            status: 201,
+            reason: opened.body.trigger.reason,
+            source_event_id: opened.body.trigger.source_event_id,
+          });
+          proposalNumber += 1;
+          expect((await submit(
+            client,
+            runId,
+            epoch,
+            opened.body,
+            proposal(
+              opened.body,
+              "prp_" + proposalPrefix + String(proposalNumber).padStart(4, "0"),
+              waitOutput(1),
+            ),
+          )).response.status).toBe(200);
+        }
+        expect(reachedNoContent, `dispatch did not reach 204 for ${pendingActorId}`).toBe(true);
+      }
+      return steps;
+    };
     expect(normalized(loadedSegment.events)).toEqual(normalized(unbroken.events));
     expect(normalized(importedSegment.events)).toEqual(normalized(unbroken.events));
     expect(loadedSegment.state.runtime.planCompleteBudget)
@@ -2801,6 +2875,167 @@ describe("Milestone 3 HTTP API", () => {
       .toEqual(coalescedUnbroken.state.pendingDecisions);
     expect(coalescedImportedSegment.state.pendingDecisions)
       .toEqual(coalescedUnbroken.state.pendingDecisions);
+
+    // A single witness saved before either flicker is leased keeps only the
+    // first real enqueue. Replay must preserve the complete per-actor order,
+    // then HTTP must dispatch that source once and finish with 204.
+    const preLeaseRun = await createRun(client, "wld_prelease_flicker_coalescing");
+    const preLeaseFirst = enqueuePowerFlicker(app, preLeaseRun.runId, actorId);
+    enqueuePowerFlicker(app, preLeaseRun.runId, actorId);
+    const preLeaseBoundary = storedState(app, preLeaseRun.runId);
+    expect(actorPending(preLeaseBoundary, actorId)).toEqual([preLeaseFirst]);
+    const preLeaseSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + preLeaseRun.runId + "/saves",
+      { label: "single witness before flicker lease" },
+      preLeaseRun.epoch,
+    );
+    expect(preLeaseSave.response.status).toBe(201);
+    const preLeaseExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + preLeaseSave.body.save_id + "/export",
+    );
+    const preLeaseImport = await client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      preLeaseExport.body,
+    );
+    expect(preLeaseImport.response.status).toBe(201);
+    const preLeaseImportClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + preLeaseImport.body.run_id + "/claim",
+      {},
+    );
+    expect(preLeaseImportClaim.response.status).toBe(200);
+    expect(storedState(app, preLeaseImport.body.run_id).pendingDecisions)
+      .toEqual(preLeaseBoundary.pendingDecisions);
+    const preLeaseUnbrokenSequence = await dispatchSequence(
+      preLeaseRun.runId,
+      preLeaseRun.epoch,
+      [actorId],
+      "prelive",
+    );
+    const preLeaseLoaded = await client.post(
+      "/v1/saves/" + preLeaseSave.body.save_id + "/load",
+      {},
+      preLeaseRun.epoch,
+    );
+    expect(preLeaseLoaded.response.status).toBe(200);
+    expect(storedState(app, preLeaseRun.runId).pendingDecisions)
+      .toEqual(preLeaseBoundary.pendingDecisions);
+    const preLeaseLoadedSequence = await dispatchSequence(
+      preLeaseRun.runId,
+      preLeaseRun.epoch,
+      [actorId],
+      "preload",
+    );
+    const preLeaseImportedSequence = await dispatchSequence(
+      preLeaseImport.body.run_id,
+      preLeaseImportClaim.body.run_lock_epoch,
+      [actorId],
+      "preimpt",
+    );
+    expect(preLeaseUnbrokenSequence).toEqual([
+      {
+        actor_id: actorId,
+        status: 201,
+        reason: "perceived_event",
+        source_event_id: preLeaseFirst.source_event_id,
+      },
+      { actor_id: actorId, status: 204, reason: null, source_event_id: null },
+    ]);
+    expect(preLeaseLoadedSequence).toEqual(preLeaseUnbrokenSequence);
+    expect(preLeaseImportedSequence).toEqual(preLeaseUnbrokenSequence);
+
+    // Both witnesses see both flickers before any lease. After Xiaoqing
+    // commits source 001, Azhe still owns a queued copy of 001; that copy must
+    // not act as Xiaoqing's blocker and revive her discarded source 002.
+    const witnessRun = await createRun(client, "wld_cross_witness_flicker_coalescing");
+    const witnessActorId = "chr_azhe";
+    const witnessFirst = enqueuePowerFlickerForWitnesses(
+      app,
+      witnessRun.runId,
+      [actorId, witnessActorId],
+    );
+    enqueuePowerFlickerForWitnesses(app, witnessRun.runId, [actorId, witnessActorId]);
+    const firstForActor = witnessFirst.find((pending) => pending.actor_id === actorId);
+    const firstForWitness = witnessFirst.find((pending) => pending.actor_id === witnessActorId);
+    expect(firstForActor).toBeDefined();
+    expect(firstForWitness).toBeDefined();
+    expect(actorPending(storedState(app, witnessRun.runId), actorId)).toEqual([firstForActor]);
+    expect(actorPending(storedState(app, witnessRun.runId), witnessActorId)).toEqual([firstForWitness]);
+    const witnessLease = await decision(
+      client,
+      witnessRun.runId,
+      witnessRun.epoch,
+      actorId,
+    );
+    expect(witnessLease.trigger.source_event_id).toBe(firstForActor?.source_event_id);
+    expect((await submit(
+      client,
+      witnessRun.runId,
+      witnessRun.epoch,
+      witnessLease,
+      proposal(witnessLease, "prp_witnessfirst1", waitOutput(1)),
+    )).response.status).toBe(200);
+    const witnessBoundary = storedState(app, witnessRun.runId);
+    expect(actorPending(witnessBoundary, actorId)).toEqual([]);
+    expect(actorPending(witnessBoundary, witnessActorId)).toContainEqual(firstForWitness);
+    const witnessSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + witnessRun.runId + "/saves",
+      { label: "cross-witness coalesced flickers" },
+      witnessRun.epoch,
+    );
+    expect(witnessSave.response.status).toBe(201);
+    const witnessExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + witnessSave.body.save_id + "/export",
+    );
+    const witnessImport = await client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      witnessExport.body,
+    );
+    expect(witnessImport.response.status).toBe(201);
+    const witnessImportClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + witnessImport.body.run_id + "/claim",
+      {},
+    );
+    expect(witnessImportClaim.response.status).toBe(200);
+    expect(storedState(app, witnessImport.body.run_id).pendingDecisions)
+      .toEqual(witnessBoundary.pendingDecisions);
+    const witnessUnbrokenSequence = await dispatchSequence(
+      witnessRun.runId,
+      witnessRun.epoch,
+      [actorId, witnessActorId],
+      "witlive",
+    );
+    const witnessLoaded = await client.post(
+      "/v1/saves/" + witnessSave.body.save_id + "/load",
+      {},
+      witnessRun.epoch,
+    );
+    expect(witnessLoaded.response.status).toBe(200);
+    expect(storedState(app, witnessRun.runId).pendingDecisions)
+      .toEqual(witnessBoundary.pendingDecisions);
+    const witnessLoadedSequence = await dispatchSequence(
+      witnessRun.runId,
+      witnessRun.epoch,
+      [actorId, witnessActorId],
+      "witload",
+    );
+    const witnessImportedSequence = await dispatchSequence(
+      witnessImport.body.run_id,
+      witnessImportClaim.body.run_lock_epoch,
+      [actorId, witnessActorId],
+      "witimpt",
+    );
+    expect(witnessUnbrokenSequence).toEqual([
+      { actor_id: actorId, status: 204, reason: null, source_event_id: null },
+      {
+        actor_id: witnessActorId,
+        status: 201,
+        reason: "perceived_event",
+        source_event_id: firstForWitness?.source_event_id ?? null,
+      },
+      { actor_id: witnessActorId, status: 204, reason: null, source_event_id: null },
+    ]);
+    expect(witnessLoadedSequence).toEqual(witnessUnbrokenSequence);
+    expect(witnessImportedSequence).toEqual(witnessUnbrokenSequence);
 
     // If the first flicker is already leased, the later source is genuinely
     // queued. Losing that lease at either restore boundary must retain both.

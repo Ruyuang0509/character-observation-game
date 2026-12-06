@@ -991,6 +991,7 @@ function rebuiltPendingFromEvents(
   snapshot: SaveSnapshot,
   state: EngineState,
   planReplay: PlanCompleteChainReplay,
+  knownOpenLeaseSources: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): PendingDecision[] {
   let queue: PendingDecision[] = [];
   const inferredLeasedSources = new Set<string>();
@@ -1028,8 +1029,9 @@ function rebuiltPendingFromEvents(
     // Portable history has no lease-open event. A later commit therefore does
     // not prove that the first of two identical flickers was leased when the
     // second arrived: live enqueue coalesces them if both were still queued.
-    // If the blocker survives to the save boundary, the post-pass below treats
-    // it as a lost open lease and restores the coalesced candidate instead.
+    // An exact local save can supply private evidence that the blocker was an
+    // open lease. A generic portable file cannot distinguish that boundary
+    // from two never-leased flickers, so its observable queued copy wins.
     const coalescedPowerFlickers = pending.reason === "perceived_event" &&
       queuedEvent?.type === "environment_event" &&
       queuedEvent.payload["kind"] === "env_power_flicker" &&
@@ -1191,7 +1193,9 @@ function rebuiltPendingFromEvents(
     }
   });
   for (const candidate of coalescedCandidates) {
+    if (!knownOpenLeaseSources.get(candidate.pending.actor_id)?.has(candidate.blockedBySource)) continue;
     const blocker = queue.find((pending) =>
+      pending.actor_id === candidate.pending.actor_id &&
       pending.source_event_id === candidate.blockedBySource);
     if (blocker === undefined) continue;
     inferredLeasedSources.add(candidate.blockedBySource);
@@ -1227,6 +1231,7 @@ function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
   savedState?: EngineState,
+  knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
 ): EngineState {
   const rules = portableRestoreRules(snapshot.versions.ruleset_version);
   const privateState = savedStateMatchesSnapshot(savedState, snapshot) ? savedState : undefined;
@@ -1301,7 +1306,7 @@ function stateFromSnapshot(
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
+    ? [...rules.rebuildPending(snapshot, restored, planReplay, knownOpenLeaseSources), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
@@ -1965,10 +1970,28 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post("/v1/saves/import", async (request, reply) => {
     const snapshot = validateBody<SaveSnapshot>("SaveSnapshot", request.body);
     if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
+    const ownerId = playerId(request);
+    const localSnapshot = database.getSave(snapshot.save_id, ownerId);
+    const exactLocalExport = localSnapshot !== undefined &&
+      canonicalJson(localSnapshot as unknown as CanonicalJsonValue) ===
+        canonicalJson(snapshot as unknown as CanonicalJsonValue);
+    const localState = exactLocalExport
+      ? database.getSaveState(snapshot.save_id, ownerId)
+      : undefined;
+    const knownOpenLeaseSources = new Map<string, Set<string>>();
+    if (savedStateMatchesSnapshot(localState, snapshot)) {
+      for (const decision of Object.values(localState.runtime.decisions)) {
+        const sourceEventId = decision.trigger.source_event_id;
+        if (sourceEventId === null) continue;
+        const sources = knownOpenLeaseSources.get(decision.actorId) ?? new Set<string>();
+        sources.add(sourceEventId);
+        knownOpenLeaseSources.set(decision.actorId, sources);
+      }
+    }
     const runId = id("run");
     const saveId = id("sav");
     const createdAt = clock.now().toISOString();
-    const state = stateFromSnapshot(snapshot, runId);
+    const state = stateFromSnapshot(snapshot, runId, undefined, knownOpenLeaseSources);
     const importedSnapshot: SaveSnapshot = {
       ...snapshot,
       save_id: saveId,
@@ -1981,7 +2004,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (!saveSnapshotValidator(importedSnapshot) || !snapshotHistoryIsValid(importedSnapshot)) {
       throw new AppError("INTERNAL");
     }
-    database.importRun(runId, playerId(request), snapshot.seed, state, importedSnapshot, createdAt);
+    database.importRun(runId, ownerId, snapshot.seed, state, importedSnapshot, createdAt);
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });
