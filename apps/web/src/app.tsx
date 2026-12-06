@@ -15,6 +15,7 @@ import type {
   CharacterProfile,
   CommittedEvent,
   Position,
+  RestoreIssue,
   SaveSnapshot,
   UsageReport,
   WorldConfig,
@@ -30,7 +31,11 @@ import {
   displayedAppStatus,
   isObservationStartEligible,
   playbackStatusTransition,
+  presentRestoreIssue,
+  restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
+  textOnlyPlaybackEntries,
+  unsupportedRestoreVersionMessage,
   type EventLogFollower,
 } from "./app-ui.js";
 import {
@@ -46,6 +51,7 @@ import { ApartmentScene } from "./scene.js";
 import {
   formatCommittedEventText,
   loadSceneArtForWorld,
+  SceneArtValidationError,
   sceneTraceStateHash,
 } from "./scene-art.js";
 import {
@@ -75,6 +81,13 @@ interface SceneTraceHashEntry {
   readonly prefixLength: number;
   readonly seq: number;
   readonly hash: string;
+}
+
+interface RestoreNotice {
+  readonly title: string;
+  readonly message: string;
+  readonly issues: readonly RestoreIssue[];
+  readonly events: readonly CommittedEvent[];
 }
 
 function traceHashesForSnapshot(
@@ -176,6 +189,8 @@ export function App(): React.JSX.Element {
   const [lastExport, setLastExport] = useState<SaveSnapshot | null>(null);
   const [replaying, setReplaying] = useState(false);
   const [replayMatches, setReplayMatches] = useState<boolean | null>(null);
+  const [restoreNotice, setRestoreNotice] = useState<RestoreNotice | null>(null);
+  const [restoreTextPlaybackVisible, setRestoreTextPlaybackVisible] = useState(false);
   const [providerKind, setProviderKind] = useState<ProviderKind>("mock");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [keyRevision, setKeyRevision] = useState(0);
@@ -258,6 +273,59 @@ export function App(): React.JSX.Element {
 
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
   const builtInWorldConfig = BUILT_IN_WORLD_CONFIG;
+
+  const clearRestoreNotice = useCallback(() => {
+    setRestoreNotice(null);
+    setRestoreTextPlaybackVisible(false);
+  }, []);
+
+  const showRestoreNotice = useCallback((notice: RestoreNotice) => {
+    setRestoreNotice(notice);
+    setRestoreTextPlaybackVisible(false);
+  }, []);
+
+  const handleRestoreFailure = useCallback((
+    error: unknown,
+    snapshot: SaveSnapshot,
+  ): boolean => {
+    if (error instanceof HttpError && error.status === 422) {
+      const issues = restoreIssuesFromResponse(error.response);
+      if (issues.length > 0) {
+        showRestoreNotice({
+          title: "無法完整還原",
+          message: "原檔缺少精確還原所需的證據；目前遊戲局未變更。你仍可查看原檔已提交事件的純文字內容。",
+          issues,
+          events: snapshot.events,
+        });
+        setStatus(appStatus("無法完整還原", "error"));
+        return true;
+      }
+    }
+    if (error instanceof HttpError
+        && error.status === 400
+        && error.code === "VERSION_UNSUPPORTED") {
+      const message = unsupportedRestoreVersionMessage(snapshot);
+      showRestoreNotice({
+        title: "版本不支援",
+        message: `${message}目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        issues: [],
+        events: snapshot.events,
+      });
+      setStatus(appStatus(message, "error"));
+      return true;
+    }
+    if (error instanceof SceneArtValidationError) {
+      showRestoreNotice({
+        title: "場景美術資料無法載入",
+        message: `${error.message}。目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        issues: [],
+        events: snapshot.events,
+      });
+      setStatus(appStatus(error.message, "error"));
+      return true;
+    }
+    return false;
+  }, [showRestoreNotice]);
 
   const queueUsageReport = useCallback(() => {
     if (providerKindRef.current !== "anthropic") return;
@@ -553,13 +621,27 @@ export function App(): React.JSX.Element {
     void (async () => {
       try {
         const summary = await api.current.attach(stored);
-        const attachedWorldConfig = validatedRunWorldConfig(summary);
+        const events = await allCommittedEvents(api.current);
+        let attachedWorldConfig: WorldConfig;
+        try {
+          attachedWorldConfig = validatedRunWorldConfig(summary);
+        } catch (error) {
+          if (!(error instanceof SceneArtValidationError)) throw error;
+          showRestoreNotice({
+            title: "場景美術資料無法載入",
+            message: `${error.message}。這一局的歷史文字仍可查看，但不能載入場景或繼續遊玩。`,
+            issues: [],
+            events,
+          });
+          setStatus(appStatus(error.message, "error"));
+          return;
+        }
         const restoredUsage = activeUsageReports.restore(
           { runId: summary.run_id, lockEpoch: api.current.lockEpoch },
           summary.usage,
         );
         restoreRunUsage(restoredUsage);
-        const events = await allCommittedEvents(api.current);
+        clearRestoreNotice();
         setActiveWorldConfig(attachedWorldConfig);
         setWorld(summary.state);
         versionStates.current.set(summary.state.state_version, summary.state);
@@ -581,11 +663,18 @@ export function App(): React.JSX.Element {
         }
       }
     })();
-  }, [activeUsageReports, restoreRunUsage, syncDebug]);
+  }, [
+    activeUsageReports,
+    clearRestoreNotice,
+    restoreRunUsage,
+    showRestoreNotice,
+    syncDebug,
+  ]);
 
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
   const loadExample = useCallback(async () => {
+    clearRestoreNotice();
     try {
       assertWorldAssetsAvailable(builtInWorldConfig);
       scheduler.current?.pause();
@@ -613,7 +702,7 @@ export function App(): React.JSX.Element {
     } catch (error) {
       setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
     }
-  }, [builtInWorldConfig, profiles, resetRunUsage, syncDebug]);
+  }, [builtInWorldConfig, clearRestoreNotice, profiles, resetRunUsage, syncDebug]);
 
   const save = useCallback(async () => {
     if (api.current.runId === null) return;
@@ -634,11 +723,13 @@ export function App(): React.JSX.Element {
       setStatus(appStatus("目前沒有可讀取的存檔。", "warning"));
       return;
     }
+    clearRestoreNotice();
+    let snapshot: SaveSnapshot | null = null;
     try {
-      const snapshot = await api.current.exportSave(lastSaveId);
+      snapshot = await api.current.exportSave(lastSaveId);
       const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
-      scheduler.current?.pause();
       await api.current.load(lastSaveId);
+      scheduler.current?.pause();
       player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       player.current.pause();
       const played = player.current.snapshot();
@@ -648,9 +739,10 @@ export function App(): React.JSX.Element {
       eventLogFollower.current?.resumeFollowing();
       setStatus(appStatus("已讀取存檔。"));
     } catch (error) {
+      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
       setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
     }
-  }, [lastSaveId]);
+  }, [clearRestoreNotice, handleRestoreFailure, lastSaveId]);
 
   const replay = useCallback(async () => {
     if (lastExport === null) {
@@ -704,8 +796,10 @@ export function App(): React.JSX.Element {
   }, [finishReplay, replaying]);
 
   const importFile = useCallback(async (file: File) => {
+    clearRestoreNotice();
+    let snapshot: SaveSnapshot | null = null;
     try {
-      const snapshot = JSON.parse(await file.text()) as SaveSnapshot;
+      snapshot = JSON.parse(await file.text()) as SaveSnapshot;
       const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       const imported = await api.current.importSave(snapshot);
       resetRunUsage();
@@ -719,9 +813,10 @@ export function App(): React.JSX.Element {
       eventLogFollower.current?.resumeFollowing();
       setStatus(appStatus("存檔已匯入成新的遊戲局。"));
     } catch (error) {
+      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
       setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
     }
-  }, [resetRunUsage]);
+  }, [clearRestoreNotice, handleRestoreFailure, resetRunUsage]);
 
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.character_id, profile])),
@@ -966,6 +1061,63 @@ export function App(): React.JSX.Element {
               {replaying && <button type="button" onClick={skipReplay}>跳到結尾</button>}
             </div>
             {replayMatches === false && <p className="mismatch">回放錯誤：狀態雜湊不一致。</p>}
+            {restoreNotice !== null && (
+              <div
+                className="restore-diagnostics"
+                role="region"
+                aria-labelledby="restore-diagnostics-title"
+              >
+                <h3 id="restore-diagnostics-title">{restoreNotice.title}</h3>
+                <p>{restoreNotice.message}</p>
+                {restoreNotice.issues.length > 0 && (
+                  <ol className="restore-issue-list">
+                    {restoreNotice.issues.map((issue, index) => {
+                      const presentation = presentRestoreIssue(issue);
+                      return (
+                        <li key={`${issue.code}-${issue.event_id ?? issue.actor_id ?? index}`}>
+                          <p className="restore-issue-heading">
+                            <strong>{presentation.label}</strong>{" "}
+                            <code>{presentation.code}</code>
+                          </p>
+                          <p>{presentation.location}</p>
+                          <p>說明：{presentation.detail}</p>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+                <button
+                  type="button"
+                  aria-expanded={restoreTextPlaybackVisible}
+                  aria-controls="restore-text-playback"
+                  onClick={() => setRestoreTextPlaybackVisible((visible) => !visible)}
+                >
+                  {restoreTextPlaybackVisible ? "關閉純文字播放" : "開啟純文字播放"}
+                </button>
+                {restoreTextPlaybackVisible && (
+                  <div id="restore-text-playback" className="restore-text-playback">
+                    <h3>原檔事件（純文字）</h3>
+                    {restoreNotice.events.length === 0 ? (
+                      <p>原檔沒有已提交事件。</p>
+                    ) : (
+                      <ol className="event-log" aria-label="原檔事件純文字播放">
+                        {textOnlyPlaybackEntries(restoreNotice.events).map((event) => (
+                          <li key={`${event.eventId}-${event.seq}`}>
+                            <span className="event-seq">#{event.seq}</span>
+                            <span>{event.text}</span>
+                            {event.utterance !== null && (
+                              <blockquote className="speech-bubble">
+                                {event.utterance}
+                              </blockquote>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="settings-panel">

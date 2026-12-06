@@ -1,4 +1,11 @@
-import type { CommittedEvent, CurrentAction, WorldConfig } from "@cog/contracts";
+import type {
+  CommittedEvent,
+  CurrentAction,
+  ErrorResponse,
+  RestoreIssue,
+  SaveSnapshot,
+  WorldConfig,
+} from "@cog/contracts";
 
 import type { BudgetLimits, BudgetUsage } from "./budget-guard.js";
 
@@ -13,6 +20,66 @@ const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
 const ACTIVE_AFFORDANCE_LABELS: Readonly<Record<string, string>> = {
   "睡一下": "睡覺",
 };
+
+const RESTORE_ISSUE_LABELS: Readonly<Record<RestoreIssue["code"], string>> = {
+  PLAN_EVIDENCE_MISSING: "缺少計畫證據",
+  PATH_EVIDENCE_MISSING: "缺少路徑證據",
+  OWNER_EVIDENCE_MISSING: "缺少持有者證據",
+  REPLAY_EVIDENCE_MISSING: "缺少回放證據",
+  VERSION_EVIDENCE_MISSING: "缺少版本證據",
+  FACT_TEXT_EVIDENCE_MISSING: "缺少事實文字證據",
+  ENTERTAINMENT_EVIDENCE_MISSING: "缺少娛樂狀態證據",
+  PAYLOAD_VERSION_UNSUPPORTED: "事件內容版本不支援",
+};
+
+export interface RestoreIssuePresentation {
+  readonly code: RestoreIssue["code"];
+  readonly label: string;
+  readonly location: string;
+  readonly detail: string;
+}
+
+export function presentRestoreIssue(issue: RestoreIssue): RestoreIssuePresentation {
+  return {
+    code: issue.code,
+    label: RESTORE_ISSUE_LABELS[issue.code],
+    location: `定位：角色 ${issue.actor_id ?? "未提供"}、事件 ${issue.event_id ?? "未提供"}、物品 ${issue.item_id ?? "未提供"}`,
+    detail: issue.detail,
+  };
+}
+
+export function restoreIssuesFromResponse(
+  response: ErrorResponse | null,
+): readonly RestoreIssue[] {
+  if (response?.error.code !== "SCHEMA_INVALID") return [];
+  return response.error.restore_issues ?? [];
+}
+
+export function unsupportedRestoreVersionMessage(
+  snapshot: Pick<SaveSnapshot, "versions">,
+): string {
+  return `無法還原：不支援規則版本 ${snapshot.versions.ruleset_version}。`;
+}
+
+export interface TextOnlyPlaybackEntry {
+  readonly eventId: string;
+  readonly seq: number;
+  readonly text: string;
+  readonly utterance: string | null;
+}
+
+export function textOnlyPlaybackEntries(
+  events: readonly CommittedEvent[],
+): TextOnlyPlaybackEntry[] {
+  return events.map((event) => ({
+    eventId: event.event_id,
+    seq: event.seq,
+    text: event.log_text,
+    utterance: event.type === "utterance" && typeof event.payload["text"] === "string"
+      ? event.payload["text"]
+      : null,
+  }));
+}
 
 export const EVENT_LOG_FOLLOW_THRESHOLD_PX = 48;
 
