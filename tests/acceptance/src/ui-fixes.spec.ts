@@ -14,7 +14,16 @@ async function waitForNewRow(log: Locator, previousCount: number): Promise<void>
 async function wheelLog(page: Page, log: Locator, deltaY: number, steps: number): Promise<void> {
   await log.hover();
   for (let step = 0; step < steps; step += 1) {
+    const before = await log.evaluate((element) => element.scrollTop);
     await page.mouse.wheel(0, deltaY);
+    // mouse.wheel resolves before the scroll lands; wait for this step to take effect.
+    // A step that starts at the edge it scrolls toward cannot move.
+    await expect.poll(async () => await log.evaluate((element, args) =>
+      element.scrollTop !== args.before ||
+      (args.deltaY > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= 1) ||
+      (args.deltaY < 0 && element.scrollTop === 0), { before, deltaY }), {
+      timeout: 5_000,
+    }).toBe(true);
   }
 }
 
@@ -34,15 +43,16 @@ test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async 
 
   const log = page.locator(".event-log");
   const jumpToLatest = page.getByRole("button", { name: "跳到最新" });
-  const rowsBeforeInitialFollow = await log.locator("li").count();
-  await waitForNewRow(log, rowsBeforeInitialFollow);
-  await expect.poll(async () => await bottomDistance(log)).toBeLessThanOrEqual(1);
-  await expect(jumpToLatest).toBeHidden();
-
+  // The log must overflow first, or a fresh row fits the viewport and the
+  // bottom check below would pass without any auto-follow.
   await expect.poll(async () => await log.evaluate((element) =>
     element.scrollHeight - element.clientHeight), {
     timeout: 30_000,
   }).toBeGreaterThan(96);
+  const rowsBeforeInitialFollow = await log.locator("li").count();
+  await waitForNewRow(log, rowsBeforeInitialFollow);
+  await expect.poll(async () => await bottomDistance(log)).toBeLessThanOrEqual(1);
+  await expect(jumpToLatest).toBeHidden();
 
   await wheelLog(page, log, -20, 4);
   await expect.poll(async () => await bottomDistance(log)).toBeGreaterThan(48);

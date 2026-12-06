@@ -82,27 +82,39 @@ export function attachEventLogFollower(
   jumpControl: HTMLButtonElement,
 ): EventLogFollower {
   let following = true;
+  let lastScrollTop = log.scrollTop;
 
   const syncJumpControl = (): void => {
     jumpControl.hidden = following;
   };
   const handleScroll = (): void => {
+    const scrollTop = log.scrollTop;
+    // Following only ever moves the viewport down and appended rows never move
+    // it up, so an upward move is the reader's own: leave follow mode at once,
+    // or the next row at 4x would pull a small upward scroll back down.
+    const movedUp = scrollTop < lastScrollTop;
+    const movedDown = scrollTop > lastScrollTop;
+    lastScrollTop = scrollTop;
     const nearBottom = isEventLogNearBottom(log);
-    if (!following && nearBottom) {
+    if (following && (movedUp || !nearBottom)) {
+      following = false;
+    } else if (!following && nearBottom && movedDown) {
       following = true;
       log.scrollTop = log.scrollHeight;
-    } else if (following && !nearBottom) {
-      following = false;
+      lastScrollTop = log.scrollTop;
     }
     syncJumpControl();
   };
   const resumeFollowing = (): void => {
     following = true;
     log.scrollTop = log.scrollHeight;
+    lastScrollTop = log.scrollTop;
     syncJumpControl();
   };
   const followNewEvents = (): void => {
-    if (following) log.scrollTop = log.scrollHeight;
+    if (!following) return;
+    log.scrollTop = log.scrollHeight;
+    lastScrollTop = log.scrollTop;
   };
 
   log.addEventListener("scroll", handleScroll);

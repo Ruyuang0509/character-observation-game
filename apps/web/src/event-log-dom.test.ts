@@ -116,4 +116,27 @@ describe("event log DOM following", () => {
       follower.dispose();
     }
   });
+
+  it("stops following on the first small upward step, so appended rows cannot pull it back", () => {
+    const log = new EventLogElement();
+    const jump = new JumpButtonElement();
+    const follower = attachEventLogFollower(
+      log as unknown as HTMLElement,
+      jump as unknown as HTMLButtonElement,
+    );
+    try {
+      follower.followNewEvents();
+      expect(log.scrollTop).toBe(140);
+
+      log.userScrollsTo(120);
+      expect(follower.isFollowing()).toBe(false);
+      expect(jump.hidden).toBe(false);
+
+      log.appendRows(1);
+      follower.followNewEvents();
+      expect(log.scrollTop).toBe(120);
+    } finally {
+      follower.dispose();
+    }
+  });
 });
