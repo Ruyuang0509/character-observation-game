@@ -8,18 +8,20 @@ import {
   ANTHROPIC_VERSION,
   AnthropicFetchClient,
   AnthropicProvider,
+  ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
   DEFAULT_KEY_TIMEOUT_MS,
-  DEFAULT_PRICES,
   DEFAULT_ROUTINE_TIMEOUT_MS,
   MemoryFixtureStore,
   RecordingProvider,
   ReplayProvider,
   UsageMeter,
   buildAnthropicRequest,
+  computeAnthropicInputTokenUpperBound,
   computeAnthropicRequestBounds,
   estimateCost,
   freezeAnthropicRequest,
   parseRetryAfter,
+  priceForBound,
   type AnthropicPermitRequest,
   type AnthropicSettlementReport,
   type AnthropicMessageLike,
@@ -105,10 +107,12 @@ function permitIdentity(attempt: number) {
 
 interface PermitOverrides {
   readonly bodyDigest?: string;
+  readonly causeId?: string;
   readonly inputTokensUpperBound?: number;
   readonly maxOutputTokens?: number;
   readonly reservedTokens?: number;
   readonly reservedUsd?: number;
+  readonly requestId?: string;
   readonly model?: string;
 }
 
@@ -116,24 +120,18 @@ function grantedPermit(
   request: AnthropicPermitRequest,
   overrides: PermitOverrides = {},
 ): BudgetPermitResponse {
-  if (request.request_id === null
-    || request.cause_id === null
-    || request.semantic_attempt === null
-    || request.transport_order === null) {
-    throw new Error("Test permit requires a complete paid-dispatch identity");
-  }
   return {
     schema_version: "cog.v1",
     status: "reserved",
     dispatch_authorized: true,
-    request_id: request.request_id,
+    request_id: overrides.requestId ?? request.request_id,
     decision_id: request.decision_id,
     reserved_calls: 1,
     reserved_usd: overrides.reservedUsd ?? request.cost_upper_bound_usd,
     reserved_tokens: overrides.reservedTokens ?? request.total_tokens_upper_bound,
     authorization: {
       dispatch: {
-        cause_id: request.cause_id,
+        cause_id: overrides.causeId ?? request.cause_id,
         semantic_attempt: request.semantic_attempt,
         transport_order: request.transport_order,
         body_digest: overrides.bodyDigest ?? request.body_digest,
@@ -392,12 +390,14 @@ describe("paid dispatch permits and settlement", () => {
       const sentBody = fetchMock.mock.calls[0]![1]!.body;
       expect(sentBody).toBe(expectedFrozen.body);
       const permitRequest = acquireCallPermit.mock.calls[0]?.[0] as AnthropicPermitRequest;
-      const rates = DEFAULT_PRICES[expectedRequest.model];
-      expect(rates).toBeDefined();
+      const rates = priceForBound(
+        expectedRequest.model,
+        computeAnthropicInputTokenUpperBound(expectedFrozen.body_byte_length),
+      );
       const bounds = computeAnthropicRequestBounds({
         body_byte_length: expectedFrozen.body_byte_length,
         max_output_tokens: expectedRequest.max_tokens,
-        rates: rates!,
+        rates,
       });
       expect(permitRequest).toMatchObject({
         decision_id: context.decision_id,
@@ -433,6 +433,121 @@ describe("paid dispatch permits and settlement", () => {
     },
   );
 
+  it("uses the most expensive reachable tier when the input bound crosses a threshold", async () => {
+    const context = await exampleContext();
+    const expectedRequest = buildAnthropicRequest(context);
+    const frozen = await freezeAnthropicRequest(expectedRequest);
+    const inputBound = computeAnthropicInputTokenUpperBound(frozen.body_byte_length);
+    const highRates = {
+      input: 5,
+      output: 7,
+      cacheRead: 9,
+      cacheWrite: 11,
+    };
+    const prices = {
+      [expectedRequest.model]: {
+        tiers: [
+          {
+            upToInputTokens: inputBound - 1,
+            rates: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+          },
+          {
+            upToInputTokens: inputBound + 1_000,
+            rates: highRates,
+          },
+        ],
+      },
+    } as const;
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "msg_tiered_rate", ...message() }));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      prices,
+      timeoutMs: 100,
+    });
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit: async () => undefined,
+    })).resolves.toMatchObject({ kind: "success" });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const permitRequest = acquireCallPermit.mock.calls[0]?.[0] as AnthropicPermitRequest;
+    expect(permitRequest.rates).toEqual(highRates);
+    expect(permitRequest.cost_upper_bound_nanos).toBe(Math.ceil(
+      inputBound * highRates.cacheWrite * 1_000
+        + expectedRequest.max_tokens * highRates.output * 1_000,
+    ));
+  });
+
+  it("fails closed before permit acquisition when the model has no pinned rate", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "must_not_send", ...message() }));
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      prices: {},
+      timeoutMs: 100,
+    });
+
+    await expect(provider.request(await exampleContext(), undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit: async () => undefined,
+    })).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "pricing_unavailable" },
+    });
+    expect(acquireCallPermit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the input bound exceeds the table's highest range", async () => {
+    const context = await exampleContext();
+    const frozen = await freezeAnthropicRequest(buildAnthropicRequest(context));
+    const inputBound = computeAnthropicInputTokenUpperBound(frozen.body_byte_length);
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "must_not_send", ...message() }));
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      prices: {
+        "claude-haiku-5-5": {
+          tiers: [{
+            upToInputTokens: inputBound - 1,
+            rates: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 },
+          }],
+        },
+      },
+      timeoutMs: 100,
+    });
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit: async () => undefined,
+    })).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "pricing_unavailable" },
+    });
+    expect(acquireCallPermit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("uses a separate linked permit for a truncation-doubled resend", async () => {
     const context = await exampleContext();
     let responseIndex = 0;
@@ -465,26 +580,36 @@ describe("paid dispatch permits and settlement", () => {
     const retryPermit = acquireCallPermit.mock.calls[1]?.[0] as AnthropicPermitRequest;
     const firstBody = fetchMock.mock.calls[0]![1]!.body as string;
     const retryBody = fetchMock.mock.calls[1]![1]!.body as string;
+    const firstRates = priceForBound(
+      firstPermit.model,
+      firstPermit.input_tokens_upper_bound,
+    );
+    const retryRates = priceForBound(
+      retryPermit.model,
+      retryPermit.input_tokens_upper_bound,
+    );
     expect(firstPermit).toMatchObject({
       request_variant: "initial",
       retry_of_request_id: null,
       max_tokens: 400,
       transport_order: 1,
-      rates: DEFAULT_PRICES["claude-haiku-5-5"],
+      rates: firstRates,
     });
     expect(retryPermit).toMatchObject({
       request_variant: "truncation_retry",
       retry_of_request_id: "req_provider_1",
       max_tokens: 800,
       transport_order: 2,
-      rates: DEFAULT_PRICES["claude-haiku-5-5"],
+      rates: retryRates,
     });
     expect(firstPermit.body_digest).toBe(await sha256(firstBody));
     expect(retryPermit.body_digest).toBe(await sha256(retryBody));
     expect(firstPermit.body_digest).not.toBe(retryPermit.body_digest);
     expect(firstPermit.body_byte_length).toBe(new TextEncoder().encode(firstBody).byteLength);
     expect(retryPermit.body_byte_length).toBe(new TextEncoder().encode(retryBody).byteLength);
-    expect(retryPermit.input_tokens_upper_bound).toBe(retryPermit.body_byte_length + 4_096);
+    expect(retryPermit.input_tokens_upper_bound).toBe(
+      retryPermit.body_byte_length + ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+    );
     expect(retryPermit.output_tokens_upper_bound).toBe(800);
     expect(JSON.parse(retryBody)).toMatchObject({ max_tokens: 800 });
     expect(JSON.parse(retryBody).messages.at(-1).content).toContain("cut off");
@@ -516,6 +641,43 @@ describe("paid dispatch permits and settlement", () => {
       reason: "authorization_mismatch",
       respond: (request) => grantedPermit(request, {
         bodyDigest: `sha256:${"d".repeat(64)}`,
+      }),
+    },
+    {
+      label: "authorization belongs to another request id",
+      reason: "authorization_mismatch",
+      respond: (request) => grantedPermit(request, {
+        requestId: "req_other_99",
+      }),
+    },
+    {
+      label: "authorization belongs to another cause",
+      reason: "authorization_mismatch",
+      respond: (request) => grantedPermit(request, {
+        causeId: "sha256:" + "d".repeat(64),
+      }),
+    },
+    {
+      label: "response schema version differs",
+      reason: "authorization_mismatch",
+      respond: (request) => ({
+        ...grantedPermit(request),
+        schema_version: "cog.v0",
+      }) as unknown as BudgetPermitResponse,
+    },
+    {
+      label: "reserved call count differs",
+      reason: "authorization_mismatch",
+      respond: (request) => ({
+        ...grantedPermit(request),
+        reserved_calls: 2,
+      }) as unknown as BudgetPermitResponse,
+    },
+    {
+      label: "authorization input bound is above the exact request bound",
+      reason: "authorization_mismatch",
+      respond: (request) => grantedPermit(request, {
+        inputTokensUpperBound: request.input_tokens_upper_bound + 1,
       }),
     },
     {
@@ -555,12 +717,138 @@ describe("paid dispatch permits and settlement", () => {
     await expect(provider.request(await exampleContext(), undefined, {
       acquireCallPermit,
       permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit: async () => undefined,
     })).resolves.toMatchObject({
       kind: "bad_output",
       permitRefusal: { kind: "permit_refusal", reason },
     });
     expect(acquireCallPermit).toHaveBeenCalledOnce();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects modern permit options that omit the mandatory settlement sink", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "must_not_send", ...message() }));
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const invalidOptions = {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }: { readonly attempt: number }) => permitIdentity(attempt),
+    } as unknown as RequestOptions;
+
+    await expect(provider.request(
+      await exampleContext(),
+      undefined,
+      invalidOptions,
+    )).rejects.toMatchObject({
+      name: "ProviderConfigurationError",
+      code: "PROVIDER_CONFIGURATION_ERROR",
+    });
+    expect(acquireCallPermit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when a modern permit identity is incomplete at runtime", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "must_not_send", ...message() }));
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const invalidOptions = {
+      acquireCallPermit,
+      permitIdentity: () => ({ request_id: "req_provider_1" }),
+      settleCallPermit: async () => undefined,
+    } as unknown as RequestOptions;
+
+    await expect(provider.request(
+      await exampleContext(),
+      undefined,
+      invalidOptions,
+    )).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "invalid_identity" },
+    });
+    expect(acquireCallPermit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("exposes the identical report when the settlement sink permanently fails", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "msg_pending_settlement", ...message() }));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => false);
+
+    const result = await provider.request(await exampleContext(), undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+    });
+
+    expect(result).toMatchObject({
+      kind: "success",
+      pending_settlement: {
+        request_id: "req_provider_1",
+        settlement: { status: "settled" },
+      },
+    });
+    expect(settleCallPermit).toHaveBeenCalledTimes(2);
+    expect(settleCallPermit.mock.calls[1]?.[0]).toBe(settleCallPermit.mock.calls[0]?.[0]);
+    expect(result.pending_settlement).toBe(settleCallPermit.mock.calls[0]?.[0]);
+    expect(result.pending_settlements).toEqual([result.pending_settlement]);
+  });
+
+  it("settles once before a throwing usage observer and preserves the success result", async () => {
+    const order: string[] = [];
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "msg_observer_throw", ...message() }));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => {
+      order.push("settlement");
+    });
+    const onUsage = vi.fn(() => {
+      order.push("usage");
+      throw new Error("observer failed");
+    });
+
+    await expect(provider.request(await exampleContext(), undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+      onUsage,
+    })).resolves.toMatchObject({ kind: "success" });
+
+    expect(order).toEqual(["settlement", "usage"]);
+    expect(settleCallPermit).toHaveBeenCalledOnce();
+    expect(onUsage).toHaveBeenCalledOnce();
   });
 
   it("reports usage_unknown instead of zero when provider usage is missing", async () => {
@@ -576,16 +864,19 @@ describe("paid dispatch permits and settlement", () => {
     const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
       grantedPermit(request));
     const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+    const onUsage = vi.fn();
     const provider = new AnthropicProvider({ client, timeoutMs: 100 });
 
     await expect(provider.request(await exampleContext(), undefined, {
       acquireCallPermit,
       permitIdentity: ({ attempt }) => permitIdentity(attempt),
       settleCallPermit,
-    })).resolves.toMatchObject({ kind: "bad_output" });
+      onUsage,
+    })).resolves.toMatchObject({ kind: "success", output: validOutput });
 
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(settleCallPermit).toHaveBeenCalledOnce();
+    expect(onUsage).not.toHaveBeenCalled();
     const report = settleCallPermit.mock.calls[0]?.[0];
     expect(report).toMatchObject({
       settlement: {
@@ -600,6 +891,90 @@ describe("paid dispatch permits and settlement", () => {
     expect(report?.settlement).not.toHaveProperty("output_tokens");
     expect(report?.settlement).not.toHaveProperty("cache_read_input_tokens");
     expect(report?.settlement).not.toHaveProperty("cache_write_input_tokens");
+  });
+
+  it("keeps refusal classification when usage is missing", async () => {
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => response({
+      id: "msg_refusal_usage_unknown",
+      stop_reason: "refusal",
+      content: [],
+    }));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+    const onUsage = vi.fn();
+
+    await expect(provider.request(await exampleContext(), undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+      onUsage,
+    })).resolves.toMatchObject({ kind: "refusal" });
+
+    expect(onUsage).not.toHaveBeenCalled();
+    expect(settleCallPermit).toHaveBeenCalledOnce();
+    expect(settleCallPermit.mock.calls[0]?.[0]).toMatchObject({
+      settlement: {
+        status: "usage_unknown",
+        receipt: { outcome: "refused" },
+      },
+    });
+  });
+
+  it("keeps truncation handling when usage is missing", async () => {
+    let responseIndex = 0;
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => {
+      const first = responseIndex++ === 0;
+      return response({
+        id: first ? "msg_truncated_usage_unknown" : "msg_complete_usage_unknown",
+        stop_reason: first ? "max_tokens" : "end_turn",
+        content: [{
+          type: "text",
+          text: first ? "{" : JSON.stringify(validOutput),
+        }],
+      });
+    });
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+    const onUsage = vi.fn();
+
+    await expect(provider.request(await exampleContext(), undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+      onUsage,
+    })).resolves.toMatchObject({ kind: "success", output: validOutput });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onUsage).not.toHaveBeenCalled();
+    expect(settleCallPermit).toHaveBeenCalledTimes(2);
+    expect(settleCallPermit.mock.calls[0]?.[0]).toMatchObject({
+      settlement: {
+        status: "usage_unknown",
+        receipt: { outcome: "max_tokens" },
+      },
+    });
+    expect(settleCallPermit.mock.calls[1]?.[0]).toMatchObject({
+      settlement: {
+        status: "usage_unknown",
+        receipt: { outcome: "complete" },
+      },
+    });
   });
 
   it("retries a failed settlement with the identical frozen report", async () => {
@@ -625,6 +1000,68 @@ describe("paid dispatch permits and settlement", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(settleCallPermit).toHaveBeenCalledTimes(2);
     expect(settleCallPermit.mock.calls[1]?.[0]).toBe(settleCallPermit.mock.calls[0]?.[0]);
+  });
+
+  it.each([
+    {
+      label: "legacy request starting as truncation_retry",
+      modern: false,
+      requestVariant: "truncation_retry" as const,
+      requestChain: { truncationAlreadyUsed: false },
+    },
+    {
+      label: "modern request starting as truncation_retry",
+      modern: true,
+      requestVariant: "truncation_retry" as const,
+      requestChain: { truncationAlreadyUsed: false },
+    },
+    {
+      label: "legacy provider_retry descended from truncation",
+      modern: false,
+      requestVariant: "provider_retry" as const,
+      requestChain: { truncationAlreadyUsed: true },
+    },
+    {
+      label: "modern provider_retry descended from truncation",
+      modern: true,
+      requestVariant: "provider_retry" as const,
+      requestChain: { truncationAlreadyUsed: true },
+    },
+  ])("does not double max_tokens again for $label", async ({
+    modern,
+    requestVariant,
+    requestChain,
+  }) => {
+    const fake = fakeClient([message("max_tokens", "{")]);
+    const provider = new AnthropicProvider({ client: fake.client, timeoutMs: 100 });
+    const legacyPermit = vi.fn(async () => true);
+    const modernPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const options: RequestOptions = modern
+      ? {
+        acquireCallPermit: modernPermit,
+        permitIdentity: ({ attempt }) => permitIdentity(attempt),
+        settleCallPermit: async () => undefined,
+        requestVariant,
+        retryOfRequestId: "req_parent_1",
+        requestChain,
+      }
+      : {
+        acquireCallPermit: legacyPermit,
+        requestVariant,
+        retryOfRequestId: "req_parent_1",
+        requestChain,
+      };
+
+    await expect(provider.request(
+      await exampleContext(),
+      undefined,
+      options,
+    )).resolves.toMatchObject({ kind: "bad_output" });
+
+    expect(fake.create).toHaveBeenCalledOnce();
+    expect(modern ? modernPermit : legacyPermit).toHaveBeenCalledOnce();
+    expect(fake.create.mock.calls[0]?.[0]).toMatchObject({ max_tokens: 400 });
   });
 });
 

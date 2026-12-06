@@ -16,6 +16,7 @@ import {
   type BuiltAnthropicRequest,
 } from "./request.ts";
 import {
+  computeAnthropicInputTokenUpperBound,
   computeAnthropicRequestBounds,
   freezeAnthropicRequest,
   type FrozenAnthropicRequest,
@@ -39,7 +40,12 @@ import type {
   TokenUsage,
   UsageEntry,
 } from "./types.ts";
-import { DEFAULT_PRICES, estimateCost, priceFor } from "./usage.ts";
+import {
+  DEFAULT_PRICES,
+  PriceTableError,
+  estimateCost,
+  priceForBound,
+} from "./usage.ts";
 
 export interface AnthropicProviderOptions extends BuildRequestConfig {
   readonly apiKey?: string;
@@ -64,6 +70,15 @@ export const DEFAULT_CALLS_PER_MINUTE = 12;
 export const MIN_CALLS_PER_MINUTE = 6;
 export const MAX_CALLS_PER_MINUTE = 12;
 
+export class ProviderConfigurationError extends TypeError {
+  readonly code = "PROVIDER_CONFIGURATION_ERROR";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ProviderConfigurationError";
+  }
+}
+
 type PermitAcquisition =
   | { readonly kind: "none" | "legacy" }
   | { readonly kind: "granted"; readonly response: BudgetPermitResponse }
@@ -72,6 +87,18 @@ type PermitAcquisition =
     readonly reason: PermitRefusalReason;
     readonly legacyBooleanRefusal: boolean;
   };
+
+type PermitMode = "none" | "legacy" | "modern";
+
+class PermitRequestError extends Error {
+  readonly reason: PermitRefusalReason;
+
+  constructor(reason: PermitRefusalReason, message: string) {
+    super(message);
+    this.name = "PermitRequestError";
+    this.reason = reason;
+  }
+}
 
 export class AnthropicProvider {
   readonly id = "anthropic";
@@ -139,129 +166,141 @@ export class AnthropicProvider {
     repair?: RepairInstruction,
     options?: RequestOptions,
   ): Promise<DetailedProviderResult> {
+    const permitMode = permitModeFor(options);
+    assertPermitConfiguration(options, permitMode);
     const request = buildAnthropicRequest(context, repair, options, this.#config);
     const fixtureKey = await requestFixtureKey(request);
     const importance = determineImportance(context, options, this.#config.keyReasons);
     const startedAt = performance.now();
     const usageEntries: UsageEntry[] = [];
+    const pendingSettlements: AnthropicSettlementReport[] = [];
+    const usedPermitRequestIds = new Set<BudgetRequestId>();
+    const finish = (result: ProviderResult): DetailedProviderResult => ({
+      result: attachPendingSettlements(result, pendingSettlements),
+      usage: usageEntries,
+      fixtureKey,
+    });
     let currentRequest = request;
     let requestVariant: RequestVariant = options?.requestVariant ?? "initial";
     let retryOfRequestId: BudgetRequestId | null = options?.retryOfRequestId ?? null;
+    let truncationAlreadyUsed = requestVariant === "truncation_retry"
+      || options?.requestChain?.truncationAlreadyUsed === true
+      // A provider retry without authoritative ancestry fails closed. Callers
+      // must explicitly pass false to permit the first truncation child.
+      || (requestVariant === "provider_retry" && options?.requestChain === undefined);
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const frozen = await freezeAnthropicRequest(currentRequest);
-      let permitRequest: AnthropicPermitRequest | undefined;
       let acquisition: PermitAcquisition = { kind: "none" };
-      if (options?.acquireCallPermit !== undefined) {
+      if (permitMode === "legacy") {
+        acquisition = await acquireLegacyPermit(
+          options?.acquireCallPermit as () => Promise<boolean>,
+        );
+      } else if (permitMode === "modern") {
         try {
-          permitRequest = await buildPermitRequest(
+          const permitRequest = await buildPermitRequest(
             context,
             currentRequest,
             frozen,
             requestVariant,
             retryOfRequestId,
             attempt,
-            options,
+            options as RequestOptions,
             this.#priceTableVersion,
             this.#prices,
           );
-          acquisition = await acquirePermit(options.acquireCallPermit, permitRequest);
-        } catch {
+          if (usedPermitRequestIds.has(permitRequest.request_id)) {
+            throw new PermitRequestError(
+              "invalid_identity",
+              "Each provider transport requires a fresh permit request id",
+            );
+          }
+          usedPermitRequestIds.add(permitRequest.request_id);
+          acquisition = await acquirePermit(
+            options?.acquireCallPermit as (
+              request: AnthropicPermitRequest,
+            ) => Promise<BudgetPermitResponse | false>,
+            permitRequest,
+          );
+        } catch (error) {
           acquisition = {
             kind: "refused",
-            reason: "error",
+            reason: error instanceof PriceTableError
+              ? "pricing_unavailable"
+              : error instanceof PermitRequestError
+                ? error.reason
+                : "error",
             legacyBooleanRefusal: false,
           };
         }
       }
       if (acquisition.kind === "refused") {
         const latencyMs = performance.now() - startedAt;
-        return {
-          result: acquisition.legacyBooleanRefusal
-            ? { kind: "bad_output", latencyMs }
-            : {
-              kind: "bad_output",
-              permitRefusal: { kind: "permit_refusal", reason: acquisition.reason },
-              latencyMs,
-            },
-          usage: usageEntries,
-          fixtureKey,
-        };
+        return finish(acquisition.legacyBooleanRefusal
+          ? { kind: "bad_output", latencyMs }
+          : {
+            kind: "bad_output",
+            permitRefusal: { kind: "permit_refusal", reason: acquisition.reason },
+            latencyMs,
+          });
       }
       const timeoutMs = importance === "key" ? this.#keyTimeoutMs : this.#routineTimeoutMs;
       const call = await this.#callOnce(currentRequest, frozen.body, timeoutMs);
       const grantedPermit = acquisition.kind === "granted" ? acquisition.response : undefined;
       if (call.kind === "timeout") {
-        await settlePermit(
-          options,
-          grantedPermit,
-          context.decision_id,
-          frozen,
-          undefined,
-          undefined,
+        rememberPendingSettlement(
+          pendingSettlements,
+          await settlePermit(
+            options,
+            grantedPermit,
+            context.decision_id,
+            frozen,
+            undefined,
+            undefined,
+          ),
         );
-        return {
-          result: { kind: "timeout", latencyMs: performance.now() - startedAt },
-          usage: usageEntries,
-          fixtureKey,
-        };
+        return finish({ kind: "timeout", latencyMs: performance.now() - startedAt });
       }
       if (call.kind === "error") {
-        await settlePermit(
-          options,
-          grantedPermit,
-          context.decision_id,
-          frozen,
-          undefined,
-          undefined,
+        rememberPendingSettlement(
+          pendingSettlements,
+          await settlePermit(
+            options,
+            grantedPermit,
+            context.decision_id,
+            frozen,
+            undefined,
+            undefined,
+          ),
         );
-        return {
-          result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
-          usage: usageEntries,
-          fixtureKey,
-        };
+        return finish({ kind: "bad_output", latencyMs: performance.now() - startedAt });
       }
       if (call.kind === "provider_error") {
         const outcome = providerErrorOutcome(call.error.category);
-        await settlePermit(
-          options,
-          grantedPermit,
-          context.decision_id,
-          frozen,
-          undefined,
-          outcome === undefined || call.error.providerRequestId === null
-            ? undefined
-            : receipt(frozen, call.error.providerRequestId, outcome),
+        rememberPendingSettlement(
+          pendingSettlements,
+          await settlePermit(
+            options,
+            grantedPermit,
+            context.decision_id,
+            frozen,
+            undefined,
+            outcome === undefined || call.error.providerRequestId === null
+              ? undefined
+              : receipt(frozen, call.error.providerRequestId, outcome),
+          ),
         );
-        return {
-          result: {
-            kind: "provider_error",
-            category: call.error.category,
-            status: call.error.status,
-            retryAfterMs: call.error.retryAfterMs,
-            providerRequestId: call.error.providerRequestId,
-            latencyMs: performance.now() - startedAt,
-          },
-          usage: usageEntries,
-          fixtureKey,
-        };
+        return finish({
+          kind: "provider_error",
+          category: call.error.category,
+          status: call.error.status,
+          retryAfterMs: call.error.retryAfterMs,
+          providerRequestId: call.error.providerRequestId,
+          latencyMs: performance.now() - startedAt,
+        });
       }
 
       const usage = tokenUsage(call.message);
-      if (usage !== undefined) {
-        const entry = toUsageEntry(
-          usage,
-          currentRequest.model,
-          importance,
-          call.latencyMs,
-          context.actor_id,
-          this.#prices,
-        );
-        usageEntries.push(entry);
-        this.#onUsage?.(entry);
-        options?.onUsage?.(entry);
-      }
-
       const output = call.message.stop_reason === "refusal"
         || call.message.stop_reason === "max_tokens"
         ? undefined
@@ -273,33 +312,45 @@ export class AnthropicProvider {
           : output === undefined
             ? "invalid_output"
             : "complete";
-      await settlePermit(
-        options,
-        grantedPermit,
-        context.decision_id,
-        frozen,
-        usage,
-        call.message.id === undefined
-          ? undefined
-          : receipt(frozen, call.message.id, outcome),
+      rememberPendingSettlement(
+        pendingSettlements,
+        await settlePermit(
+          options,
+          grantedPermit,
+          context.decision_id,
+          frozen,
+          usage,
+          call.message.id === undefined
+            ? undefined
+            : receipt(frozen, call.message.id, outcome),
+        ),
       );
 
-      if (usage === undefined) {
-        return {
-          result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
-          usage: usageEntries,
-          fixtureKey,
-        };
+      // Settlement is durably handed off before either user observer runs.
+      if (usage !== undefined) {
+        try {
+          const entry = toUsageEntry(
+            usage,
+            currentRequest.model,
+            importance,
+            call.latencyMs,
+            context.actor_id,
+            this.#prices,
+          );
+          usageEntries.push(entry);
+          notifyUsageObserver(this.#onUsage, entry);
+          notifyUsageObserver(options?.onUsage, entry);
+        } catch {
+          // Metering/observer failures cannot change response classification or settlement.
+        }
       }
 
       if (call.message.stop_reason === "refusal") {
-        return {
-          result: { kind: "refusal", latencyMs: performance.now() - startedAt },
-          usage: usageEntries,
-          fixtureKey,
-        };
+        return finish({ kind: "refusal", latencyMs: performance.now() - startedAt });
       }
-      if (call.message.stop_reason === "max_tokens" && attempt === 0) {
+      if (call.message.stop_reason === "max_tokens"
+        && attempt === 0
+        && !truncationAlreadyUsed) {
         // Spec section 9: truncation is a format repair with a doubled limit. Append only,
         // so the cached system blocks and earlier messages stay byte-identical.
         currentRequest = {
@@ -309,24 +360,17 @@ export class AnthropicProvider {
         };
         requestVariant = "truncation_retry";
         retryOfRequestId = grantedPermit?.request_id ?? null;
+        truncationAlreadyUsed = true;
         continue;
       }
 
       const latencyMs = performance.now() - startedAt;
-      return {
-        result: output === undefined
-          ? { kind: "bad_output", latencyMs }
-          : { kind: "success", output, latencyMs },
-        usage: usageEntries,
-        fixtureKey,
-      };
+      return finish(output === undefined
+        ? { kind: "bad_output", latencyMs }
+        : { kind: "success", output, latencyMs });
     }
 
-    return {
-      result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
-      usage: usageEntries,
-      fixtureKey,
-    };
+    return finish({ kind: "bad_output", latencyMs: performance.now() - startedAt });
   }
 
   async #callOnce(
@@ -385,7 +429,14 @@ async function buildPermitRequest(
   priceTableVersion: string,
   prices: PriceTable,
 ): Promise<AnthropicPermitRequest> {
-  const configuredRates = priceFor(request.model, prices);
+  const inputTokensUpperBound = computeAnthropicInputTokenUpperBound(
+    frozen.body_byte_length,
+  );
+  const configuredRates = priceForBound(
+    request.model,
+    inputTokensUpperBound,
+    prices,
+  );
   const rates: ModelPrice = Object.freeze({
     input: configuredRates.input,
     output: configuredRates.output,
@@ -403,24 +454,36 @@ async function buildPermitRequest(
     retry_of_request_id: retryOfRequestId,
   });
   const identitySource = options.permitIdentity;
+  if (identitySource === undefined) {
+    throw new PermitRequestError("invalid_identity", "Modern permit identity is required");
+  }
+  if (typeof identitySource !== "function" && attempt > 0) {
+    throw new PermitRequestError(
+      "invalid_identity",
+      "A permit identity resolver is required for a second transport",
+    );
+  }
   const identity: PermitRequestIdentity | undefined = typeof identitySource === "function"
     ? await identitySource(permitAttempt)
     : identitySource;
-  const staticIdentity = identitySource !== undefined && typeof identitySource !== "function";
-  const requestId = staticIdentity && attempt > 0 ? null : identity?.request_id ?? null;
-  const transportOrder = identity?.transport_order === undefined
-    ? null
-    : identity.transport_order + (staticIdentity ? attempt : 0);
+  assertPermitIdentity(identity);
+  if ((requestVariant === "initial" && retryOfRequestId !== null)
+    || (requestVariant !== "initial" && retryOfRequestId === null)) {
+    throw new PermitRequestError(
+      "invalid_identity",
+      "Request variant and parent request id do not form a valid chain",
+    );
+  }
 
   return Object.freeze({
     schema_version: "cog.v1",
-    request_id: requestId,
+    request_id: identity.request_id,
     decision_id: context.decision_id,
     request_variant: requestVariant,
     retry_of_request_id: retryOfRequestId,
-    cause_id: identity?.cause_id ?? null,
-    semantic_attempt: identity?.semantic_attempt ?? null,
-    transport_order: transportOrder,
+    cause_id: identity.cause_id,
+    semantic_attempt: identity.semantic_attempt,
+    transport_order: identity.transport_order,
     template_id: context.prompt_template_version,
     model: request.model,
     body_digest: frozen.body_digest,
@@ -437,16 +500,14 @@ async function buildPermitRequest(
 }
 
 async function acquirePermit(
-  callback: NonNullable<RequestOptions["acquireCallPermit"]>,
+  callback: (
+    request: AnthropicPermitRequest,
+  ) => Promise<BudgetPermitResponse | false>,
   request: AnthropicPermitRequest,
 ): Promise<PermitAcquisition> {
-  const legacyCallback = callback.length === 0;
-  let response: BudgetPermitResponse | boolean;
+  let response: BudgetPermitResponse | false;
   try {
-    const invoke = callback as (
-      permitRequest: AnthropicPermitRequest,
-    ) => Promise<BudgetPermitResponse | boolean>;
-    response = await invoke(request);
+    response = await callback(request);
   } catch {
     return { kind: "refused", reason: "error", legacyBooleanRefusal: false };
   }
@@ -454,22 +515,25 @@ async function acquirePermit(
     return {
       kind: "refused",
       reason: "denied",
-      legacyBooleanRefusal: legacyCallback,
+      legacyBooleanRefusal: false,
     };
-  }
-  if (response === true) {
-    return legacyCallback
-      ? { kind: "legacy" }
-      : {
-        kind: "refused",
-        reason: "authorization_mismatch",
-        legacyBooleanRefusal: false,
-      };
   }
   const refusal = inspectPermit(response, request);
   return refusal === undefined
     ? { kind: "granted", response }
     : { kind: "refused", reason: refusal, legacyBooleanRefusal: false };
+}
+
+async function acquireLegacyPermit(
+  callback: () => Promise<boolean>,
+): Promise<PermitAcquisition> {
+  try {
+    return await callback()
+      ? { kind: "legacy" }
+      : { kind: "refused", reason: "denied", legacyBooleanRefusal: true };
+  } catch {
+    return { kind: "refused", reason: "error", legacyBooleanRefusal: false };
+  }
 }
 
 function inspectPermit(
@@ -481,21 +545,21 @@ function inspectPermit(
   if (!isRecord(authorization)) return "authorization_mismatch";
   const dispatch = authorization["dispatch"];
   if (!isRecord(dispatch)
+    || value["schema_version"] !== request.schema_version
     || value["status"] !== "reserved"
     || value["dispatch_authorized"] !== true
+    || value["reserved_calls"] !== 1
     || value["decision_id"] !== request.decision_id
-    || (request.request_id !== null && value["request_id"] !== request.request_id)
+    || value["request_id"] !== request.request_id
     || authorization["model"] !== request.model
     || authorization["price_table_version"] !== request.price_table_version
     || authorization["request_variant"] !== request.request_variant
     || authorization["retry_of_request_id"] !== request.retry_of_request_id
     || authorization["max_output_tokens"] !== request.max_tokens
     || dispatch["body_digest"] !== request.body_digest
-    || (request.cause_id !== null && dispatch["cause_id"] !== request.cause_id)
-    || (request.semantic_attempt !== null
-      && dispatch["semantic_attempt"] !== request.semantic_attempt)
-    || (request.transport_order !== null
-      && dispatch["transport_order"] !== request.transport_order)) {
+    || dispatch["cause_id"] !== request.cause_id
+    || dispatch["semantic_attempt"] !== request.semantic_attempt
+    || dispatch["transport_order"] !== request.transport_order) {
     return "authorization_mismatch";
   }
 
@@ -510,10 +574,16 @@ function inspectPermit(
     return "authorization_mismatch";
   }
   const reservedNanos = Math.round(reservedUsd * 1_000_000_000);
+  if (!Number.isSafeInteger(reservedNanos)) return "authorization_mismatch";
   if (authorizedInput < request.input_tokens_upper_bound
     || reservedTokens < request.total_tokens_upper_bound
     || reservedNanos < request.cost_upper_bound_nanos) {
     return "insufficient_bound";
+  }
+  if (authorizedInput !== request.input_tokens_upper_bound
+    || reservedTokens !== request.total_tokens_upper_bound
+    || reservedNanos !== request.cost_upper_bound_nanos) {
+    return "authorization_mismatch";
   }
   return undefined;
 }
@@ -525,9 +595,9 @@ async function settlePermit(
   frozen: FrozenAnthropicRequest,
   usage: TokenUsage | undefined,
   dispatchReceipt: DispatchReceipt | undefined,
-): Promise<void> {
+): Promise<AnthropicSettlementReport | undefined> {
   const callback = options?.settleCallPermit;
-  if (callback === undefined || permit === undefined) return;
+  if (permit === undefined) return undefined;
   const settlement: BudgetSettlementRequest = usage === undefined
     ? Object.freeze({
       schema_version: "cog.v1",
@@ -549,15 +619,92 @@ async function settlePermit(
     body_digest: frozen.body_digest,
     settlement,
   });
+  if (callback === undefined) return report;
 
   // A transport retry is the same logical settlement and reuses the exact
-  // frozen report object, preserving the server''s idempotency hash.
+  // frozen report object, preserving the server's idempotency hash.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      if (await callback(report) !== false) return;
+      if (await callback(report) !== false) return undefined;
     } catch {
       // Retry once with the identical report.
     }
+  }
+  return report;
+}
+
+function permitModeFor(options: RequestOptions | undefined): PermitMode {
+  const callback = options?.acquireCallPermit;
+  if (callback === undefined) return "none";
+  if (options?.permitIdentity !== undefined
+    || options?.settleCallPermit !== undefined
+    || callback.length > 0) {
+    return "modern";
+  }
+  return "legacy";
+}
+
+function assertPermitConfiguration(
+  options: RequestOptions | undefined,
+  mode: PermitMode,
+): void {
+  if (mode !== "modern") return;
+  if (typeof options?.settleCallPermit !== "function") {
+    throw new ProviderConfigurationError(
+      "A durable settlement sink is required for modern paid-dispatch permits",
+    );
+  }
+  if (options.permitIdentity === undefined) {
+    throw new ProviderConfigurationError(
+      "A complete scheduler-owned identity is required for modern paid-dispatch permits",
+    );
+  }
+}
+
+function assertPermitIdentity(value: unknown): asserts value is PermitRequestIdentity {
+  if (!isRecord(value)
+    || typeof value["request_id"] !== "string"
+    || !/^[a-z0-9][a-z0-9._:-]{7,99}$/u.test(value["request_id"])
+    || typeof value["cause_id"] !== "string"
+    || !/^sha256:[0-9a-f]{64}$/u.test(value["cause_id"])
+    || !isIntegerInRange(value["semantic_attempt"], 1, 3)
+    || !isIntegerInRange(value["transport_order"], 1, 4)) {
+    throw new PermitRequestError(
+      "invalid_identity",
+      "Paid-dispatch identity is incomplete or invalid",
+    );
+  }
+}
+
+function attachPendingSettlements(
+  result: ProviderResult,
+  pending: readonly AnthropicSettlementReport[],
+): ProviderResult {
+  const reports = Object.freeze([...pending]);
+  const first = reports[0];
+  if (first === undefined) return result;
+  return {
+    ...result,
+    pending_settlement: first,
+    pending_settlements: reports,
+  };
+}
+
+function rememberPendingSettlement(
+  pending: AnthropicSettlementReport[],
+  report: AnthropicSettlementReport | undefined,
+): void {
+  if (report !== undefined) pending.push(report);
+}
+
+function notifyUsageObserver(
+  observer: ((entry: UsageEntry) => void) | undefined,
+  entry: UsageEntry,
+): void {
+  try {
+    observer?.(entry);
+  } catch {
+    // Observers are telemetry only; they cannot alter provider or settlement results.
   }
 }
 
@@ -662,4 +809,11 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number"
     && Number.isSafeInteger(value)
     && value >= 0;
+}
+
+function isIntegerInRange(value: unknown, minimum: number, maximum: number): value is number {
+  return typeof value === "number"
+    && Number.isSafeInteger(value)
+    && value >= minimum
+    && value <= maximum;
 }

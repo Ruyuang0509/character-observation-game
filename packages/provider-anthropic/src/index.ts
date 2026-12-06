@@ -13,6 +13,8 @@ export {
   type SystemBlock,
 } from "./request.ts";
 export {
+  ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+  computeAnthropicInputTokenUpperBound,
   computeAnthropicRequestBounds,
   freezeAnthropicRequest,
   PROVIDER_INPUT_TOKEN_OVERHEAD,
@@ -28,6 +30,7 @@ export {
   MIN_CALLS_PER_MINUTE,
   DEFAULT_KEY_TIMEOUT_MS,
   DEFAULT_ROUTINE_TIMEOUT_MS,
+  ProviderConfigurationError,
   parseMessageOutput,
   requestFixtureKey,
   type AnthropicProviderOptions,
@@ -49,9 +52,12 @@ export {
 } from "./fixtures.ts";
 export {
   DEFAULT_PRICES,
+  PriceTableError,
   UsageMeter,
   estimateCost,
   priceFor,
+  priceForBound,
+  type PriceTableFailureReason,
   type UsageTotals,
 } from "./usage.ts";
 export type {
@@ -64,20 +70,27 @@ export type {
   DetailedProviderResult,
   Importance,
   LegacyAcquireCallPermit,
+  LegacyRequestOptions,
   ModelPrice,
+  ModelPriceTier,
+  ModernPermitRequestOptions,
+  PendingSettlementFields,
   PermitAttempt,
   PermitIdentitySource,
   PermitRefusal,
   PermitRefusalReason,
   PermitRequestIdentity,
   PriceTable,
+  PriceTableEntry,
   ProviderErrorCategory,
   ProposalProvider,
   ProviderResult,
   RecordableProvider,
   RepairInstruction,
+  RequestChainState,
   RequestOptions,
   SettleCallPermit,
   TokenUsage,
+  TieredModelPrice,
   UsageEntry,
 } from "./types.ts";

@@ -3,7 +3,18 @@ import type { Sha256 } from "@cog/contracts";
 import type { BuiltAnthropicRequest } from "./request.ts";
 import type { ModelPrice } from "./types.ts";
 
-export const PROVIDER_INPUT_TOKEN_OVERHEAD = 4_096;
+/**
+ * Pinned allowance for provider framing that is not present in the frozen JSON body.
+ *
+ * The value is a versioned protocol allowance, not proof that provider framing can
+ * never exceed 4,096 tokens. A deployment must change/version it if its framing
+ * evidence changes; requests also fail closed when their price schedule has no
+ * range covering the resulting bound.
+ */
+export const ANTHROPIC_FRAMING_TOKEN_ALLOWANCE = 4_096;
+
+/** @deprecated Use ANTHROPIC_FRAMING_TOKEN_ALLOWANCE. */
+export const PROVIDER_INPUT_TOKEN_OVERHEAD = ANTHROPIC_FRAMING_TOKEN_ALLOWANCE;
 
 export interface AnthropicRequestBoundInput {
   readonly body_byte_length: number;
@@ -29,9 +40,12 @@ export interface FrozenAnthropicRequest {
 /**
  * Conservative provider bound shared by the adapter and permit issuer.
  *
- * A UTF-8 byte cannot encode more than one model token, and the fixed overhead
- * covers provider-side framing and hidden instructions. Input/cache token kinds
- * are mutually exclusive, so the most expensive pinned input/cache rate is used.
+ * A byte-level tokenizer cannot produce more tokens than the UTF-8 byte length
+ * of the exact frozen body: every token must consume at least one byte. The named
+ * framing allowance is then added for bytes/tokens outside that body. The number
+ * 4,096 is a pinned allowance, not a proof of a universal provider maximum.
+ * Input/cache token kinds are mutually exclusive, so the most expensive selected
+ * input/cache rate is used.
  */
 export function computeAnthropicRequestBounds(
   input: AnthropicRequestBoundInput,
@@ -45,10 +59,7 @@ export function computeAnthropicRequestBounds(
     }
   }
 
-  const inputTokens = input.body_byte_length + PROVIDER_INPUT_TOKEN_OVERHEAD;
-  if (!Number.isSafeInteger(inputTokens)) {
-    throw new RangeError("input token upper bound exceeds the safe integer range");
-  }
+  const inputTokens = computeAnthropicInputTokenUpperBound(input.body_byte_length);
   const outputTokens = input.max_output_tokens;
   const totalTokens = inputTokens + outputTokens;
   if (!Number.isSafeInteger(totalTokens)) {
@@ -73,6 +84,20 @@ export function computeAnthropicRequestBounds(
     cost_upper_bound_nanos: costNanos,
     cost_upper_bound_usd: costNanos / 1_000_000_000,
   });
+}
+
+/**
+ * Returns the byte-level whole-request input bound before model pricing is chosen.
+ * See ANTHROPIC_FRAMING_TOKEN_ALLOWANCE: its value is an explicit allowance and
+ * must not be represented as proof of the provider's hidden framing maximum.
+ */
+export function computeAnthropicInputTokenUpperBound(bodyByteLength: number): number {
+  assertNonNegativeSafeInteger(bodyByteLength, "body_byte_length");
+  const inputTokens = bodyByteLength + ANTHROPIC_FRAMING_TOKEN_ALLOWANCE;
+  if (!Number.isSafeInteger(inputTokens)) {
+    throw new RangeError("input token upper bound exceeds the safe integer range");
+  }
+  return inputTokens;
 }
 
 /** Freezes the exact JSON string whose UTF-8 bytes will be sent by the fetch client. */
