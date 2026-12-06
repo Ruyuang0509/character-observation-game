@@ -54,6 +54,7 @@ export interface BudgetView {
   readonly exhaustedLimits: readonly BudgetDimension[];
   readonly hardStopped: boolean;
   readonly awaitingResume: boolean;
+  readonly pendingReconciliation: boolean;
   readonly waitingForSettlement: boolean;
   readonly pendingSettlementCount: number;
 }
@@ -94,6 +95,7 @@ export class BudgetGuard {
   #authoritativeState: ContractBudgetState | null = null;
   #usageUnknownCount = 0;
   #localPendingSettlementCount = 0;
+  #pendingReconciliation = false;
 
   constructor(options: BudgetGuardOptions = {}) {
     this.#limits = this.validateLimits({ ...DEFAULT_BUDGET_LIMITS, ...options.limits });
@@ -147,6 +149,7 @@ export class BudgetGuard {
         exhaustedLimits: this.stopReasons,
         hardStopped: this.#stopReasons.length > 0,
         awaitingResume: false,
+        pendingReconciliation: this.#pendingReconciliation,
         waitingForSettlement: false,
         pendingSettlementCount: this.#localPendingSettlementCount,
       };
@@ -178,6 +181,7 @@ export class BudgetGuard {
       exhaustedLimits: uniqueDimensions(exhaustedLimits),
       hardStopped,
       awaitingResume: thresholds?.awaiting_resume ?? false,
+      pendingReconciliation: this.#pendingReconciliation,
       waitingForSettlement,
       pendingSettlementCount: this.#usageUnknownCount + this.#localPendingSettlementCount,
     };
@@ -228,6 +232,10 @@ export class BudgetGuard {
     this.#localPendingSettlementCount = Math.max(0, Math.floor(count));
   }
 
+  setPendingReconciliation(pending: boolean): void {
+    this.#pendingReconciliation = pending;
+  }
+
   updateLimits(limits: Partial<BudgetLimits>): void {
     this.#limits = this.validateLimits({ ...this.#limits, ...limits });
     this.#authoritativeState = null;
@@ -245,6 +253,7 @@ export class BudgetGuard {
     this.#authoritativeState = null;
     this.#usageUnknownCount = 0;
     this.#localPendingSettlementCount = 0;
+    this.#pendingReconciliation = false;
     this.#stopReasons = [];
     this.#warned.clear();
     this.evaluate();

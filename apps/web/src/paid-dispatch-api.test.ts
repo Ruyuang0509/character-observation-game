@@ -234,7 +234,7 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
     )).toBe(true);
   });
 
-  it("budget report 與 limits response 都用產生的 1.1 validator 驗證", async () => {
+  it("budget report validates 1.1 and exposes reconciliation independently of its body", async () => {
     const report: BudgetReport = {
       schema_version: "cog.v1",
       run_id: "run_paidapi0001",
@@ -248,7 +248,9 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
         expect(validatorFor("BudgetLimitsResponse")(response)).toBe(true);
         return Response.json(response);
       }
-      return Response.json(report);
+      return Response.json(report, {
+        headers: { "X-COG-Budget-Reconciliation": "pending" },
+      });
     });
     vi.stubGlobal("fetch", fetchMock);
     const client = new ApiClient();
@@ -256,6 +258,7 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
     client.lockEpoch = 8;
 
     await expect(client.budgetReport()).resolves.toEqual(report);
+    expect(client.budgetReconciliationPending()).toBe(true);
     await expect(client.setBudgetLimits({
       maxCalls: 600,
       maxUsd: 0.5,
@@ -270,15 +273,27 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
       ...budgetState(),
     };
     expect(validatorFor<BudgetLimitsResponse>("BudgetLimitsResponse")(response)).toBe(true);
-    const fetchMock = vi.fn(async () => Response.json(response));
+    const report: BudgetReport = {
+      schema_version: "cog.v1",
+      run_id: "run_paidapi0001",
+      ...budgetState(),
+      requests: [],
+    };
+    const fetchMock = vi.fn(async (input: string | URL | Request) =>
+      String(input).endsWith("/budget")
+        ? Response.json(report, { headers: { "X-COG-Budget-Reconciliation": "pending" } })
+        : Response.json(response));
     vi.stubGlobal("fetch", fetchMock);
     const client = new ApiClient();
     client.runId = "run_paidapi0001";
     client.lockEpoch = 12;
 
+    await client.budgetReport();
+    expect(client.budgetReconciliationPending()).toBe(true);
     await expect(client.resumeBudget()).resolves.toEqual(response);
+    expect(client.budgetReconciliationPending()).toBe(false);
 
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [url, init] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
     expect(url).toBe("/v1/runs/run_paidapi0001/budget/resume");
     expect(init).toEqual({
       method: "POST",

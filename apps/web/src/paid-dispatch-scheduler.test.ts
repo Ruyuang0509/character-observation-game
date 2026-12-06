@@ -249,6 +249,7 @@ class ContractBudgetBackend implements SchedulerBackend {
   fitOnlyOneReservation = false;
   pendingRefusals = 0;
   awaitingResume = false;
+  reconciliationPending = false;
 
   async advance(): Promise<AdvanceResponse> {
     this.advanceCount += 1;
@@ -444,6 +445,10 @@ class ContractBudgetBackend implements SchedulerBackend {
     };
     expect(validatorFor<BudgetReport>("BudgetReport")(report)).toBe(true);
     return report;
+  }
+
+  budgetReconciliationPending(): boolean {
+    return this.reconciliationPending;
   }
 
   async resumeBudget(): Promise<BudgetLimitsResponse> {
@@ -995,6 +1000,24 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     expect(backend.permitRequests[1]?.request_id)
       .not.toBe(backend.permitRequests[0]?.request_id);
     expect(backend.proposals).toHaveLength(1);
+    scheduler.stop();
+  });
+
+  it("surfaces reconciliation independently and clears it after server resume", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.reconciliationPending = true;
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view).toMatchObject({
+      pendingReconciliation: true,
+      hardStopped: false,
+      awaitingResume: false,
+    });
+
+    backend.reconciliationPending = false;
+    await scheduler.resumeBudget();
+    expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(false);
     scheduler.stop();
   });
 

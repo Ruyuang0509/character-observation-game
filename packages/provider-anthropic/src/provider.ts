@@ -182,9 +182,6 @@ export class AnthropicProvider {
         && requestedRetryOfRequestId !== null
       ? this.#providerRetryRequests.get(requestedRetryOfRequestId)
       : undefined;
-    if (inheritedRetry !== undefined && requestedRetryOfRequestId !== null) {
-      this.#providerRetryRequests.delete(requestedRetryOfRequestId);
-    }
     const missingProviderRetry = permitMode === "modern"
       && options?.requestVariant === "provider_retry"
       && inheritedRetry === undefined;
@@ -281,6 +278,10 @@ export class AnthropicProvider {
             permitRefusal: { kind: "permit_refusal", reason: acquisition.reason },
             latencyMs,
           });
+      }
+      if (inheritedRetry !== undefined && requestedRetryOfRequestId !== null &&
+          acquisition.kind === "granted") {
+        this.#providerRetryRequests.delete(requestedRetryOfRequestId);
       }
       const timeoutMs = importance === "key" ? this.#keyTimeoutMs : this.#routineTimeoutMs;
       const call = await this.#callOnce(currentRequest, frozen.body, timeoutMs);

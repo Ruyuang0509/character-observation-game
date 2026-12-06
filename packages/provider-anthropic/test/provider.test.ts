@@ -451,7 +451,7 @@ describe("paid dispatch permits and settlement", () => {
     },
   );
 
-  it.each([1_023, ANTHROPIC_REPAIR_BYTE_CAP])(
+  it.each([1_023, 1_024])(
     "reserves the fixed repair cap and sends once at a %i-byte real increment",
     async (increment) => {
       const context = await exampleContext();
@@ -799,6 +799,159 @@ describe("paid dispatch permits and settlement", () => {
       max_tokens: 800,
     });
     expect(settleCallPermit).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps a frozen provider-retry parent across retryable permit refusals", async () => {
+    const context = await exampleContext();
+    let responseIndex = 0;
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => {
+      if (responseIndex++ === 0) {
+        return response(
+          { error: { type: "rate_limit_error", message: "slow down" } },
+          429,
+          { "request-id": "msg_retry_parent", "retry-after": "0" },
+        );
+      }
+      return response({ id: "msg_retry_after_permit", ...message() });
+    });
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+    const parentPermit = vi.fn(async (request: AnthropicPermitRequest) => grantedPermit(request));
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit: parentPermit,
+      permitIdentity: () => ({
+        request_id: "req_retry_parent",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 1,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({ kind: "provider_error", category: "rate_limited" });
+
+    const refusedPermit = vi.fn(async (_request: AnthropicPermitRequest) => false as const);
+    await expect(provider.request(context, undefined, {
+      requestVariant: "provider_retry",
+      retryOfRequestId: "req_retry_parent",
+      requestChain: { truncationAlreadyUsed: false },
+      acquireCallPermit: refusedPermit,
+      permitIdentity: () => ({
+        request_id: "req_retry_child",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 2,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "denied" },
+    });
+
+    const pendingPermit = vi.fn(async (_request: AnthropicPermitRequest) => {
+      throw new Error("429 pending or insufficient_balance");
+    });
+    await expect(provider.request(context, undefined, {
+      requestVariant: "provider_retry",
+      retryOfRequestId: "req_retry_parent",
+      requestChain: { truncationAlreadyUsed: false },
+      acquireCallPermit: pendingPermit,
+      permitIdentity: () => ({
+        request_id: "req_retry_child",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 2,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "error" },
+    });
+
+    const grantedRetry = vi.fn(async (request: AnthropicPermitRequest) => grantedPermit(request));
+    await expect(provider.request(context, undefined, {
+      requestVariant: "provider_retry",
+      retryOfRequestId: "req_retry_parent",
+      requestChain: { truncationAlreadyUsed: false },
+      acquireCallPermit: grantedRetry,
+      permitIdentity: () => ({
+        request_id: "req_retry_child",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 2,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({ kind: "success" });
+
+    expect(refusedPermit).toHaveBeenCalledOnce();
+    expect(pendingPermit).toHaveBeenCalledOnce();
+    expect(grantedRetry).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(fetchMock.mock.calls[0]?.[1]?.body);
+  });
+
+  it("does not retry truncation after a valid modern provider-retry parent already used it", async () => {
+    const context = await exampleContext();
+    let responseIndex = 0;
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => {
+      const index = responseIndex++;
+      if (index === 0) {
+        return response({ id: "msg_truncation_first", ...message("max_tokens", "{") });
+      }
+      if (index === 1) {
+        return response(
+          { error: { type: "rate_limit_error", message: "slow down" } },
+          429,
+          { "request-id": "msg_truncation_parent", "retry-after": "0" },
+        );
+      }
+      return response({ id: "msg_truncation_terminal", ...message("max_tokens", "{") });
+    });
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const requests: AnthropicPermitRequest[] = [];
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) => {
+      requests.push(request);
+      return grantedPermit(request);
+    });
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+    })).resolves.toMatchObject({ kind: "provider_error", category: "rate_limited" });
+    const truncationParent = requests[1];
+    if (truncationParent === undefined) throw new Error("Missing truncation parent permit.");
+
+    await expect(provider.request(context, undefined, {
+      requestVariant: "provider_retry",
+      retryOfRequestId: truncationParent.request_id,
+      requestChain: { truncationAlreadyUsed: true },
+      acquireCallPermit,
+      permitIdentity: () => ({
+        request_id: "req_truncation_terminal",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 3,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({ kind: "bad_output" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(fetchMock.mock.calls[1]?.[1]?.body);
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({ max_tokens: 800 });
+    expect(acquireCallPermit).toHaveBeenCalledTimes(3);
   });
 
   interface RefusalCase {

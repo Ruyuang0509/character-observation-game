@@ -2383,14 +2383,23 @@ export class GameDatabase {
         const previousSemantic = dispatch.semantic_attempt === 1
           ? undefined
           : this.raw.prepare(
-              "SELECT semantic_attempt, receipt_outcome FROM budget_requests " +
-              "WHERE run_id = ? AND cause_id = ? AND semantic_attempt = ? " +
+              "SELECT current.semantic_attempt, current.receipt_outcome, " +
+              "EXISTS(SELECT 1 FROM budget_requests used WHERE used.run_id = current.run_id " +
+              "AND used.cause_id = current.cause_id " +
+              "AND used.semantic_attempt = current.semantic_attempt " +
+              "AND used.request_variant = 'truncation_retry') AS truncation_used " +
+              "FROM budget_requests current " +
+              "WHERE current.run_id = ? AND current.cause_id = ? AND current.semantic_attempt = ? " +
               "ORDER BY transport_order DESC LIMIT 1",
             ).get(
               reservation.runId,
               dispatch.cause_id,
               dispatch.semantic_attempt - 1,
-            ) as { semantic_attempt: number; receipt_outcome: string | null } | undefined;
+            ) as {
+              semantic_attempt: number;
+              receipt_outcome: string | null;
+              truncation_used: number;
+            } | undefined;
         const maxSemantic = this.raw.prepare(
           "SELECT COALESCE(MAX(semantic_attempt), 0) AS attempt FROM budget_requests " +
           "WHERE run_id = ? AND cause_id = ?",
@@ -2399,7 +2408,9 @@ export class GameDatabase {
           maxSemantic.attempt !== dispatch.semantic_attempt - 1 ||
           previousSemantic === undefined ||
           (previousSemantic.receipt_outcome !== "invalid_output" &&
-            previousSemantic.receipt_outcome !== "complete")
+            previousSemantic.receipt_outcome !== "complete" &&
+            !(previousSemantic.receipt_outcome === "max_tokens" &&
+              previousSemantic.truncation_used === 1))
         );
         if (dispatch.transport_order !== 1 || invalidSemanticStart) {
           return {

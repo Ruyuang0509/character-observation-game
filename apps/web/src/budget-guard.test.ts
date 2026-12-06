@@ -147,4 +147,18 @@ describe("BudgetGuard", () => {
       hardStopped: false,
     });
   });
+
+  it("independently exposes pending ledger reconciliation without inventing a hard stop", () => {
+    const guard = new BudgetGuard();
+    guard.setPendingReconciliation(true);
+
+    expect(guard.view).toMatchObject({
+      pendingReconciliation: true,
+      hardStopped: false,
+      awaitingResume: false,
+    });
+
+    guard.setPendingReconciliation(false);
+    expect(guard.view.pendingReconciliation).toBe(false);
+  });
 });

@@ -72,6 +72,7 @@ export interface SchedulerBackend {
   ): Promise<BudgetPermitResponse>;
   settleBudget?(runId: string, report: AnthropicSettlementReport): Promise<BudgetSettlementResponse>;
   budgetReport?(): Promise<BudgetReport>;
+  budgetReconciliationPending?(): boolean;
   resumeBudget?(): Promise<BudgetLimitsResponse>;
 }
 
@@ -111,6 +112,7 @@ export class ApiClient implements SchedulerBackend {
   lockEpoch: number | null = null;
   readonly #paidDispatchAuthorities = new Map<string, PaidDispatchAuthority>();
   #paidDispatchEnabled = false;
+  #budgetReconciliationPending = false;
 
   enablePaidDispatch(): void {
     this.#paidDispatchEnabled = true;
@@ -320,8 +322,15 @@ export class ApiClient implements SchedulerBackend {
 
   async budgetReport(): Promise<BudgetReport> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    const value = await jsonResponse<unknown>(fetch(`/v1/runs/${this.runId}/budget`));
+    const response = await fetch(`/v1/runs/${this.runId}/budget`);
+    const value = await jsonResponse<unknown>(Promise.resolve(response));
+    this.#budgetReconciliationPending =
+      response.headers.get("X-COG-Budget-Reconciliation") === "pending";
     return contractValue<BudgetReport>("BudgetReport", value);
+  }
+
+  budgetReconciliationPending(): boolean {
+    return this.#budgetReconciliationPending;
   }
 
   async setBudgetLimits(limits: {
@@ -351,7 +360,9 @@ export class ApiClient implements SchedulerBackend {
       headers: this.headers(),
       body: "{}",
     }));
-    return contractValue<BudgetLimitsResponse>("BudgetLimitsResponse", value);
+    const response = contractValue<BudgetLimitsResponse>("BudgetLimitsResponse", value);
+    this.#budgetReconciliationPending = false;
+    return response;
   }
 
   async acquireBudgetPermit(

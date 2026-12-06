@@ -737,7 +737,8 @@ function recordProposalRepair(
       (right.dispatch?.semantic_attempt ?? 0) - (left.dispatch?.semantic_attempt ?? 0) ||
       (right.dispatch?.transport_order ?? 0) - (left.dispatch?.transport_order ?? 0))[0];
   const semanticAttempt = parent?.dispatch?.semantic_attempt;
-  if (parent?.receiptOutcome !== "complete" || semanticAttempt === undefined ||
+  if ((parent?.receiptOutcome !== "complete" && parent?.receiptOutcome !== null) ||
+      semanticAttempt === undefined ||
       semanticAttempt >= limit) return;
   database.recordSemanticRepair(run.runId, causeId, semanticAttempt + 1, repair);
 }
@@ -747,14 +748,16 @@ async function nextBudgetReservationsForDecision(
   run: StoredRun,
   decision: StoredDecision,
 ): Promise<AuthoritativeBudgetRequest[]> {
-  const requests = database.budgetRequests(run.runId)
-    .filter((entry) => entry.decisionId === decision.decisionId);
+  const negotiated = decision.context.semantic_attempt_limit !== undefined;
+  const causeId = negotiated ? paidDispatchCauseId(database, run, decision) : undefined;
+  const allRequests = database.budgetRequests(run.runId);
+  const requests = negotiated && causeId !== undefined
+    ? allRequests.filter((entry) => entry.dispatch?.cause_id === causeId)
+    : allRequests.filter((entry) => entry.decisionId === decision.decisionId);
   const childRequestIds = new Set(
     requests.flatMap((entry) => entry.retryOfRequestId === null ? [] : [entry.retryOfRequestId]),
   );
   const leaves = requests.filter((entry) => !childRequestIds.has(entry.requestId));
-  const negotiated = decision.context.semantic_attempt_limit !== undefined;
-  const causeId = negotiated ? paidDispatchCauseId(database, run, decision) : undefined;
   const latestSemanticAttempt = negotiated && causeId !== undefined
     ? Math.max(
         0,
@@ -822,7 +825,16 @@ async function nextBudgetReservationsForDecision(
   for (const parent of planningLeaves) {
     const semanticAttempt = parent.dispatch?.semantic_attempt ?? 1;
     if (parent.receiptOutcome === "max_tokens") {
-      next.push(await authorize("truncation_retry", parent, semanticAttempt));
+      const truncationUsed = negotiated && requests.some((entry) =>
+        entry.dispatch?.semantic_attempt === semanticAttempt &&
+        entry.requestVariant === "truncation_retry");
+      if (truncationUsed) {
+        if (semanticAttempt < (decision.context.semantic_attempt_limit ?? 0)) {
+          next.push(await authorize("initial", undefined, semanticAttempt + 1));
+        }
+      } else {
+        next.push(await authorize("truncation_retry", parent, semanticAttempt));
+      }
     } else if (parent.receiptOutcome === "rate_limited" ||
         parent.receiptOutcome === "overloaded") {
       next.push(await authorize("provider_retry", parent, semanticAttempt));
@@ -4258,9 +4270,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });
 
-  app.get<{ Params: { runId: string } }>("/v1/runs/:runId/budget", async (request) => {
+  app.get<{ Params: { runId: string } }>("/v1/runs/:runId/budget", async (request, reply) => {
     const run = ownedRun(request, request.params.runId);
     const status = database.budgetStatus(run.runId);
+    if (status.legacyOverlapUnresolved) {
+      reply.header("X-COG-Budget-Reconciliation", "pending");
+    }
     const response: BudgetReport = {
       schema_version: "cog.v1",
       run_id: run.runId,
@@ -4321,7 +4336,22 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(isRecord(request.body) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       let nextReservation: { usdNanos: number; tokens: number } | undefined;
+      const decisionKey = (decision: StoredDecision): string =>
+        decision.context.semantic_attempt_limit === undefined
+          ? decision.decisionId
+          : paidDispatchCauseId(database, run, decision);
+      const decisions = new Map<string, StoredDecision>();
       for (const decision of database.openDecisions(run.runId)) {
+        decisions.set(decisionKey(decision), decision);
+      }
+      for (const request of database.budgetRequests(run.runId)) {
+        const decision = database.getDecision(run.runId, request.decisionId);
+        if (decision !== undefined && storedDecisionHasCause(run.state, decision)) {
+          const key = decisionKey(decision);
+          if (!decisions.has(key)) decisions.set(key, decision);
+        }
+      }
+      for (const decision of decisions.values()) {
         for (const authorization of await nextBudgetReservationsForDecision(
           database,
           run,
@@ -4380,6 +4410,17 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           "BudgetPermitResponse",
           replayedPermitResponse(existingReservation, database.budgetStatus(run.runId)),
         );
+      }
+      if (body.dispatch !== null
+          && request.headers["x-cog-paid-dispatch"] !== ANTHROPIC_REPAIR_BOUND_VERSION) {
+        throw new AppError("VERSION_UNSUPPORTED", {
+          details: { run_id: run.runId, decision_id: body.decision_id },
+          violations: [{
+            code: "FIELD_COMBINATION",
+            path: "/headers/x-cog-paid-dispatch",
+            detail: "repair_bound_version_mismatch_reload_required",
+          }],
+        });
       }
       const pendingStatus = database.budgetStatus(run.runId);
       if (pendingStatus.legacyOverlapUnresolved) {
@@ -4449,17 +4490,6 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           semanticParent === undefined) {
         throw new AppError("ATTEMPTS_EXHAUSTED", {
           details: { run_id: run.runId, decision_id: decision.decisionId },
-        });
-      }
-      if (body.dispatch !== null
-          && request.headers["x-cog-paid-dispatch"] !== ANTHROPIC_REPAIR_BOUND_VERSION) {
-        throw new AppError("VERSION_UNSUPPORTED", {
-          details: { run_id: run.runId, decision_id: body.decision_id },
-          violations: [{
-            code: "FIELD_COMBINATION",
-            path: "/headers/x-cog-paid-dispatch",
-            detail: "repair_bound_version_mismatch_reload_required",
-          }],
         });
       }
       const authorization = await authoritativeBudgetRequest(decision, body, parent);

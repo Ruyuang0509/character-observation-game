@@ -51,7 +51,7 @@ import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
-import { BudgetStopPanel } from "./budget-stop-panel.js";
+import { BudgetReconciliationPanel, BudgetStopPanel } from "./budget-stop-panel.js";
 import { ApartmentScene } from "./scene.js";
 import {
   formatCommittedEventText,
@@ -988,6 +988,20 @@ export function App(): React.JSX.Element {
       remainingStop === null ? "info" : "stop",
     ));
   };
+
+  const confirmBudgetReconciliation = async (): Promise<void> => {
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return;
+    try {
+      await currentScheduler.resumeBudget();
+      setStatus(appStatus("已確認舊紀錄，預算帳本可繼續使用。", "info"));
+    } catch (error) {
+      setStatus(appStatus(
+        error instanceof Error ? error.message : "伺服器拒絕確認預算帳本。",
+        "warning",
+      ));
+    }
+  };
   const startObservation = (): boolean => {
     if (!observationStartEligible) return false;
     const currentScheduler = scheduler.current;
@@ -1415,8 +1429,12 @@ export function App(): React.JSX.Element {
               <BudgetStopPanel
                 stop={schedulerStop}
                 canClear={stopCanBeCleared}
-                awaitingReconciliation={budgetView.authoritative && budgetView.awaitingResume}
                 onClear={() => { void clearSchedulerStop(); }}
+              />
+            )}
+            {budgetView.pendingReconciliation && (
+              <BudgetReconciliationPanel
+                onConfirm={() => { void confirmBudgetReconciliation(); }}
               />
             )}
 

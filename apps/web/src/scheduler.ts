@@ -314,6 +314,9 @@ export class SimulationScheduler {
   }
 
   applyAuthoritativeBudgetReport(report: BudgetReport): void {
+    this.budgetGuard.setPendingReconciliation(
+      this.backend.budgetReconciliationPending?.() ?? false,
+    );
     this.budgetGuard.applyAuthoritativeReport(report);
     this.syncBudgetStop();
     this.notifyBudgetChange();
@@ -379,6 +382,9 @@ export class SimulationScheduler {
       throw new Error("遊戲後端不支援預算恢復。");
     }
     const response = await this.backend.resumeBudget();
+    this.budgetGuard.setPendingReconciliation(
+      this.backend.budgetReconciliationPending?.() ?? false,
+    );
     this.applyAuthoritativeBudget(response);
     this.clearStop();
     return response;
