@@ -11,12 +11,20 @@ import { resolve } from "node:path";
 import { inflateSync } from "node:zlib";
 
 import { BUILT_IN_PROFILES, BUILT_IN_WORLD_CONFIG } from "@cog/engine";
+import Database from "better-sqlite3";
 
 const objectRoot = resolve("../../character-observation-game/.git/objects") + "/";
 const fixture = resolve("apps/server/test/fixtures/df089a0-budget-ledger.sqlite");
 const output = fixture + ".next";
 const indexes = new Map();
 const packs = new Map();
+
+function useRollbackJournal(path) {
+  const database = new Database(path);
+  database.pragma("wal_checkpoint(TRUNCATE)");
+  database.pragma("journal_mode = DELETE");
+  database.close();
+}
 
 for (const file of readdirSync(objectRoot + "pack").filter((entry) => entry.endsWith(".idx"))) {
   const data = readFileSync(objectRoot + "pack/" + file);
@@ -133,8 +141,8 @@ copyFileSync(fixture, output);
 const old = await import(oldModule("server"));
 const app = await old.createServer({ databasePath: output, leaseSeconds: 3_600 });
 const scenarioWorldIds = new Set([
-  "wld_df089a0_fixture_mirror_first",
-  "wld_df089a0_fixture_settlement_first",
+  "wld_df089a0_fixture_sum_mirror_first",
+  "wld_df089a0_fixture_sum_settlement_first",
 ]);
 const existingWorldIds = new Set(
   app.gameDatabase.raw.prepare("SELECT state_json FROM runs").all().map((row) =>
@@ -144,6 +152,7 @@ const existingWorldIds = new Set(
 if ([...scenarioWorldIds].every((worldId) => existingWorldIds.has(worldId))) {
   await app.close();
   rmSync(output, { force: true });
+  useRollbackJournal(fixture);
   console.log("df089a0 posting-order fixture rows already exist");
   process.exit(0);
 }
@@ -228,15 +237,15 @@ const mirror = {
   schema_version: "cog.v1",
   calls: 1,
   input_tokens: 10,
-  output_tokens: 20,
+  output_tokens: 0,
   cache_read_input_tokens: 0,
   cache_write_input_tokens: 0,
 };
 const settlement = {
   schema_version: "cog.v1",
   status: "settled",
-  input_tokens: 5,
-  output_tokens: 0,
+  input_tokens: 0,
+  output_tokens: 10,
   cache_read_input_tokens: 0,
   cache_write_input_tokens: 0,
 };
@@ -263,13 +272,13 @@ async function runScenario(worldId, requestId, mirrorFirst) {
 }
 
 const mirrorFirstRun = await runScenario(
-  "wld_df089a0_fixture_mirror_first",
-  "req-fixture-mirror-first",
+  "wld_df089a0_fixture_sum_mirror_first",
+  "req-fixture-sum-mirror-first",
   true,
 );
 const settlementFirstRun = await runScenario(
-  "wld_df089a0_fixture_settlement_first",
-  "req-fixture-settlement-first",
+  "wld_df089a0_fixture_sum_settlement_first",
+  "req-fixture-sum-settlement-first",
   false,
 );
 
@@ -278,6 +287,7 @@ const baselines = app.gameDatabase.raw.prepare(
   "JOIN run_budgets AS budgets ON budgets.run_id = runs.run_id WHERE runs.run_id IN (?, ?)",
 ).all(mirrorFirstRun, settlementFirstRun);
 await app.close();
+useRollbackJournal(output);
 copyFileSync(output, fixture);
 rmSync(output, { force: true });
 console.log(JSON.stringify({ mirrorFirstRun, settlementFirstRun, baselines }, null, 2));

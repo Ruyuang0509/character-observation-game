@@ -738,6 +738,19 @@ async function nextBudgetReservationsForDecision(
   const leaves = requests.filter((entry) => !childRequestIds.has(entry.requestId));
   const negotiated = decision.context.semantic_attempt_limit !== undefined;
   const causeId = negotiated ? paidDispatchCauseId(database, run, decision) : undefined;
+  const latestSemanticAttempt = negotiated && causeId !== undefined
+    ? Math.max(
+        0,
+        ...requests
+          .filter((entry) => entry.dispatch?.cause_id === causeId)
+          .map((entry) => entry.dispatch?.semantic_attempt ?? 0),
+      )
+    : 0;
+  const planningLeaves = negotiated && causeId !== undefined
+    ? leaves.filter((entry) =>
+        entry.dispatch?.cause_id === causeId &&
+        entry.dispatch.semantic_attempt === latestSemanticAttempt)
+    : leaves;
 
   const authorize = async (
     requestVariant: BudgetRequestVariant,
@@ -814,7 +827,7 @@ async function nextBudgetReservationsForDecision(
   if (requests.length === 0) return [await authorize("initial", undefined, 1)];
 
   const next: AuthoritativeBudgetRequest[] = [];
-  for (const parent of leaves) {
+  for (const parent of planningLeaves) {
     const semanticAttempt = parent.dispatch?.semantic_attempt ?? 1;
     const semanticParent = semanticAttempt <= 1 || parent.dispatch === null
       ? undefined
@@ -4382,6 +4395,23 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           "BudgetPermitResponse",
           replayedPermitResponse(existingReservation, database.budgetStatus(run.runId)),
         );
+      }
+      const pendingStatus = database.budgetStatus(run.runId);
+      if (pendingStatus.legacyOverlapUnresolved) {
+        throw new AppError("RATE_LIMITED", {
+          details: {
+            run_id: run.runId,
+            budget_failure: {
+              reason: "pending",
+              blocked_by: ["calls", "usd", "tokens"],
+            },
+          },
+          violations: [{
+            code: "FIELD_COMBINATION",
+            path: "/budget/status",
+            detail: "pending_reconciliation",
+          }],
+        });
       }
       if ((body.dispatch === null && run.paidDispatchState === "enabled") ||
           (body.dispatch !== null && run.paidDispatchState !== "enabled")) {

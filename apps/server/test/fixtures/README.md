@@ -4,7 +4,7 @@
 
 The original generation made two deliberate fixture-only edits. `req-fixture-unpriced` had only its `price_table_version` column changed to `legacy-private-table` so an unprovable historical price survives upgrade; its stored wire request remains the original December request. Before `req-fixture-long-rate` was authorized, the decision context's first perception text was padded to make the old writer compute an input ceiling of exactly 100,001. The pending and unknown rows, their hashes and cached responses, the long-rate row's 100/500 December rates, and the flattened usage baseline were otherwise written by the real `df089a0` server.
 
-`extend-df089a0-fixture.mjs` loads the exact three old source blobs by their verified object hashes without invoking a Git command. It extends a copy through the real old HTTP routes with mirror-first and settlement-first runs, each combining a 10-input/20-output cumulative mirror with a five-input-token settlement, then replaces the fixture only after the old server closes. Those two posting-order runs contain no manual row edits.
+`extend-df089a0-fixture.mjs` loads the exact three old source blobs by their verified object hashes without invoking a Git command. The fixture retains the earlier 10-input/20-output mirror plus five-input settlement rows and now also contains the review-5 SUM vector in both posting orders: a one-call, 10-input cumulative mirror and a distinct one-call, 10-output settlement. The script creates the SUM rows through the real old HTTP routes and replaces the fixture only after the old server closes; the posting-order rows contain no manual row edits.
 
 Databases written by `a6c5313` or `a6f8ae7` are out of scope. Those intermediate schemas were never merged or shipped and no real database was written by either version. Do not add special-case handling for their upgrade paths. For `a6c5313`, this includes duplicate paid sends across that upgrade, correcting charges already settled by that version, and its in-flight permits; the run-scoped verified-evidence breaker supersedes the last case.
 
@@ -12,7 +12,7 @@ Databases written by `a6c5313` or `a6f8ae7` are out of scope. Those intermediate
 
 After paid dispatch is enabled, a cumulative `/usage` advance cannot prove which request-ledger rows it covers. The server marks that run `pending_reconciliation`, refuses new paid permits, and continues to allow reads, rule-only advancement, saves, loads, replay, and late settlement.
 
-The owner confirms the ambiguity with `POST /v1/runs/:runId/budget/resume`. For calls, each of the four token fields, and USD nanos independently, resume records the larger of the cumulative legacy mirror and the request-ledger commitment as already spent. The residual is stored as the legacy baseline, the evidence is appended to `budget_reconciliations`, and paid permits resume only when the remaining configured limits can cover them.
+The owner confirms the ambiguity with `POST /v1/runs/:runId/budget/resume`. For calls, each of the four token fields, and USD nanos independently, resume sums the cumulative legacy mirror and the request-ledger commitment as already spent. The cumulative mirror is stored as the legacy baseline, the evidence is appended to `budget_reconciliations`, and paid permits resume only when the remaining configured limits can cover them.
 
 ## Dispatch-bound breaker operations
 
