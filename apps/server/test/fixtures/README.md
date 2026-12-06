@@ -6,7 +6,13 @@ The original generation made two deliberate fixture-only edits. `req-fixture-unp
 
 `extend-df089a0-fixture.mjs` loads the exact three old source blobs by their verified object hashes without invoking a Git command. It extends a copy through the real old HTTP routes with mirror-first and settlement-first runs, each combining a 10-input/20-output cumulative mirror with a five-input-token settlement, then replaces the fixture only after the old server closes. Those two posting-order runs contain no manual row edits.
 
-Databases written by `a6c5313` are out of scope. That intermediate schema was never merged or shipped and no real database was written by it. Do not add special-case handling for `a6c5313` upgrade paths. This includes duplicate paid sends across that upgrade, correcting charges already settled by that version, and its in-flight permits; the run-scoped verified-evidence breaker supersedes the last case.
+Databases written by `a6c5313` or `a6f8ae7` are out of scope. Those intermediate schemas were never merged or shipped and no real database was written by either version. Do not add special-case handling for their upgrade paths. For `a6c5313`, this includes duplicate paid sends across that upgrade, correcting charges already settled by that version, and its in-flight permits; the run-scoped verified-evidence breaker supersedes the last case.
+
+## Legacy usage reconciliation
+
+After paid dispatch is enabled, a cumulative `/usage` advance cannot prove which request-ledger rows it covers. The server marks that run `pending_reconciliation`, refuses new paid permits, and continues to allow reads, rule-only advancement, saves, loads, replay, and late settlement.
+
+The owner confirms the ambiguity with `POST /v1/runs/:runId/budget/resume`. For calls, each of the four token fields, and USD nanos independently, resume records the larger of the cumulative legacy mirror and the request-ledger commitment as already spent. The residual is stored as the legacy baseline, the evidence is appended to `budget_reconciliations`, and paid permits resume only when the remaining configured limits can cover them.
 
 ## Dispatch-bound breaker operations
 

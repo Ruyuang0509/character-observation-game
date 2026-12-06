@@ -115,6 +115,7 @@ import {
   type BudgetStatus,
   type KnownRunVersions,
   type RunVersions,
+  type SemanticRepairInstruction,
   type StoredDecision,
   type StoredRun,
   type WriterEvidence,
@@ -146,7 +147,7 @@ interface ProviderAnthropicBudgetModule {
   };
   readonly buildAnthropicRequest: (
     context: DecisionContext,
-    repair?: { readonly kind: string; readonly details: string },
+    repair?: { readonly kind: string; readonly details: readonly string[] },
   ) => {
     readonly model: string;
     readonly max_tokens: number;
@@ -521,12 +522,24 @@ class VerifiedDispatchBoundMismatch extends Error {
 
 function semanticRepairInstruction(
   parent: BudgetReservationRecord | undefined,
-): { readonly kind: string; readonly details: string } | undefined {
-  // b72f972 freezes this private repair text after an invalid JSON response.
-  // The receipt outcome and decision context are server-held; no client bound
-  // participates in rebuilding the body or its ceiling.
-  return parent?.receiptOutcome === "invalid_output"
-    ? { kind: "parse_failed", details: "invalid JSON" }
+  recorded?: SemanticRepairInstruction,
+): SemanticRepairInstruction | undefined {
+  // These values are copied from b72f972's scheduler. Their kind, array shape,
+  // punctuation, and text are part of the provider body. Proposal-derived
+  // rules/stale evidence wins over the generic post-completion format repair;
+  // provider refusals remain terminal and produce no repair instruction.
+  if (recorded !== undefined) return recorded;
+  if (parent?.receiptOutcome === "invalid_output") {
+    return {
+      kind: "format",
+      details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
+    };
+  }
+  return parent?.receiptOutcome === "complete"
+    ? {
+        kind: "format",
+        details: ["上次輸出缺少必要欄位或欄位型別錯誤。"],
+      }
     : undefined;
 }
 
@@ -534,12 +547,13 @@ async function frozenSemanticRepair(
   decision: StoredDecision,
   parent: BudgetReservationRecord | undefined,
   requestVariant: BudgetRequestVariant = "initial",
+  recorded?: SemanticRepairInstruction,
 ): Promise<{
   readonly bodyDigest: string;
   readonly bodyByteLength: number;
   readonly maxOutputTokens: number;
 }> {
-  const repair = semanticRepairInstruction(parent);
+  const repair = semanticRepairInstruction(parent, recorded);
   if (repair === undefined) throw new AppError("IDEMPOTENCY_CONFLICT");
   const initial = buildAnthropicRequest(decision.context, repair);
   const providerRequest = requestVariant === "truncation_retry"
@@ -565,6 +579,7 @@ async function authoritativeBudgetRequest(
   request: BudgetPermitRequest,
   parent: BudgetReservationRecord | undefined,
   semanticParent?: BudgetReservationRecord,
+  semanticRepair?: SemanticRepairInstruction,
 ): Promise<AuthoritativeBudgetRequest> {
   const model = SERVER_MODEL;
   const priceTableVersion = SERVER_PRICE_TABLE_VERSION;
@@ -596,6 +611,7 @@ async function authoritativeBudgetRequest(
       decision,
       semanticParent,
       request.request_variant,
+      semanticRepair,
     );
     maxOutputTokens = frozenRepair.maxOutputTokens;
     bodyByteLength = frozenRepair.bodyByteLength;
@@ -689,6 +705,26 @@ function paidDispatchCauseId(
   });
 }
 
+function recordProposalRepair(
+  database: GameDatabase,
+  run: StoredRun,
+  decision: StoredDecision,
+  repair: SemanticRepairInstruction,
+): void {
+  const limit = decision.context.semantic_attempt_limit;
+  if (limit === undefined) return;
+  const causeId = paidDispatchCauseId(database, run, decision);
+  const parent = database.budgetRequests(run.runId)
+    .filter((entry) => entry.dispatch?.cause_id === causeId)
+    .sort((left, right) =>
+      (right.dispatch?.semantic_attempt ?? 0) - (left.dispatch?.semantic_attempt ?? 0) ||
+      (right.dispatch?.transport_order ?? 0) - (left.dispatch?.transport_order ?? 0))[0];
+  const semanticAttempt = parent?.dispatch?.semantic_attempt;
+  if (parent?.receiptOutcome !== "complete" || semanticAttempt === undefined ||
+      semanticAttempt >= limit) return;
+  database.recordSemanticRepair(run.runId, causeId, semanticAttempt + 1, repair);
+}
+
 async function nextBudgetReservationsForDecision(
   database: GameDatabase,
   run: StoredRun,
@@ -714,6 +750,9 @@ async function nextBudgetReservationsForDecision(
       ? KEY_MAX_OUTPUT_TOKENS
       : ROUTINE_MAX_OUTPUT_TOKENS;
     let bodyDigest = parent?.dispatch?.body_digest ?? "sha256:" + "0".repeat(64);
+    const semanticRepair = negotiated && causeId !== undefined && semanticAttempt > 1
+      ? database.semanticRepair(run.runId, causeId, semanticAttempt)
+      : undefined;
     if (requestVariant === "truncation_retry") maxOutputTokens *= 2;
 
     if (negotiated && requestVariant === "provider_retry") {
@@ -744,6 +783,7 @@ async function nextBudgetReservationsForDecision(
         decision,
         semanticParent,
         requestVariant,
+        semanticRepair,
       );
       inputTokensUpperBound = frozenRepair.bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
       maxOutputTokens = frozenRepair.maxOutputTokens;
@@ -768,7 +808,7 @@ async function nextBudgetReservationsForDecision(
       input_tokens_upper_bound: inputTokensUpperBound,
       max_output_tokens: maxOutputTokens,
       dispatch,
-    }, parent, semanticParent);
+    }, parent, semanticParent, semanticRepair);
   };
 
   if (requests.length === 0) return [await authorize("initial", undefined, 1)];
@@ -788,9 +828,11 @@ async function nextBudgetReservationsForDecision(
     } else if (parent.receiptOutcome === "rate_limited" ||
         parent.receiptOutcome === "overloaded") {
       next.push(await authorize("provider_retry", parent, semanticAttempt, semanticParent));
-    } else if (negotiated &&
-        (parent.receiptOutcome === "invalid_output" || parent.receiptOutcome === "refused") &&
-        semanticAttempt < (decision.context.semantic_attempt_limit ?? 0)) {
+    } else if (negotiated && (
+        parent.receiptOutcome === "invalid_output" ||
+        parent.receiptOutcome === "complete" && causeId !== undefined &&
+          database.semanticRepair(run.runId, causeId, semanticAttempt + 1) !== undefined
+      ) && semanticAttempt < (decision.context.semantic_attempt_limit ?? 0)) {
       next.push(await authorize("initial", undefined, semanticAttempt + 1, parent));
     }
   }
@@ -3781,9 +3823,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         proposal.context_digest !== decision.contextDigest ||
         proposal.base_state_version !== decision.context.base_state_version
       ) {
-        throw new AppError("CONTEXT_DIGEST_MISMATCH", {
+        const failure = new AppError("CONTEXT_DIGEST_MISMATCH", {
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
+        recordProposalRepair(database, run, decision, {
+          kind: "stale",
+          details: [failure.message],
+        });
+        throw failure;
       }
       const failureAttemptsUsed = database.decisionFailureAttempts(run.runId, decision.decisionId);
       if (failureAttemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
@@ -3801,7 +3848,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           console.error("[cog-server] stale context", decision.context.actor_id, changed.join(" "), "lines_since_snapshot=" + lines);
         }
         database.recordDecisionAttempt(decision.decisionId);
-        throw new AppError("STALE_CONTEXT", {
+        const failure = new AppError("STALE_CONTEXT", {
           details: {
             run_id: run.runId,
             decision_id: decision.decisionId,
@@ -3810,11 +3857,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           },
           attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
+        recordProposalRepair(database, run, decision, {
+          kind: "stale",
+          details: [failure.message],
+        });
+        throw failure;
       }
       const applied = apply(run.state, proposal, new SeededRng(run.state.world.rng_state));
       if (!applied.ok) {
         database.recordDecisionAttempt(decision.decisionId);
-        throw new AppError(applied.error.code, {
+        const failure = new AppError(applied.error.code, {
           violations: applied.error.violations,
           details: {
             run_id: run.runId,
@@ -3824,6 +3876,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           },
           attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
+        recordProposalRepair(database, run, decision, {
+          kind: "rules",
+          details: applied.error.violations.length > 0
+            ? applied.error.violations.map((violation) => violation.detail)
+            : [failure.message],
+        });
+        throw failure;
       }
       const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, proposal.proposal_id);
       let writerEvidence = run.writerEvidence;
@@ -4276,7 +4335,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           };
         }
       }
-      const result = database.resumeBudget(run.runId, nextReservation);
+      const result = database.resumeBudget(
+        run.runId,
+        clock.now().toISOString(),
+        nextReservation,
+      );
       if (result.kind === "unavailable") {
         const blockedBy = result.blockedBy.length > 0 ? result.blockedBy : ["calls" as const];
         throw new AppError(
@@ -4367,6 +4430,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             entry.dispatch?.semantic_attempt === (body.dispatch?.semantic_attempt ?? 1) - 1)
           .sort((left, right) =>
             (right.dispatch?.transport_order ?? 0) - (left.dispatch?.transport_order ?? 0))[0];
+      const semanticRepair = body.dispatch === null || body.dispatch.semantic_attempt <= 1
+        ? undefined
+        : database.semanticRepair(
+            run.runId,
+            body.dispatch.cause_id,
+            body.dispatch.semantic_attempt,
+          );
       if (body.dispatch !== null && body.dispatch.semantic_attempt > 1 &&
           semanticParent === undefined) {
         throw new AppError("ATTEMPTS_EXHAUSTED", {
@@ -4380,6 +4450,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           body,
           parent,
           semanticParent,
+          semanticRepair,
         );
       } catch (error) {
         if (!(error instanceof VerifiedDispatchBoundMismatch)) throw error;
@@ -4454,7 +4525,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             details: { run_id: run.runId, decision_id: decision.decisionId },
           });
         }
-        if (result.reason === "pending") {
+        if (result.reason === "pending" || result.reason === "pending_reconciliation") {
           const blockedBy = result.blockedBy.length > 0
             ? result.blockedBy
             : ["usd" as const];
@@ -4467,6 +4538,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
                 blocked_by: blockedBy as [BudgetDimension, ...BudgetDimension[]],
               },
             },
+            ...(result.reason === "pending_reconciliation"
+              ? {
+                  violations: [{
+                    code: "FIELD_COMBINATION" as const,
+                    path: "/budget/status",
+                    detail: "pending_reconciliation",
+                  }],
+                }
+              : {}),
           });
         }
         if (result.reason === "rate_cap") {
