@@ -12,11 +12,14 @@ import type {
   CreateRunRequest,
   CreateRunResponse,
   DecisionContext,
+  DramaticDecisionRecord,
   ErrorCode,
   ErrorResponse,
+  ImportBody,
   ModelOutput,
   PendingDecision,
   ResolvedStart,
+  ResumedLegacyEnvelope,
   SaveSnapshot,
   WorldConfig,
 } from "@cog/contracts";
@@ -287,6 +290,45 @@ function characterStarts(response: CreateRunResponse): ResolvedStart[] {
     location_id: character.location_id,
     position: character.position,
   }));
+}
+
+function asUnmarkedSnapshot(source: SaveSnapshot): SaveSnapshot {
+  const snapshot = structuredClone(source) as SaveSnapshot & Record<string, unknown>;
+  delete snapshot.initial_starts;
+  delete snapshot.resume_evidence;
+  delete snapshot.decision_records;
+  delete snapshot.replay_trace;
+  delete snapshot.replay_segments;
+  const versions = snapshot.versions as SaveSnapshot["versions"] & Record<string, unknown>;
+  delete versions.contract_revision;
+  delete versions.scene_template_version;
+  delete versions.profile_versions;
+  const worldConfig = snapshot.world_config as WorldConfig & Record<string, unknown>;
+  delete worldConfig.scene_template_version;
+  for (const location of worldConfig.scene.locations as unknown as Array<Record<string, unknown>>) {
+    delete location["room_kind"];
+  }
+  return snapshot;
+}
+
+function normalizedDecisionRecords(
+  records: readonly DramaticDecisionRecord[],
+): DramaticDecisionRecord[] {
+  return records.map((record) => ({
+    ...structuredClone(record),
+    result: {
+      ...structuredClone(record.result),
+      run_id: "run_normalized",
+      events: record.result.events.map((event) => ({ ...event, run_id: "run_normalized" })),
+    },
+  })) as DramaticDecisionRecord[];
+}
+
+function rawJsonAtByteLength(value: unknown, byteLength: number): string {
+  const json = JSON.stringify(value);
+  const bytes = utf8Bytes(json).length;
+  if (bytes > byteLength) throw new Error("Fixture is already larger than its requested byte length.");
+  return json + " ".repeat(byteLength - bytes);
 }
 
 function runCount(app: CogServer): number {
@@ -903,7 +945,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(storedState(app, imported.body.run_id).worldConfig.scene_template_version).toBe("custom.1");
   });
 
-  it("documents the slice-C limitation: a cold unmarked import uses content_version and loses initial_starts", async () => {
+  it("preserves initial starts and the scene key through a 1.1 cold import", async () => {
     const source = await startServer();
     const body = startExampleBody();
     body["starts"] = [
@@ -921,18 +963,19 @@ describe("Milestone 3 HTTP API", () => {
       claimed.body.run_lock_epoch,
     );
     const exported = await source.client.json<SaveSnapshot>(
-      "/v1/saves/" + saved.body.save_id + "/export",
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
     );
-    expect(exported.body.versions.contract_revision).toBeUndefined();
-    expect(exported.body.initial_starts).toBeUndefined();
-    expect(exported.body.world_config.scene_template_version).toBeUndefined();
+    const expectedStarts = source.app.gameDatabase.initialStarts(created.body.run_id);
+    expect(exported.body.versions.contract_revision).toBe("1.1");
+    expect(exported.body.initial_starts).toEqual(expectedStarts);
+    expect(exported.body.world_config.scene_template_version).toBe("scene.2");
 
     const cold = await startServer();
     const imported = await cold.client.post<{ run_id: string }>("/v1/saves/import", exported.body);
     expect(imported.response.status).toBe(201);
-    expect(cold.app.gameDatabase.initialStarts(imported.body.run_id)).toBeUndefined();
-    expect(cold.app.gameDatabase.runVersions(imported.body.run_id)?.scene_template_version).toBe("custom.1");
-    expect(storedState(cold.app, imported.body.run_id).worldConfig.scene_template_version).toBe("custom.1");
+    expect(cold.app.gameDatabase.initialStarts(imported.body.run_id)).toEqual(expectedStarts);
+    expect(cold.app.gameDatabase.runVersions(imported.body.run_id)?.scene_template_version).toBe("scene.2");
+    expect(storedState(cold.app, imported.body.run_id).worldConfig.scene_template_version).toBe("scene.2");
     const summary = await cold.client.json<{ scheduler_mode: string }>(
       "/v1/runs/" + imported.body.run_id,
     );
@@ -944,15 +987,15 @@ describe("Milestone 3 HTTP API", () => {
     );
     const continued = await cold.client.post<{ save_id: string }>(
       "/v1/runs/" + imported.body.run_id + "/saves",
-      { label: "still-unmarked" },
+      { label: "still-versioned" },
       coldClaim.body.run_lock_epoch,
     );
     const continuedExport = await cold.client.json<SaveSnapshot>(
       "/v1/saves/" + continued.body.save_id + "/export",
     );
-    expect(continuedExport.body.versions.contract_revision).toBeUndefined();
-    expect(continuedExport.body.initial_starts).toBeUndefined();
-    expect(continuedExport.body.world_config.scene_template_version).toBeUndefined();
+    expect(continuedExport.body.versions.contract_revision).toBe("1.1");
+    expect(continuedExport.body.initial_starts).toEqual(expectedStarts);
+    expect(continuedExport.body.world_config.scene_template_version).toBe("scene.2");
   });
 
   it("pins supported save versions across import, load, continued save, and another import", async () => {
@@ -964,7 +1007,7 @@ describe("Milestone 3 HTTP API", () => {
       epoch,
     );
     const exported = await client.json<SaveSnapshot>("/v1/saves/" + sourceSave.body.save_id + "/export");
-    const legacy = structuredClone(exported.body);
+    const legacy = asUnmarkedSnapshot(exported.body);
     legacy.versions = {
       ...legacy.versions,
       engine_version: "0.0.7",
@@ -1217,7 +1260,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(saveCount(target.app)).toBe(beforeSaves);
   });
 
-  it("documents the slice-C gap: export then cold import of an active unmarked save returns PATH_EVIDENCE_MISSING", async () => {
+  it("private_only_save_export preserves the bare snapshot and refuses portable export", async () => {
     const source = await startServer();
     const { runId, epoch } = await createRun(source.client, "wld_slice_c_active_export_gap");
     const context = await decision(source.client, runId, epoch, "chr_xiaoqing");
@@ -1233,6 +1276,9 @@ describe("Milestone 3 HTTP API", () => {
       character.character_id === "chr_xiaoqing")?.current_action;
     expect(active).not.toBeNull();
     expect(active).toBeDefined();
+    source.app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = NULL WHERE run_id = ?",
+    ).run(runId);
     const saved = await source.client.post<{ save_id: string }>(
       "/v1/runs/" + runId + "/saves",
       { label: "active unmarked slice-C gap" },
@@ -1243,6 +1289,18 @@ describe("Milestone 3 HTTP API", () => {
       "/v1/saves/" + saved.body.save_id + "/export",
     );
     expect(exported.body.resume_evidence).toBeUndefined();
+    const portable = await source.client.json<ErrorResponse>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expectError(portable, "SCHEMA_INVALID", 422);
+    expect(portable.body.error.retryable).toBe(false);
+    expect(portable.body.error.restore_issues).toEqual([expect.objectContaining({
+      code: "REPLAY_EVIDENCE_MISSING",
+    })]);
+    const unchanged = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    expect(unchanged.body).toEqual(exported.body);
 
     const target = await startServer();
     const beforeRuns = runCount(target.app);
@@ -1286,7 +1344,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(restored.runtime.items["itm_umbrella"]?.ownerId).toBe("chr_azhe");
   });
 
-  it("drives the contract's semantic version fixtures through import before rejecting unsupported 1.1 evidence", async () => {
+  it("drives semantic version fixtures through import before rejecting non-executable 1.1 evidence", async () => {
     const { app, client } = await startServer();
     const versionCases = [
       ["08-profile-mismatch.json", "/versions/profile_versions"],
@@ -1319,7 +1377,7 @@ describe("Milestone 3 HTTP API", () => {
       expect(unsupported.body.error.retry_hint.kind).toBe("stop");
       expect(unsupported.body.error.restore_issues).toEqual([{
         code: "REPLAY_EVIDENCE_MISSING",
-        detail: "1.1 restore evidence not supported yet",
+        detail: "snapshot event or chain history mismatch",
       }]);
       expect(runCount(app)).toBe(before);
     }
@@ -2960,13 +3018,11 @@ describe("Milestone 3 HTTP API", () => {
     const quietExport = await client.json<SaveSnapshot>("/v1/saves/" + quietSave.body.save_id + "/export");
     expect(quietExport.body.versions.ruleset_version).toBe("rs_m6.3");
     const quietTarget = await startServer();
-    const quietImport = await quietTarget.client.post<ErrorResponse>("/v1/saves/import", quietExport.body);
-    expectError(quietImport, "SCHEMA_INVALID", 422);
-    expect(quietImport.body.error.restore_issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "PATH_EVIDENCE_MISSING" }),
-    ]));
-    expect(runCount(quietTarget.app)).toBe(0);
-    expect(saveCount(quietTarget.app)).toBe(0);
+    const quietImport = await quietTarget.client.post<{ run_id: string }>("/v1/saves/import", quietExport.body);
+    expect(quietImport.response.status).toBe(201);
+    expect(storedState(quietTarget.app, quietImport.body.run_id).pendingDecisions).toEqual([]);
+    expect(runCount(quietTarget.app)).toBe(1);
+    expect(saveCount(quietTarget.app)).toBe(1);
 
     const packageBody = createBody("wld_m6_partial_witness_portable");
     packageBody["seed"] = "5f2c9a7e13b40d68";
@@ -6613,5 +6669,622 @@ describe("Milestone 3 HTTP API", () => {
     expect(advanced.response.status).toBe(200);
     expect(advanced.body.sim_tick).toBe(context.sim_tick + 5);
     expect(advanced.body.stopped_by).toBe("decision_grace");
+  });
+
+  it("replay_preserves_negotiated_limit across omitted, three, and two-attempt leases", async () => {
+    const first = await startServer();
+    const created = await createRun(first.client, "wld_replay_semantic_limits");
+    for (const actorId of ["chr_xiaoqing", "chr_azhe", "chr_wenwen"]) {
+      queueDramatic(first.app, created.runId, actorId);
+    }
+    const cookieValue = first.client.sessionCookie();
+    if (cookieValue === undefined) throw new Error("Expected the source session cookie.");
+    const omitted = await first.client.post<DecisionContext>(
+      "/v1/runs/" + created.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_xiaoqing", kind: "character_action" },
+      created.epoch,
+    );
+    expect(omitted.response.status).toBe(201);
+    expect(omitted.body.semantic_attempt_limit).toBeUndefined();
+    expect(omitted.response.headers.get("x-cog-paid-dispatch")).toBeNull();
+
+    await first.app.close();
+    const second = await startServer({ semanticAttemptLimit: 3 }, first.databasePath);
+    second.client.useSessionCookie(cookieValue);
+    const three = await second.client.post<DecisionContext>(
+      "/v1/runs/" + created.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
+      created.epoch,
+    );
+    expect(three.response.status).toBe(201);
+    expect(three.body.semantic_attempt_limit).toBe(3);
+    expect(three.response.headers.get("x-cog-paid-dispatch")).toBe("1");
+    expect(three.response.headers.get("x-cog-cause-id")).toMatch(/^sha256:[0-9a-f]{64}$/u);
+
+    await second.app.close();
+    const third = await startServer({ semanticAttemptLimit: 2 }, first.databasePath);
+    third.client.useSessionCookie(cookieValue);
+    const two = await third.client.post<DecisionContext>(
+      "/v1/runs/" + created.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_wenwen", kind: "character_action" },
+      created.epoch,
+    );
+    expect(two.response.status).toBe(201);
+    expect(two.body.semantic_attempt_limit).toBe(2);
+
+    const saved = await third.client.post<{ save_id: string }>(
+      "/v1/runs/" + created.runId + "/saves",
+      { label: "negotiated limits" },
+      created.epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const portable = await third.client.json<ImportBody>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+    expect("resume_start" in portable.body).toBe(true);
+    const envelope = portable.body as ResumedLegacyEnvelope;
+    const issueSteps = envelope.replay_segments.flatMap((trace) =>
+      trace.steps.filter((step) => step.op === "issue"));
+    expect(issueSteps.map((step) => step.op === "issue" ? step.semantic_attempt_limit : null))
+      .toEqual([undefined, 3, 2]);
+
+    const target = await startServer();
+    const imported = await target.client.post<{ run_id: string }>("/v1/saves/import", portable.body);
+    expect(imported.response.status).toBe(201);
+    expect(target.app.gameDatabase.runVersions(imported.body.run_id)?.ruleset_version)
+      .toBe(envelope.snapshot.versions.ruleset_version);
+  });
+
+  it("enforces the portable upload limit at 1,048,575, 1,048,576, and 1,048,577 bytes", async () => {
+    const source = await startServer();
+    const created = await createRun(source.client, "wld_portable_size_boundary");
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + created.runId + "/saves",
+      { label: "size boundary" },
+      created.epoch,
+    );
+    const portable = await source.client.json<ImportBody>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+    expect(portable.response.headers.get("x-cog-portable-limit")).toBe("1048576");
+    expect(Number(portable.response.headers.get("x-cog-portable-bytes"))).toBe(
+      utf8Bytes(JSON.stringify(portable.body)).length,
+    );
+
+    for (const size of [1_048_575, 1_048_576, 1_048_577]) {
+      const target = await startServer();
+      const result = await target.client.json<{ run_id: string } | ErrorResponse>(
+        "/v1/saves/import",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: rawJsonAtByteLength(portable.body, size),
+        },
+      );
+      if (size <= 1_048_576) {
+        expect(result.response.status).toBe(201);
+        expect(runCount(target.app)).toBe(1);
+        expect(saveCount(target.app)).toBe(1);
+      } else {
+        expectError(result as JsonResponse<ErrorResponse>, "SCHEMA_INVALID", 413);
+        expect(runCount(target.app)).toBe(0);
+        expect(saveCount(target.app)).toBe(0);
+      }
+    }
+  });
+
+  it("portable_preserves_resumed_decision_records through two cold legacy imports and two envelope imports", async () => {
+    const original = await startServer();
+    const sourceRun = await createRun(original.client);
+    const sourceSave = await original.client.post<{ save_id: string }>(
+      "/v1/runs/" + sourceRun.runId + "/saves",
+      { label: "legacy seed" },
+      sourceRun.epoch,
+    );
+    const sourceExport = await original.client.json<SaveSnapshot>(
+      "/v1/saves/" + sourceSave.body.save_id + "/export",
+    );
+    const legacyBody = asUnmarkedSnapshot(sourceExport.body);
+
+    const firstLegacyServer = await startServer();
+    const firstLegacyImport = await firstLegacyServer.client.post<{ save_id: string }>(
+      "/v1/saves/import",
+      legacyBody,
+    );
+    expect(firstLegacyImport.response.status).toBe(201);
+    const onceImported = await firstLegacyServer.client.json<SaveSnapshot>(
+      "/v1/saves/" + firstLegacyImport.body.save_id + "/export",
+    );
+    expect(onceImported.body.versions.contract_revision).toBeUndefined();
+
+    const continuedServer = await startServer({ leaseSeconds: 60 });
+    const secondLegacyImport = await continuedServer.client.post<{ run_id: string; save_id: string }>(
+      "/v1/saves/import",
+      onceImported.body,
+    );
+    expect(secondLegacyImport.response.status).toBe(201);
+    const continuedRunId = secondLegacyImport.body.run_id;
+    const claim = await continuedServer.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + continuedRunId + "/claim",
+      {},
+    );
+    expect(claim.response.status).toBe(200);
+
+    let pending: PendingDecision | undefined;
+    for (let batch = 0; batch < 12 && pending === undefined; batch += 1) {
+      const advanced = await continuedServer.client.post<{ pending_decisions: PendingDecision[] }>(
+        "/v1/runs/" + continuedRunId + "/advance",
+        { schema_version: "cog.v1", max_ticks: 240 },
+        claim.body.run_lock_epoch,
+      );
+      expect(advanced.response.status).toBe(200);
+      pending = advanced.body.pending_decisions[0];
+    }
+    if (pending === undefined) throw new Error("Expected natural dramatic work after legacy continuation.");
+    const leased = await continuedServer.client.post<DecisionContext>(
+      "/v1/runs/" + continuedRunId + "/decisions",
+      { schema_version: "cog.v1", actor_id: pending.actor_id, kind: "character_action" },
+      claim.body.run_lock_epoch,
+    );
+    expect(leased.response.status).toBe(201);
+    const fallback = await continuedServer.client.post<CommitResult>(
+      "/v1/runs/" + continuedRunId + "/decisions/" + leased.body.decision_id + "/abandon",
+      { schema_version: "cog.v1", reason: "timeout", attempts_used: 1 },
+      claim.body.run_lock_epoch,
+    );
+    expect(fallback.response.status).toBe(200);
+    expect(fallback.body.proposal_id).toBeNull();
+
+    const afterFallback = await continuedServer.client.post(
+      "/v1/runs/" + continuedRunId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 240 },
+      claim.body.run_lock_epoch,
+    );
+    expect(afterFallback.response.status).toBe(200);
+    const resumedSave = await continuedServer.client.post<{ save_id: string }>(
+      "/v1/runs/" + continuedRunId + "/saves",
+      { label: "resumed fallback" },
+      claim.body.run_lock_epoch,
+    );
+    const portable = await continuedServer.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + resumedSave.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+    expect(portable.body.resume_start.contract_revision).toBe("1.1");
+    expect(portable.body.snapshot.versions.contract_revision).toBeUndefined();
+    expect(portable.body.prefix_snapshot.events).toEqual([]);
+    expect(portable.body.replay_segments).toHaveLength(1);
+    const sourceRecords = continuedServer.app.gameDatabase.decisionRecords(continuedRunId);
+    expect(sourceRecords).toHaveLength(1);
+    expect(sourceRecords[0]).toMatchObject({
+      outcome: "fallback",
+      abandon_reason: "timeout",
+      attempts_used: 1,
+      dispatch_kind: "none",
+      dispatch_ids: [],
+    });
+    expect(portable.body.replay_segments[0]?.decision_records).toHaveLength(1);
+
+    const firstEnvelopeTarget = await startServer();
+    const firstEnvelopeImport = await firstEnvelopeTarget.client.post<{ run_id: string; save_id: string }>(
+      "/v1/saves/import",
+      portable.body,
+    );
+    expect(firstEnvelopeImport.response.status).toBe(201);
+    expect(normalizedDecisionRecords(firstEnvelopeTarget.app.gameDatabase.decisionRecords(
+      firstEnvelopeImport.body.run_id,
+    ))).toEqual(normalizedDecisionRecords(sourceRecords));
+    const reexported = await firstEnvelopeTarget.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + firstEnvelopeImport.body.save_id + "/export?format=portable",
+    );
+    expect(reexported.response.status).toBe(200);
+    expect(reexported.body.replay_segments).toHaveLength(2);
+
+    const secondEnvelopeTarget = await startServer();
+    const secondEnvelopeImport = await secondEnvelopeTarget.client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      reexported.body,
+    );
+    expect(secondEnvelopeImport.response.status).toBe(201);
+    expect(normalizedDecisionRecords(secondEnvelopeTarget.app.gameDatabase.decisionRecords(
+      secondEnvelopeImport.body.run_id,
+    ))).toEqual(normalizedDecisionRecords(sourceRecords));
+
+    const rejectMutation = async (
+      mutate: (candidate: any) => void,
+      expectedDetail?: string,
+      expectedCode: ErrorCode = "SCHEMA_INVALID",
+    ): Promise<void> => {
+      const candidate = structuredClone(portable.body) as any;
+      mutate(candidate);
+      const target = await startServer();
+      const rejected = await target.client.post<ErrorResponse>("/v1/saves/import", candidate);
+      expectError(rejected, expectedCode, 422);
+      if (expectedDetail !== undefined) {
+        expect(rejected.body.error.restore_issues).toEqual([expect.objectContaining({
+          code: "REPLAY_EVIDENCE_MISSING",
+          detail: expect.stringContaining(expectedDetail),
+        })]);
+      }
+      expect(runCount(target.app)).toBe(0);
+      expect(saveCount(target.app)).toBe(0);
+    };
+    await rejectMutation((candidate) => {
+      candidate.snapshot.versions.contract_revision = "1.1";
+    }, undefined, "UNKNOWN_FIELD");
+    await rejectMutation((candidate) => {
+      candidate.resume_start.prefix_event_chain_head = "sha256:" + "f".repeat(64);
+    }, "resumed prefix marker mismatch");
+    await rejectMutation((candidate) => {
+      candidate.replay_segments[0].initial_state_hash = "sha256:" + "f".repeat(64);
+    }, "segment initial_state_hash mismatch");
+    await rejectMutation((candidate) => {
+      const completion = candidate.snapshot.events.find((event: CommittedEvent) =>
+        event.seq > candidate.resume_start.prefix_through_seq && event.type === "action_completed");
+      if (completion === undefined) throw new Error("Expected a post-resume completion event.");
+      delete completion.payload.payload_version;
+      let chain = EMPTY_EVENT_CHAIN_HASH;
+      for (const event of candidate.snapshot.events as CommittedEvent[]) {
+        chain = nextEventChainHash(chain, event as unknown as CanonicalJsonValue);
+      }
+      candidate.snapshot.event_chain_head = chain;
+    }, "post-resume event is not WriterEvent11");
+    await rejectMutation((candidate) => {
+      const segment = candidate.replay_segments.find((trace: { decision_records?: unknown[] }) =>
+        (trace.decision_records?.length ?? 0) > 0);
+      if (segment === undefined) throw new Error("Expected a segment decision record.");
+      segment.decision_records = [];
+    }, "decision record count mismatch");
+    await rejectMutation((candidate) => {
+      candidate.resume_start.unverified_state_versions.to += 1;
+    }, "resumed unverified_state_versions mismatch");
+  });
+
+  it("preserves lease cut points, reverse completion, and order high-water through load and portable import", async () => {
+    const source = await startServer();
+    const run = await createRun(source.client, "wld_lease_cut_points");
+    const actors = ["chr_xiaoqing", "chr_azhe"] as const;
+    const triggers = actors.map((actorId) => queueDramatic(source.app, run.runId, actorId));
+    const originalContexts: DecisionContext[] = [];
+    for (const actorId of actors) {
+      const opened = await source.client.post<DecisionContext>(
+        "/v1/runs/" + run.runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        run.epoch,
+      );
+      expect(opened.response.status).toBe(201);
+      originalContexts.push(opened.body);
+    }
+    expect(originalContexts.map((context) => context.turn_id)).toEqual([1, 2]);
+
+    const openSave = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + run.runId + "/saves",
+      { label: "two open leases" },
+      run.epoch,
+    );
+    const openPortable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + openSave.body.save_id + "/export?format=portable",
+    );
+    expect(openPortable.response.status).toBe(200);
+    expect(openPortable.body.replay_segments.flatMap((trace) => trace.steps)
+      .filter((step) => step.op === "issue")).toHaveLength(2);
+
+    const importedOpen = await startServer();
+    const openImport = await importedOpen.client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      openPortable.body,
+    );
+    expect(openImport.response.status).toBe(201);
+    const importedPending = storedState(importedOpen.app, openImport.body.run_id).pendingDecisions;
+
+    const loaded = await source.client.post(
+      "/v1/saves/" + openSave.body.save_id + "/load",
+      {},
+      run.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const loadedState = storedState(source.app, run.runId);
+    expect(Object.keys(loadedState.runtime.decisions)).toEqual([]);
+    expect(loadedState.pendingDecisions).toEqual(importedPending);
+    expect(loadedState.pendingDecisions).toEqual(expect.arrayContaining(triggers));
+    const staleLease = await submit(
+      source.client,
+      run.runId,
+      run.epoch,
+      originalContexts[0] as DecisionContext,
+      proposal(originalContexts[0] as DecisionContext, "prp_loadedold001"),
+    );
+    expectError(staleLease as unknown as JsonResponse<ErrorResponse>, "DECISION_ALREADY_RESOLVED", 409);
+
+    const importedClaim = await importedOpen.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + openImport.body.run_id + "/claim",
+      {},
+    );
+    const sourceReissued: DecisionContext[] = [];
+    const importedReissued: DecisionContext[] = [];
+    for (const actorId of actors) {
+      const sourceContext = await source.client.post<DecisionContext>(
+        "/v1/runs/" + run.runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        run.epoch,
+      );
+      const importedContext = await importedOpen.client.post<DecisionContext>(
+        "/v1/runs/" + openImport.body.run_id + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        importedClaim.body.run_lock_epoch,
+      );
+      expect(sourceContext.response.status).toBe(201);
+      expect(importedContext.response.status).toBe(201);
+      sourceReissued.push(sourceContext.body);
+      importedReissued.push(importedContext.body);
+    }
+    expect(sourceReissued.map((context) => [context.actor_id, context.trigger, context.turn_id]))
+      .toEqual(importedReissued.map((context) => [context.actor_id, context.trigger, context.turn_id]));
+    expect(sourceReissued.map((context) => context.turn_id)).toEqual([3, 4]);
+
+    const later = sourceReissued[1] as DecisionContext;
+    const earlier = sourceReissued[0] as DecisionContext;
+    expect((await submit(source.client, run.runId, run.epoch, later, proposal(later, "prp_reverse00002")))
+      .response.status).toBe(200);
+    expect((await submit(source.client, run.runId, run.epoch, earlier, proposal(earlier, "prp_reverse00001")))
+      .response.status).toBe(200);
+    const records = source.app.gameDatabase.decisionRecords(run.runId);
+    expect(records.map((record) => record.order)).toEqual([3, 4]);
+    expect(records[0]?.result.state_version).toBeGreaterThan(records[1]?.result.state_version ?? 0);
+
+    const resolvedSave = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + run.runId + "/saves",
+      { label: "reverse completion" },
+      run.epoch,
+    );
+    const resolvedPortable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + resolvedSave.body.save_id + "/export?format=portable",
+    );
+    const resolvedTarget = await startServer();
+    const resolvedImport = await resolvedTarget.client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      resolvedPortable.body,
+    );
+    expect(resolvedImport.response.status).toBe(201);
+    expect(normalizedDecisionRecords(resolvedTarget.app.gameDatabase.decisionRecords(
+      resolvedImport.body.run_id,
+    ))).toEqual(normalizedDecisionRecords(records));
+    expect(resolvedTarget.app.gameDatabase.nextDecisionOrder(resolvedImport.body.run_id)).toBe(5);
+  });
+
+  it("keeps the section-4 four-way world result equivalent through HTTP save and load", async () => {
+    const fixture = await startServer();
+    const runs: Array<{ runId: string; epoch: number }> = [];
+    for (let index = 0; index < 4; index += 1) {
+      const body = createBody("wld_four_way_equivalence");
+      const world = body["world_config"] as WorldConfig;
+      body["world_config"] = { ...world, event_deck: [] };
+      const created = await fixture.client.post<{ run_id: string }>("/v1/runs", body);
+      expect(created.response.status).toBe(201);
+      const claimed = await fixture.client.post<{ run_lock_epoch: number }>(
+        "/v1/runs/" + created.body.run_id + "/claim",
+        {},
+      );
+      runs.push({ runId: created.body.run_id, epoch: claimed.body.run_lock_epoch });
+    }
+    const advanceBy = async (run: { runId: string; epoch: number }, ticks: number): Promise<void> => {
+      const result = await fixture.client.post(
+        "/v1/runs/" + run.runId + "/advance",
+        { schema_version: "cog.v1", max_ticks: ticks },
+        run.epoch,
+      );
+      expect(result.response.status).toBe(200);
+    };
+
+    await advanceBy(runs[0] as { runId: string; epoch: number }, 240);
+    for (let tick = 0; tick < 240; tick += 1) {
+      await advanceBy(runs[1] as { runId: string; epoch: number }, 1);
+    }
+    for (const ticks of [37, 5, 80, 1, 117]) {
+      await advanceBy(runs[2] as { runId: string; epoch: number }, ticks);
+    }
+    await advanceBy(runs[3] as { runId: string; epoch: number }, 100);
+    const midpoint = await fixture.client.post<{ save_id: string }>(
+      "/v1/runs/" + runs[3]?.runId + "/saves",
+      { label: "four-way midpoint" },
+      runs[3]?.epoch,
+    );
+    expect(midpoint.response.status).toBe(201);
+    expect((await fixture.client.post(
+      "/v1/saves/" + midpoint.body.save_id + "/load",
+      {},
+      runs[3]?.epoch,
+    )).response.status).toBe(200);
+    await advanceBy(runs[3] as { runId: string; epoch: number }, 140);
+
+    const states = runs.map((run) => storedState(fixture.app, run.runId));
+    const comparableWorld = (state: EngineState): unknown => {
+      const { run_id: _runId, state_hash: _stateHash, state_version: _stateVersion, ...world } = state.world;
+      return world;
+    };
+    const comparableEvents = (state: EngineState): unknown => state.events.map((event) => {
+      const { run_id: _runId, state_version: _stateVersion, ...rest } = event;
+      return rest;
+    });
+    for (const state of states.slice(1)) {
+      expect(comparableWorld(state)).toEqual(comparableWorld(states[0] as EngineState));
+      expect(comparableEvents(state)).toEqual(comparableEvents(states[0] as EngineState));
+      expect(state.pendingDecisions).toEqual((states[0] as EngineState).pendingDecisions);
+      expect(state.runtime.inFlight).toEqual((states[0] as EngineState).runtime.inFlight);
+      expect(state.runtime.items).toEqual((states[0] as EngineState).runtime.items);
+      expect(state.runtime.entertainmentTolerance)
+        .toEqual((states[0] as EngineState).runtime.entertainmentTolerance);
+    }
+
+    const expectedTraceShapes = [
+      [240],
+      Array.from({ length: 240 }, () => 1),
+      [37, 5, 80, 1, 117],
+      [100, 140],
+    ];
+    for (let index = 0; index < runs.length; index += 1) {
+      const run = runs[index] as { runId: string; epoch: number };
+      const saved = await fixture.client.post<{ save_id: string }>(
+        "/v1/runs/" + run.runId + "/saves",
+        { label: "four-way final " + index },
+        run.epoch,
+      );
+      const exported = await fixture.client.json<SaveSnapshot>(
+        "/v1/saves/" + saved.body.save_id + "/export",
+      );
+      expect(exported.body.versions.contract_revision).toBe("1.1");
+      expect(exported.body.replay_trace?.steps.map((step) =>
+        step.op === "advance" ? step.ticks : null)).toEqual(expectedTraceShapes[index]);
+      expect(exported.body.replay_trace?.checks).toHaveLength((expectedTraceShapes[index]?.length ?? 0) + 1);
+    }
+  });
+
+  it("preserves commit-then-flicker pending and dispatch order across live, load, and fresh import", async () => {
+    const source = await startServer();
+    const created = await source.client.post<{ run_id: string }>(
+      "/v1/runs",
+      createBody("wld_commit_then_flicker"),
+    );
+    const claimed = await source.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    const initial = storedState(source.app, created.body.run_id);
+    const committedEvent: CommittedEvent = {
+      event_id: "evt_" + String(initial.world.last_event_seq + 1).padStart(6, "0"),
+      run_id: created.body.run_id,
+      seq: initial.world.last_event_seq + 1,
+      state_version: initial.world.state_version + 1,
+      tick: initial.world.sim_tick,
+      type: "environment_event",
+      actor_id: null,
+      payload: { kind: "commit_marker" },
+      source: "director",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: [],
+      log_text: "前一批狀態已提交。",
+    };
+    const committed = withStateHash({
+      ...initial,
+      world: {
+        ...initial.world,
+        state_version: committedEvent.state_version,
+        last_event_seq: committedEvent.seq,
+      },
+      events: [...initial.events, committedEvent],
+      eventChainHead: nextEventChainHash(
+        initial.eventChainHead,
+        committedEvent as unknown as CanonicalJsonValue,
+      ),
+    });
+    source.app.gameDatabase.commitState(
+      created.body.run_id,
+      committed,
+      initial.events.length,
+      initial.memories.length,
+    );
+
+    const seq = committedEvent.seq + 1;
+    const flicker: CommittedEvent = {
+      event_id: "evt_" + String(seq).padStart(6, "0"),
+      run_id: created.body.run_id,
+      seq,
+      state_version: committed.world.state_version + 1,
+      tick: committed.world.sim_tick,
+      type: "environment_event",
+      actor_id: null,
+      payload: { kind: "env_power_flicker", template_id: "env_power_flicker" },
+      source: "director",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: ["chr_xiaoqing"],
+      log_text: "燈光忽然閃爍。",
+    };
+    const perception: PendingDecision = {
+      actor_id: "chr_xiaoqing",
+      reason: "perceived_event",
+      source_event_id: flicker.event_id,
+      not_before_tick: flicker.tick,
+    };
+    const withFlicker: EngineState = {
+      ...committed,
+      world: {
+        ...committed.world,
+        state_version: flicker.state_version,
+        last_event_seq: flicker.seq,
+      },
+      events: [...committed.events, flicker],
+      eventChainHead: nextEventChainHash(
+        committed.eventChainHead,
+        flicker as unknown as CanonicalJsonValue,
+      ),
+      pendingDecisions: [...committed.pendingDecisions, perception],
+    };
+    const reset = withStateHash(enqueuePendingDecision(withFlicker, perception));
+    source.app.gameDatabase.commitState(
+      created.body.run_id,
+      reset,
+      committed.events.length,
+      committed.memories.length,
+    );
+    const flickerLease = await source.client.post<DecisionContext>(
+      "/v1/runs/" + created.body.run_id + "/decisions",
+      { schema_version: "cog.v1", actor_id: perception.actor_id, kind: "character_action" },
+      claimed.body.run_lock_epoch,
+    );
+    expect(flickerLease.response.status).toBe(201);
+    expect(flickerLease.body.trigger).toEqual({
+      reason: perception.reason,
+      source_event_id: perception.source_event_id,
+    });
+    const livePending = [perception];
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + created.body.run_id + "/saves",
+      { label: "commit then flicker" },
+      claimed.body.run_lock_epoch,
+    );
+    const portable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+    expect((await source.client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    )).response.status).toBe(200);
+    expect(storedState(source.app, created.body.run_id).pendingDecisions).toEqual(livePending);
+
+    const target = await startServer();
+    const imported = await target.client.post<{ run_id: string }>("/v1/saves/import", portable.body);
+    expect(imported.response.status).toBe(201);
+    expect(storedState(target.app, imported.body.run_id).pendingDecisions).toEqual(livePending);
+    const targetClaim = await target.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    const sourceSequence: Array<[string, DecisionContext["trigger"], number]> = [];
+    const targetSequence: Array<[string, DecisionContext["trigger"], number]> = [];
+    for (const pending of livePending) {
+      const sourceLease = await source.client.post<DecisionContext>(
+        "/v1/runs/" + created.body.run_id + "/decisions",
+        { schema_version: "cog.v1", actor_id: pending.actor_id, kind: "character_action" },
+        claimed.body.run_lock_epoch,
+      );
+      const targetLease = await target.client.post<DecisionContext>(
+        "/v1/runs/" + imported.body.run_id + "/decisions",
+        { schema_version: "cog.v1", actor_id: pending.actor_id, kind: "character_action" },
+        targetClaim.body.run_lock_epoch,
+      );
+      expect(sourceLease.response.status).toBe(201);
+      expect(targetLease.response.status).toBe(201);
+      sourceSequence.push([sourceLease.body.actor_id, sourceLease.body.trigger, sourceLease.body.turn_id]);
+      targetSequence.push([targetLease.body.actor_id, targetLease.body.trigger, targetLease.body.turn_id]);
+    }
+    expect(targetSequence).toEqual(sourceSequence);
   });
 });

@@ -158,6 +158,14 @@ export {
   withStateHash,
 } from "./state.js";
 export { computePendingDecisions } from "./triggers.js";
+export {
+  appendReplayDecisionRecord,
+  appendReplayStep,
+  createReplayTrace,
+  replayOpenLeases,
+  replayOrderHighWater,
+  type ReplayOpenLease,
+} from "./replay.js";
 export type {
   AdvanceOptions,
   AdvanceResult,

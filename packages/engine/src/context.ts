@@ -32,31 +32,38 @@ export interface DecisionContextOptions {
   readonly leaseExpiresAt: string;
   readonly trigger?: PendingDecision;
   readonly maxModelCalls?: number;
+  readonly semanticAttemptLimit?: number;
+  readonly issueProfile?: "legacy" | "dramatic";
 }
 
-function requiredDramaticTrigger(
+function requiredTrigger(
   state: EngineState,
   options: DecisionContextOptions,
 ): PendingDecision {
   const trigger = options.trigger;
   if (trigger === undefined ||
       trigger.actor_id !== options.actorId ||
-      trigger.source_event_id === null ||
-      !isDramaticPendingDecision(trigger)) {
-    throw new Error("A dramatic decision trigger with a source event is required.");
+      (options.issueProfile !== "legacy" &&
+        (trigger.source_event_id === null || !isDramaticPendingDecision(trigger)))) {
+    if (options.issueProfile !== "legacy") {
+      throw new Error("A dramatic decision trigger is required.");
+    }
+    throw new Error("The decision trigger is invalid for its issue profile.");
   }
-  const sourceEvent = state.events.find((event) =>
-    event.event_id === trigger.source_event_id &&
-    event.run_id === state.world.run_id);
-  if (sourceEvent === undefined) {
-    throw new Error("The decision trigger source event is not committed in this run.");
+  if (options.issueProfile !== "legacy") {
+    const sourceEvent = state.events.find((event) =>
+      event.event_id === trigger.source_event_id &&
+      event.run_id === state.world.run_id);
+    if (sourceEvent === undefined) {
+      throw new Error("The decision trigger source event is not committed in this run.");
+    }
   }
   const isPending = state.pendingDecisions.some((pending) =>
     pending.actor_id === trigger.actor_id &&
     pending.reason === trigger.reason &&
     pending.source_event_id === trigger.source_event_id &&
     pending.not_before_tick === trigger.not_before_tick);
-  if (!isPending) {
+  if (options.issueProfile !== "legacy" && !isPending) {
     throw new Error("The dramatic decision trigger does not match pending work.");
   }
   if (!planCompletePendingAllowed(state, trigger)) {
@@ -235,7 +242,7 @@ export function buildDecisionContext(
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
   }
-  const trigger = requiredDramaticTrigger(state, options);
+  const trigger = requiredTrigger(state, options);
   if (trigger.not_before_tick > state.world.sim_tick) {
     throw new Error("Decision trigger is not due.");
   }
@@ -293,6 +300,9 @@ export function buildDecisionContext(
     sim_tick: state.world.sim_tick,
     lease_expires_at: options.leaseExpiresAt,
     max_model_calls: options.maxModelCalls ?? 3,
+    ...(options.semanticAttemptLimit === undefined
+      ? {}
+      : { semantic_attempt_limit: options.semanticAttemptLimit }),
     trigger: { reason: trigger.reason, source_event_id: trigger.source_event_id },
     prompt_template_version: "pt_char_action.1",
     persona: {
@@ -398,7 +408,7 @@ export function issueDecision(
   if (!canActorDecideNow(state, options.actorId)) {
     throw new Error("Decision actor cannot decide now.");
   }
-  const trigger = requiredDramaticTrigger(state, options);
+  const trigger = requiredTrigger(state, options);
   const context = buildDecisionContext(state, options);
   const actor = characterById(state, context.actor_id);
   const conversation = actor?.conversation_id === null || actor === undefined

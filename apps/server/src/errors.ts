@@ -12,7 +12,7 @@ export type ErrorDetails = Partial<Pick<
 >>;
 
 interface ErrorPolicy {
-  readonly status: 400 | 404 | 409 | 410 | 422 | 423 | 429 | 500;
+  readonly status: 400 | 404 | 409 | 410 | 413 | 422 | 423 | 429 | 500;
   readonly retryable: boolean;
   readonly hint: ErrorResponse["error"]["retry_hint"]["kind"];
   readonly message: string;
@@ -48,6 +48,7 @@ export class AppError extends Error {
   readonly retryAfterMs: number | undefined;
   readonly retryable: boolean | undefined;
   readonly hint: ErrorPolicy["hint"] | undefined;
+  readonly statusOverride: ErrorPolicy["status"] | undefined;
 
   constructor(
     code: ErrorCode,
@@ -58,6 +59,7 @@ export class AppError extends Error {
       readonly retryAfterMs?: number;
       readonly retryable?: boolean;
       readonly hint?: ErrorPolicy["hint"];
+      readonly status?: ErrorPolicy["status"];
     } = {},
   ) {
     super(POLICIES[code].message);
@@ -68,6 +70,7 @@ export class AppError extends Error {
     this.retryAfterMs = options.retryAfterMs;
     this.retryable = options.retryable;
     this.hint = options.hint;
+    this.statusOverride = options.status;
   }
 }
 
@@ -100,7 +103,7 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
     request_id: requestId,
     error: {
       code: error.code,
-      http_status: policy.status,
+      http_status: error.statusOverride ?? policy.status,
       message: policy.message,
       retryable: error.retryable ?? policy.retryable,
       retry_hint: {
@@ -115,5 +118,5 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
 }
 
 export function statusFor(error: AppError): number {
-  return POLICIES[error.code].status;
+  return error.statusOverride ?? POLICIES[error.code].status;
 }
