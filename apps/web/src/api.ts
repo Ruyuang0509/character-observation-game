@@ -26,9 +26,10 @@ import type {
   WorldState,
 } from "@cog/contracts";
 import { validatorFor, type ContractDefinitionName } from "@cog/contracts";
-import type {
-  AnthropicPermitRequest,
-  AnthropicSettlementReport,
+import {
+  ANTHROPIC_REPAIR_BOUND_VERSION,
+  type AnthropicPermitRequest,
+  type AnthropicSettlementReport,
 } from "@cog/provider-anthropic";
 
 import {
@@ -365,7 +366,10 @@ export class ApiClient implements SchedulerBackend {
       `/v1/runs/${this.runId}/budget/requests/${encodeURIComponent(request.request_id)}`,
       {
         method: "PUT",
-        headers: this.headers(),
+        headers: {
+          ...this.headers(),
+          "X-COG-Paid-Dispatch": ANTHROPIC_REPAIR_BOUND_VERSION,
+        },
         body: envelope.bodyBytes,
       },
     ));

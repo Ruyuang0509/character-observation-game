@@ -51,6 +51,7 @@ import { MockProvider, type MockMode } from "./mock-provider.js";
 import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
+import { BudgetStopPanel } from "./budget-stop-panel.js";
 import { ApartmentScene } from "./scene.js";
 import {
   formatCommittedEventText,
@@ -1411,19 +1412,12 @@ export function App(): React.JSX.Element {
             </dl>
 
             {schedulerStop !== null && (
-              <div className="scheduler-stop" role="alert">
-                <p><strong>{schedulerStop.kind === "stopped" ? "已停止" : "已暫停"}</strong>：{schedulerStop.message}</p>
-                <button
-                  type="button"
-                  onClick={() => { void clearSchedulerStop(); }}
-                  disabled={!stopCanBeCleared}
-                >解除停止</button>
-                {!stopCanBeCleared && (
-                  <p>{schedulerStop.reason === "auth"
-                    ? "請先更正金鑰。"
-                    : "請先提高已用完的預算上限。"}</p>
-                )}
-              </div>
+              <BudgetStopPanel
+                stop={schedulerStop}
+                canClear={stopCanBeCleared}
+                awaitingReconciliation={budgetView.authoritative && budgetView.awaitingResume}
+                onClear={() => { void clearSchedulerStop(); }}
+              />
             )}
 
             <p className="settings-note">建議建立本遊戲專用、有花費上限的金鑰。</p>

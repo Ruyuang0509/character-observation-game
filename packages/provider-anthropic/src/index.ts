@@ -14,12 +14,16 @@ export {
 } from "./request.ts";
 export {
   ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+  ANTHROPIC_REPAIR_BOUND_VERSION,
+  ANTHROPIC_REPAIR_BYTE_CAP,
   computeAnthropicInputTokenUpperBound,
+  computeAnthropicRepairPermitBounds,
   computeAnthropicRequestBounds,
   freezeAnthropicRequest,
   PROVIDER_INPUT_TOKEN_OVERHEAD,
   type AnthropicRequestBoundInput,
   type AnthropicRequestBounds,
+  type AnthropicRepairPermitBoundInput,
   type FrozenAnthropicRequest,
 } from "./permit.ts";
 export {

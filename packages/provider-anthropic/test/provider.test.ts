@@ -9,6 +9,7 @@ import {
   AnthropicFetchClient,
   AnthropicProvider,
   ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+  ANTHROPIC_REPAIR_BYTE_CAP,
   DEFAULT_KEY_TIMEOUT_MS,
   DEFAULT_ROUTINE_TIMEOUT_MS,
   MemoryFixtureStore,
@@ -17,6 +18,7 @@ import {
   UsageMeter,
   buildAnthropicRequest,
   computeAnthropicInputTokenUpperBound,
+  computeAnthropicRepairPermitBounds,
   computeAnthropicRequestBounds,
   estimateCost,
   freezeAnthropicRequest,
@@ -354,8 +356,8 @@ describe("paid dispatch permits and settlement", () => {
     { label: "normal", requestOptions: {} },
     { label: "critical thinking", requestOptions: { importance: "key" } },
     {
-      label: "long format repair",
-      repair: { kind: "format", details: [`INVALID_OUTPUT:${"x".repeat(16_000)}`] },
+      label: "bounded format repair",
+      repair: { kind: "format", details: ["INVALID_OUTPUT"] },
       requestOptions: {},
     },
   ];
@@ -390,15 +392,31 @@ describe("paid dispatch permits and settlement", () => {
       const sentBody = fetchMock.mock.calls[0]![1]!.body;
       expect(sentBody).toBe(expectedFrozen.body);
       const permitRequest = acquireCallPermit.mock.calls[0]?.[0] as AnthropicPermitRequest;
+      const verifiedBase = repair === undefined
+        ? undefined
+        : await freezeAnthropicRequest(buildAnthropicRequest(context, undefined, requestOptions));
+      const unpricedInputBound = verifiedBase === undefined
+        ? computeAnthropicInputTokenUpperBound(expectedFrozen.body_byte_length)
+        : computeAnthropicRepairPermitBounds({
+            verified_base_body_byte_length: verifiedBase.body_byte_length,
+            max_output_tokens: expectedRequest.max_tokens,
+            rates: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          }).input_tokens_upper_bound;
       const rates = priceForBound(
         expectedRequest.model,
-        computeAnthropicInputTokenUpperBound(expectedFrozen.body_byte_length),
+        unpricedInputBound,
       );
-      const bounds = computeAnthropicRequestBounds({
-        body_byte_length: expectedFrozen.body_byte_length,
-        max_output_tokens: expectedRequest.max_tokens,
-        rates,
-      });
+      const bounds = verifiedBase === undefined
+        ? computeAnthropicRequestBounds({
+            body_byte_length: expectedFrozen.body_byte_length,
+            max_output_tokens: expectedRequest.max_tokens,
+            rates,
+          })
+        : computeAnthropicRepairPermitBounds({
+            verified_base_body_byte_length: verifiedBase.body_byte_length,
+            max_output_tokens: expectedRequest.max_tokens,
+            rates,
+          });
       expect(permitRequest).toMatchObject({
         decision_id: context.decision_id,
         template_id: context.prompt_template_version,
@@ -432,6 +450,94 @@ describe("paid dispatch permits and settlement", () => {
       });
     },
   );
+
+  it.each([1_023, ANTHROPIC_REPAIR_BYTE_CAP])(
+    "reserves the fixed repair cap and sends once at a %i-byte real increment",
+    async (increment) => {
+      const context = await exampleContext();
+      const base = await freezeAnthropicRequest(buildAnthropicRequest(context));
+      const emptyRepair: RepairInstruction = { kind: "rules", details: [""] };
+      const emptyFrozen = await freezeAnthropicRequest(buildAnthropicRequest(context, emptyRepair));
+      const fixedIncrement = emptyFrozen.body_byte_length - base.body_byte_length;
+      const repair: RepairInstruction = {
+        kind: "rules",
+        details: ["x".repeat(increment - fixedIncrement)],
+      };
+      const repaired = await freezeAnthropicRequest(buildAnthropicRequest(context, repair));
+      expect(repaired.body_byte_length - base.body_byte_length).toBe(increment);
+
+      const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+        response({ id: `msg_repair_boundary_${increment}`, ...message() }));
+      const provider = new AnthropicProvider({
+        client: new AnthropicFetchClient({
+          apiKey: CANARY_KEY,
+          fetch: fetchMock as typeof fetch,
+        }),
+        timeoutMs: 100,
+      });
+      const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+        grantedPermit(request));
+      const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+
+      await expect(provider.request(context, repair, {
+        acquireCallPermit,
+        permitIdentity: ({ attempt }) => permitIdentity(attempt),
+        settleCallPermit,
+      })).resolves.toMatchObject({ kind: "success" });
+
+      expect(acquireCallPermit).toHaveBeenCalledOnce();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(settleCallPermit).toHaveBeenCalledOnce();
+      const permit = acquireCallPermit.mock.calls[0]?.[0] as AnthropicPermitRequest;
+      expect(permit.input_tokens_upper_bound).toBe(
+        base.body_byte_length + ANTHROPIC_REPAIR_BYTE_CAP + ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+      );
+      expect(permit.body_digest).toBe(repaired.body_digest);
+      expect(settleCallPermit.mock.calls[0]?.[0]).toMatchObject({
+        body_digest: repaired.body_digest,
+        settlement: {
+          receipt: { body_digest: repaired.body_digest },
+        },
+      });
+    },
+  );
+
+  it("stops a 1,025-byte repair before either permit or provider POST", async () => {
+    const context = await exampleContext();
+    const base = await freezeAnthropicRequest(buildAnthropicRequest(context));
+    const emptyRepair: RepairInstruction = { kind: "rules", details: [""] };
+    const emptyFrozen = await freezeAnthropicRequest(buildAnthropicRequest(context, emptyRepair));
+    const fixedIncrement = emptyFrozen.body_byte_length - base.body_byte_length;
+    const repair: RepairInstruction = {
+      kind: "rules",
+      details: ["x".repeat(1_025 - fixedIncrement)],
+    };
+    const repaired = await freezeAnthropicRequest(buildAnthropicRequest(context, repair));
+    expect(repaired.body_byte_length - base.body_byte_length).toBe(1_025);
+
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      response({ id: "must_not_send", ...message() }));
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) =>
+      grantedPermit(request));
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+
+    await expect(provider.request(context, repair, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit: async () => undefined,
+    })).resolves.toMatchObject({
+      kind: "bad_output",
+      permitRefusal: { kind: "permit_refusal", reason: "repair_too_large" },
+    });
+    expect(acquireCallPermit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it("uses the most expensive reachable tier when the input bound crosses a threshold", async () => {
     const context = await exampleContext();
@@ -621,6 +727,78 @@ describe("paid dispatch permits and settlement", () => {
       request_id: "req_provider_2",
       settlement: { status: "settled", receipt: { outcome: "complete" } },
     });
+  });
+
+  it("reuses the parent digest and bounds for a provider retry after truncation", async () => {
+    const context = await exampleContext();
+    let responseIndex = 0;
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => {
+      const index = responseIndex++;
+      if (index === 0) {
+        return response({ id: "msg_retry_truncated", ...message("max_tokens", "{") });
+      }
+      if (index === 1) {
+        return response(
+          { error: { type: "rate_limit_error", message: "slow down" } },
+          429,
+          { "request-id": "msg_retry_limited", "retry-after": "0" },
+        );
+      }
+      return response({ id: "msg_retry_complete", ...message() });
+    });
+    const provider = new AnthropicProvider({
+      client: new AnthropicFetchClient({
+        apiKey: CANARY_KEY,
+        fetch: fetchMock as typeof fetch,
+      }),
+      timeoutMs: 100,
+    });
+    const requests: AnthropicPermitRequest[] = [];
+    const acquireCallPermit = vi.fn(async (request: AnthropicPermitRequest) => {
+      requests.push(request);
+      return grantedPermit(request);
+    });
+    const settleCallPermit = vi.fn(async (_report: AnthropicSettlementReport) => undefined);
+
+    await expect(provider.request(context, undefined, {
+      acquireCallPermit,
+      permitIdentity: ({ attempt }) => permitIdentity(attempt),
+      settleCallPermit,
+    })).resolves.toMatchObject({
+      kind: "provider_error",
+      category: "rate_limited",
+      providerRequestId: "msg_retry_limited",
+    });
+    const truncationParent = requests[1];
+    if (truncationParent === undefined) throw new Error("Missing truncation parent permit.");
+
+    await expect(provider.request(context, undefined, {
+      requestVariant: "provider_retry",
+      retryOfRequestId: truncationParent.request_id,
+      requestChain: { truncationAlreadyUsed: true },
+      acquireCallPermit,
+      permitIdentity: () => ({
+        request_id: "req_provider_3",
+        cause_id: TEST_CAUSE_ID,
+        semantic_attempt: 1,
+        transport_order: 3,
+      }),
+      settleCallPermit,
+    })).resolves.toMatchObject({ kind: "success" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(fetchMock.mock.calls[1]?.[1]?.body);
+    const retry = requests[2];
+    expect(retry).toMatchObject({
+      request_variant: "provider_retry",
+      retry_of_request_id: truncationParent.request_id,
+      body_digest: truncationParent.body_digest,
+      input_tokens_upper_bound: truncationParent.input_tokens_upper_bound,
+      total_tokens_upper_bound: truncationParent.total_tokens_upper_bound,
+      cost_upper_bound_nanos: truncationParent.cost_upper_bound_nanos,
+      max_tokens: 800,
+    });
+    expect(settleCallPermit).toHaveBeenCalledTimes(3);
   });
 
   interface RefusalCase {
@@ -1053,12 +1231,23 @@ describe("paid dispatch permits and settlement", () => {
         requestChain,
       };
 
-    await expect(provider.request(
+    const result = await provider.request(
       await exampleContext(),
       undefined,
       options,
-    )).resolves.toMatchObject({ kind: "bad_output" });
+    );
 
+    if (modern && requestVariant === "provider_retry") {
+      expect(result).toMatchObject({
+        kind: "bad_output",
+        permitRefusal: { kind: "permit_refusal", reason: "invalid_identity" },
+      });
+      expect(fake.create).not.toHaveBeenCalled();
+      expect(modernPermit).not.toHaveBeenCalled();
+      return;
+    }
+
+    expect(result).toMatchObject({ kind: "bad_output" });
     expect(fake.create).toHaveBeenCalledOnce();
     expect(modern ? modernPermit : legacyPermit).toHaveBeenCalledOnce();
     expect(fake.create.mock.calls[0]?.[0]).toMatchObject({ max_tokens: 400 });

@@ -170,6 +170,7 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
     expect(init.headers).toEqual({
       "content-type": "application/json",
       "X-Run-Lock-Epoch": "7",
+      "X-COG-Paid-Dispatch": "anthropic-repair-cap.v1",
     });
     expect(validatorFor("BudgetPermitRequest")(JSON.parse(init.body as string))).toBe(true);
     expect(JSON.parse(init.body as string)).not.toHaveProperty("cost_upper_bound_usd");

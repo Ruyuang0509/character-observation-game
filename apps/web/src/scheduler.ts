@@ -99,6 +99,8 @@ type PaidPermitFailureKind =
   | "pending"
   | "insufficient_balance"
   | "exhausted"
+  | "repair_too_large"
+  | "version_mismatch"
   | "unavailable";
 
 interface PaidPermitFailure {
@@ -143,6 +145,9 @@ function classifyPaidPermitFailure(error: unknown): PaidPermitFailure {
   }
   if (body.budget_failure?.reason === "exhausted" || body.code === "RUN_BUDGET_EXHAUSTED") {
     return { kind: "exhausted", retryAfterMs, blockedBy, error };
+  }
+  if (body.code === "VERSION_UNSUPPORTED") {
+    return { kind: "version_mismatch", retryAfterMs, blockedBy, error };
   }
   const householdCap = body.code === "RATE_LIMITED" && body.violations.some((violation) =>
     violation.path.includes("rate_cap")
@@ -677,6 +682,22 @@ export class SimulationScheduler {
       if (dispatch === null) return null;
       const permitFailure = dispatch.permitFailure;
       if (permitFailure !== undefined) {
+        if (permitFailure.kind === "repair_too_large") {
+          this.setProviderStop(
+            "stopped",
+            "paid_dispatch",
+            "修復內容超過上限，已停止送出。",
+          );
+          return null;
+        }
+        if (permitFailure.kind === "version_mismatch") {
+          this.setProviderStop(
+            "stopped",
+            "paid_dispatch",
+            "付費送件版本已更新，請重新載入頁面。",
+          );
+          return null;
+        }
         if (permitFailure.kind === "household_cap") {
           await this.delay(Math.max(0, permitFailure.retryAfterMs ?? 5000));
           continue;
@@ -970,7 +991,9 @@ export class SimulationScheduler {
       && result.kind === "bad_output"
       && result.permitRefusal !== undefined) {
       permitFailure = {
-        kind: "unavailable",
+        kind: result.permitRefusal.reason === "repair_too_large"
+          ? "repair_too_large"
+          : "unavailable",
         retryAfterMs: null,
         blockedBy: [],
         error: result.permitRefusal,

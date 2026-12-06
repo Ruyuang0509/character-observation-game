@@ -628,6 +628,7 @@ class ContractBudgetBackend implements SchedulerBackend {
 type PaidProviderMode =
   | "normal"
   | "repair"
+  | "repair_too_large"
   | "missing_provider_id"
   | "provider_retry"
   | "provider_retry_exhausted"
@@ -665,6 +666,13 @@ class PaidTestProvider implements ProposalProvider {
       || options.acquireCallPermit === undefined
       || options.settleCallPermit === undefined) {
       throw new Error("modern paid callbacks are required");
+    }
+    if (this.mode === "repair_too_large" && this.requestInvocations === 2) {
+      return {
+        kind: "bad_output",
+        latencyMs: 0,
+        permitRefusal: { kind: "permit_refusal", reason: "repair_too_large" },
+      };
     }
     const reports: AnthropicSettlementReport[] = [];
     const attempts = this.mode === "truncation" ? 2 : 1;
@@ -739,7 +747,8 @@ class PaidTestProvider implements ProposalProvider {
         if (deliveredAgain === false) reports.push(report);
       }
     }
-    if (this.mode === "repair" && this.requestInvocations === 1) {
+    if ((this.mode === "repair" || this.mode === "repair_too_large")
+        && this.requestInvocations === 1) {
       return { kind: "success", output: { malformed: true }, latencyMs: 1 };
     }
     if ((this.mode === "provider_retry" && this.requestInvocations === 1)
@@ -986,6 +995,23 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     expect(backend.permitRequests[1]?.request_id)
       .not.toBe(backend.permitRequests[0]?.request_id);
     expect(backend.proposals).toHaveLength(1);
+    scheduler.stop();
+  });
+
+  it("stops visibly before a permit or provider POST when a repair exceeds the cap", async () => {
+    const backend = new ContractBudgetBackend();
+    const provider = new PaidTestProvider("repair_too_large");
+    const scheduler = schedulerFor(backend, provider, paidStore());
+
+    await runDecision(scheduler, 1);
+
+    expect(provider.providerPosts).toBe(1);
+    expect(backend.permitRequests).toHaveLength(1);
+    expect(scheduler.stopState).toMatchObject({
+      kind: "stopped",
+      reason: "paid_dispatch",
+      message: "修復內容超過上限，已停止送出。",
+    });
     scheduler.stop();
   });
 

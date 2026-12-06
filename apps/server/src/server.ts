@@ -124,7 +124,22 @@ import { AppError, errorResponse, statusFor } from "./errors.js";
 
 interface ProviderAnthropicBudgetModule {
   readonly ANTHROPIC_FRAMING_TOKEN_ALLOWANCE: number;
+  readonly ANTHROPIC_REPAIR_BOUND_VERSION: string;
   readonly PriceTableError: typeof Error;
+  readonly computeAnthropicRepairPermitBounds: (input: {
+    readonly verified_base_body_byte_length: number;
+    readonly max_output_tokens: number;
+    readonly rates: {
+      readonly input: number;
+      readonly output: number;
+      readonly cacheRead: number;
+      readonly cacheWrite: number;
+    };
+  }) => {
+    readonly input_tokens_upper_bound: number;
+    readonly total_tokens_upper_bound: number;
+    readonly cost_upper_bound_nanos: number;
+  };
   readonly computeAnthropicRequestBounds: (input: {
     readonly body_byte_length: number;
     readonly max_output_tokens: number;
@@ -177,8 +192,10 @@ interface ProviderAnthropicBudgetModule {
 const providerBudgetModuleSpecifier: string = "@cog/provider-anthropic";
 const {
   ANTHROPIC_FRAMING_TOKEN_ALLOWANCE,
+  ANTHROPIC_REPAIR_BOUND_VERSION,
   PriceTableError,
   buildAnthropicRequest,
+  computeAnthropicRepairPermitBounds,
   computeAnthropicRequestBounds,
   freezeAnthropicRequest,
   priceForBound,
@@ -235,7 +252,7 @@ const SERVER_MODEL = "claude-haiku-5-5";
 const ROUTINE_MAX_OUTPUT_TOKENS = 400;
 const KEY_MAX_OUTPUT_TOKENS = 1_500;
 const PROVIDER_PROMPT_OVERHEAD_BYTES = ANTHROPIC_FRAMING_TOKEN_ALLOWANCE;
-const DISPATCH_BOUND_VERSION = "anthropic-frozen-byte-bound.v1";
+const DISPATCH_BOUND_VERSION = ANTHROPIC_REPAIR_BOUND_VERSION;
 const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. " +
   "Return only one complete JSON object matching the response format, keeping every text field short.";
@@ -508,54 +525,15 @@ interface AuthoritativeBudgetRequest {
   readonly dispatch: PaidDispatch | null;
 }
 
-class VerifiedDispatchBoundMismatch extends Error {
-  readonly expectedInputTokensUpperBound: number;
-  readonly submittedInputTokensUpperBound: number;
-
-  constructor(expectedInputTokensUpperBound: number, submittedInputTokensUpperBound: number) {
-    super("The submitted dispatch bound differs from the server-rebuilt frozen body.");
-    this.name = "VerifiedDispatchBoundMismatch";
-    this.expectedInputTokensUpperBound = expectedInputTokensUpperBound;
-    this.submittedInputTokensUpperBound = submittedInputTokensUpperBound;
-  }
-}
-
-function semanticRepairInstruction(
-  parent: BudgetReservationRecord | undefined,
-  recorded?: SemanticRepairInstruction,
-): SemanticRepairInstruction | undefined {
-  // These values are copied from b72f972's scheduler. Their kind, array shape,
-  // punctuation, and text are part of the provider body. Proposal-derived
-  // rules/stale evidence wins over the generic post-completion format repair;
-  // provider refusals remain terminal and produce no repair instruction.
-  if (recorded !== undefined) return recorded;
-  if (parent?.receiptOutcome === "invalid_output") {
-    return {
-      kind: "format",
-      details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
-    };
-  }
-  return parent?.receiptOutcome === "complete"
-    ? {
-        kind: "format",
-        details: ["上次輸出缺少必要欄位或欄位型別錯誤。"],
-      }
-    : undefined;
-}
-
-async function frozenSemanticRepair(
+async function frozenVerifiedBase(
   decision: StoredDecision,
-  parent: BudgetReservationRecord | undefined,
   requestVariant: BudgetRequestVariant = "initial",
-  recorded?: SemanticRepairInstruction,
 ): Promise<{
   readonly bodyDigest: string;
   readonly bodyByteLength: number;
   readonly maxOutputTokens: number;
 }> {
-  const repair = semanticRepairInstruction(parent, recorded);
-  if (repair === undefined) throw new AppError("IDEMPOTENCY_CONFLICT");
-  const initial = buildAnthropicRequest(decision.context, repair);
+  const initial = buildAnthropicRequest(decision.context);
   const providerRequest = requestVariant === "truncation_retry"
     ? {
         ...initial,
@@ -578,86 +556,125 @@ async function authoritativeBudgetRequest(
   decision: StoredDecision,
   request: BudgetPermitRequest,
   parent: BudgetReservationRecord | undefined,
-  semanticParent?: BudgetReservationRecord,
-  semanticRepair?: SemanticRepairInstruction,
 ): Promise<AuthoritativeBudgetRequest> {
   const model = SERVER_MODEL;
   const priceTableVersion = SERVER_PRICE_TABLE_VERSION;
   const initialMaxOutputTokens = decision.reason === "thread_beat"
     ? KEY_MAX_OUTPUT_TOKENS
     : ROUTINE_MAX_OUTPUT_TOKENS;
-  const minimumBodyByteLength = utf8Bytes(canonicalJson(
-    decision.context as unknown as CanonicalJsonValue,
-  )).length + (request.request_variant === "truncation_retry"
-    ? utf8Bytes(TRUNCATION_REPAIR).length
-    : 0);
-  const legacyBodyByteLength = minimumBodyByteLength;
-  let maxOutputTokens: number;
-  let bodyByteLength: number;
-  if (request.dispatch === null) {
-    maxOutputTokens = request.request_variant === "truncation_retry"
-      ? initialMaxOutputTokens * 2
-      : initialMaxOutputTokens;
-    bodyByteLength = legacyBodyByteLength;
-  } else if (request.request_variant === "provider_retry") {
+  if (request.dispatch !== null && request.request_variant === "provider_retry") {
     if (parent?.dispatch === null || parent === undefined ||
         parent.dispatch.body_digest !== request.dispatch.body_digest) {
       throw new AppError("IDEMPOTENCY_CONFLICT");
     }
-    maxOutputTokens = parent.maxOutputTokens;
-    bodyByteLength = parent.inputTokensUpperBound - PROVIDER_PROMPT_OVERHEAD_BYTES;
-  } else if (request.dispatch.semantic_attempt > 1) {
-    const frozenRepair = await frozenSemanticRepair(
-      decision,
-      semanticParent,
-      request.request_variant,
-      semanticRepair,
-    );
-    maxOutputTokens = frozenRepair.maxOutputTokens;
-    bodyByteLength = frozenRepair.bodyByteLength;
-    if (request.dispatch.body_digest !== frozenRepair.bodyDigest) {
-      throw new AppError("IDEMPOTENCY_CONFLICT");
+    if (request.input_tokens_upper_bound !== parent.inputTokensUpperBound ||
+        request.max_output_tokens !== parent.maxOutputTokens) {
+      throw new AppError("SCHEMA_INVALID");
     }
-    const expectedInputTokensUpperBound = bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
-    if (request.input_tokens_upper_bound !== expectedInputTokensUpperBound) {
-      throw new VerifiedDispatchBoundMismatch(
-        expectedInputTokensUpperBound,
-        request.input_tokens_upper_bound,
-      );
-    }
-  } else {
-    const initial = buildAnthropicRequest(decision.context);
-    const providerRequest = request.request_variant === "truncation_retry"
-      ? {
-          ...initial,
-          max_tokens: initial.max_tokens * 2,
-          messages: [
-            ...initial.messages,
-            { role: "user" as const, content: TRUNCATION_REPAIR },
-          ],
-        }
-      : initial;
-    const frozen = await freezeAnthropicRequest(providerRequest);
-    maxOutputTokens = providerRequest.max_tokens;
-    bodyByteLength = frozen.body_byte_length;
-    if (request.dispatch.body_digest !== frozen.body_digest) {
-      throw new AppError("IDEMPOTENCY_CONFLICT");
-    }
+    return {
+      model: parent.model,
+      priceTableVersion: parent.priceTableVersion,
+      requestVariant: request.request_variant,
+      retryOfRequestId: request.retry_of_request_id,
+      inputTokensUpperBound: parent.inputTokensUpperBound,
+      maxOutputTokens: parent.maxOutputTokens,
+      reservedUsdNanos: parent.reservedUsdNanos,
+      reservedTokens: parent.inputTokensUpperBound + parent.maxOutputTokens,
+      price: {
+        input: parent.inputPriceNanos,
+        output: parent.outputPriceNanos,
+        cacheRead: parent.cacheReadPriceNanos,
+        cacheWrite: parent.cacheWritePriceNanos,
+      },
+      dispatch: request.dispatch,
+    };
   }
-  if (!Number.isSafeInteger(bodyByteLength) || bodyByteLength < minimumBodyByteLength ||
-      (request.request_variant === "initial" && maxOutputTokens !== initialMaxOutputTokens) ||
-      (request.request_variant === "truncation_retry" &&
-        maxOutputTokens !== initialMaxOutputTokens * 2) ||
-      (request.dispatch !== null && (
-        request.input_tokens_upper_bound !== bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES ||
-        request.max_output_tokens !== maxOutputTokens
-      ))) {
+
+  if (request.dispatch === null) {
+    const bodyByteLength = utf8Bytes(canonicalJson(
+      decision.context as unknown as CanonicalJsonValue,
+    )).length + (request.request_variant === "truncation_retry"
+      ? utf8Bytes(TRUNCATION_REPAIR).length
+      : 0);
+    const maxOutputTokens = request.request_variant === "truncation_retry"
+      ? initialMaxOutputTokens * 2
+      : initialMaxOutputTokens;
+    const inputTokensUpperBound = bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
+    const price = priceForModel(model, priceTableVersion, inputTokensUpperBound);
+    const bounds = computeAnthropicRequestBounds({
+      body_byte_length: bodyByteLength,
+      max_output_tokens: maxOutputTokens,
+      rates: {
+        input: price.input / 1_000,
+        output: price.output / 1_000,
+        cacheRead: price.cacheRead / 1_000,
+        cacheWrite: price.cacheWrite / 1_000,
+      },
+    });
+    return {
+      model,
+      priceTableVersion,
+      requestVariant: request.request_variant,
+      retryOfRequestId: request.retry_of_request_id,
+      inputTokensUpperBound: bounds.input_tokens_upper_bound,
+      maxOutputTokens,
+      reservedUsdNanos: bounds.cost_upper_bound_nanos,
+      reservedTokens: bounds.total_tokens_upper_bound,
+      price,
+      dispatch: null,
+    };
+  }
+
+  const verifiedBase = await frozenVerifiedBase(decision, request.request_variant);
+  const maxOutputTokens = verifiedBase.maxOutputTokens;
+  if (request.max_output_tokens !== maxOutputTokens) throw new AppError("SCHEMA_INVALID");
+
+  if (request.dispatch.semantic_attempt === 1) {
+    if (request.dispatch.body_digest !== verifiedBase.bodyDigest) {
+      throw new AppError("IDEMPOTENCY_CONFLICT");
+    }
+    const expectedInputTokensUpperBound = verifiedBase.bodyByteLength
+      + PROVIDER_PROMPT_OVERHEAD_BYTES;
+    if (request.input_tokens_upper_bound !== expectedInputTokensUpperBound) {
+      throw new AppError("SCHEMA_INVALID");
+    }
+    const price = priceForModel(model, priceTableVersion, expectedInputTokensUpperBound);
+    const bounds = computeAnthropicRequestBounds({
+      body_byte_length: verifiedBase.bodyByteLength,
+      max_output_tokens: maxOutputTokens,
+      rates: {
+        input: price.input / 1_000,
+        output: price.output / 1_000,
+        cacheRead: price.cacheRead / 1_000,
+        cacheWrite: price.cacheWrite / 1_000,
+      },
+    });
+    return {
+      model,
+      priceTableVersion,
+      requestVariant: request.request_variant,
+      retryOfRequestId: request.retry_of_request_id,
+      inputTokensUpperBound: bounds.input_tokens_upper_bound,
+      maxOutputTokens,
+      reservedUsdNanos: bounds.cost_upper_bound_nanos,
+      reservedTokens: bounds.total_tokens_upper_bound,
+      price,
+      dispatch: request.dispatch,
+    };
+  }
+
+  const unpricedRepairBounds = computeAnthropicRepairPermitBounds({
+    verified_base_body_byte_length: verifiedBase.bodyByteLength,
+    max_output_tokens: maxOutputTokens,
+    rates: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  });
+  if (request.input_tokens_upper_bound > unpricedRepairBounds.input_tokens_upper_bound) {
     throw new AppError("SCHEMA_INVALID");
   }
-  const inputTokensUpperBound = bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
+  const inputTokensUpperBound = unpricedRepairBounds.input_tokens_upper_bound;
   const price = priceForModel(model, priceTableVersion, inputTokensUpperBound);
-  const bounds = computeAnthropicRequestBounds({
-    body_byte_length: bodyByteLength,
+  const bounds = computeAnthropicRepairPermitBounds({
+    verified_base_body_byte_length: verifiedBase.bodyByteLength,
     max_output_tokens: maxOutputTokens,
     rates: {
       input: price.input / 1_000,
@@ -756,16 +773,12 @@ async function nextBudgetReservationsForDecision(
     requestVariant: BudgetRequestVariant,
     parent: BudgetReservationRecord | undefined,
     semanticAttempt: number,
-    semanticParent?: BudgetReservationRecord,
   ): Promise<AuthoritativeBudgetRequest> => {
     let inputTokensUpperBound = 0;
     let maxOutputTokens = decision.reason === "thread_beat"
       ? KEY_MAX_OUTPUT_TOKENS
       : ROUTINE_MAX_OUTPUT_TOKENS;
     let bodyDigest = parent?.dispatch?.body_digest ?? "sha256:" + "0".repeat(64);
-    const semanticRepair = negotiated && causeId !== undefined && semanticAttempt > 1
-      ? database.semanticRepair(run.runId, causeId, semanticAttempt)
-      : undefined;
     if (requestVariant === "truncation_retry") maxOutputTokens *= 2;
 
     if (negotiated && requestVariant === "provider_retry") {
@@ -776,31 +789,10 @@ async function nextBudgetReservationsForDecision(
       maxOutputTokens = parent.maxOutputTokens;
       bodyDigest = parent.dispatch.body_digest;
     } else if (negotiated && semanticAttempt === 1) {
-      const initial = buildAnthropicRequest(decision.context);
-      const providerRequest = requestVariant === "truncation_retry"
-        ? {
-            ...initial,
-            max_tokens: initial.max_tokens * 2,
-            messages: [
-              ...initial.messages,
-              { role: "user" as const, content: TRUNCATION_REPAIR },
-            ],
-          }
-        : initial;
-      const frozen = await freezeAnthropicRequest(providerRequest);
-      inputTokensUpperBound = frozen.body_byte_length + PROVIDER_PROMPT_OVERHEAD_BYTES;
-      maxOutputTokens = providerRequest.max_tokens;
-      bodyDigest = frozen.body_digest;
-    } else if (negotiated) {
-      const frozenRepair = await frozenSemanticRepair(
-        decision,
-        semanticParent,
-        requestVariant,
-        semanticRepair,
-      );
-      inputTokensUpperBound = frozenRepair.bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
-      maxOutputTokens = frozenRepair.maxOutputTokens;
-      bodyDigest = frozenRepair.bodyDigest;
+      const frozenBase = await frozenVerifiedBase(decision, requestVariant);
+      inputTokensUpperBound = frozenBase.bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES;
+      maxOutputTokens = frozenBase.maxOutputTokens;
+      bodyDigest = frozenBase.bodyDigest;
     }
 
     const dispatch: PaidDispatch | null = negotiated
@@ -821,7 +813,7 @@ async function nextBudgetReservationsForDecision(
       input_tokens_upper_bound: inputTokensUpperBound,
       max_output_tokens: maxOutputTokens,
       dispatch,
-    }, parent, semanticParent, semanticRepair);
+    }, parent);
   };
 
   if (requests.length === 0) return [await authorize("initial", undefined, 1)];
@@ -829,24 +821,17 @@ async function nextBudgetReservationsForDecision(
   const next: AuthoritativeBudgetRequest[] = [];
   for (const parent of planningLeaves) {
     const semanticAttempt = parent.dispatch?.semantic_attempt ?? 1;
-    const semanticParent = semanticAttempt <= 1 || parent.dispatch === null
-      ? undefined
-      : requests
-        .filter((entry) => entry.dispatch?.cause_id === parent.dispatch?.cause_id &&
-          entry.dispatch?.semantic_attempt === semanticAttempt - 1)
-        .sort((left, right) =>
-          (right.dispatch?.transport_order ?? 0) - (left.dispatch?.transport_order ?? 0))[0];
     if (parent.receiptOutcome === "max_tokens") {
-      next.push(await authorize("truncation_retry", parent, semanticAttempt, semanticParent));
+      next.push(await authorize("truncation_retry", parent, semanticAttempt));
     } else if (parent.receiptOutcome === "rate_limited" ||
         parent.receiptOutcome === "overloaded") {
-      next.push(await authorize("provider_retry", parent, semanticAttempt, semanticParent));
+      next.push(await authorize("provider_retry", parent, semanticAttempt));
     } else if (negotiated && (
         parent.receiptOutcome === "invalid_output" ||
         parent.receiptOutcome === "complete" && causeId !== undefined &&
           database.semanticRepair(run.runId, causeId, semanticAttempt + 1) !== undefined
       ) && semanticAttempt < (decision.context.semantic_attempt_limit ?? 0)) {
-      next.push(await authorize("initial", undefined, semanticAttempt + 1, parent));
+      next.push(await authorize("initial", undefined, semanticAttempt + 1));
     }
   }
   return next;
@@ -4460,37 +4445,24 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             entry.dispatch?.semantic_attempt === (body.dispatch?.semantic_attempt ?? 1) - 1)
           .sort((left, right) =>
             (right.dispatch?.transport_order ?? 0) - (left.dispatch?.transport_order ?? 0))[0];
-      const semanticRepair = body.dispatch === null || body.dispatch.semantic_attempt <= 1
-        ? undefined
-        : database.semanticRepair(
-            run.runId,
-            body.dispatch.cause_id,
-            body.dispatch.semantic_attempt,
-          );
       if (body.dispatch !== null && body.dispatch.semantic_attempt > 1 &&
           semanticParent === undefined) {
         throw new AppError("ATTEMPTS_EXHAUSTED", {
           details: { run_id: run.runId, decision_id: decision.decisionId },
         });
       }
-      let authorization: AuthoritativeBudgetRequest;
-      try {
-        authorization = await authoritativeBudgetRequest(
-          decision,
-          body,
-          parent,
-          semanticParent,
-          semanticRepair,
-        );
-      } catch (error) {
-        if (!(error instanceof VerifiedDispatchBoundMismatch)) throw error;
-        if (!database.markVerifiedDispatchBoundFailure(run.runId, clock.now().toISOString())) {
-          throw new AppError("INTERNAL");
-        }
-        throw new AppError("SCHEMA_INVALID", {
-          details: { run_id: run.runId, decision_id: decision.decisionId },
+      if (body.dispatch !== null
+          && request.headers["x-cog-paid-dispatch"] !== ANTHROPIC_REPAIR_BOUND_VERSION) {
+        throw new AppError("VERSION_UNSUPPORTED", {
+          details: { run_id: run.runId, decision_id: body.decision_id },
+          violations: [{
+            code: "FIELD_COMBINATION",
+            path: "/headers/x-cog-paid-dispatch",
+            detail: "repair_bound_version_mismatch_reload_required",
+          }],
         });
       }
+      const authorization = await authoritativeBudgetRequest(decision, body, parent);
       const result = database.reserveBudget({
         runId: run.runId,
         requestId: request.params.requestId,

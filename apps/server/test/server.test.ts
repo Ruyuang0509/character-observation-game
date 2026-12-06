@@ -55,6 +55,8 @@ import {
 import { createServer, type CogServer, type ServerClock, type ServerOptions } from "../src/index.js";
 
 interface ProviderRequestFixtureModule {
+  readonly ANTHROPIC_REPAIR_BOUND_VERSION: string;
+  readonly ANTHROPIC_REPAIR_BYTE_CAP: number;
   readonly buildAnthropicRequest: (
     context: DecisionContext,
     repair?: { readonly kind: string; readonly details: readonly string[] },
@@ -69,11 +71,26 @@ interface ProviderRequestFixtureModule {
     readonly body_digest: string;
     readonly body_byte_length: number;
   }>;
+  readonly computeAnthropicRepairPermitBounds: (input: {
+    readonly verified_base_body_byte_length: number;
+    readonly max_output_tokens: number;
+    readonly rates: {
+      readonly input: number;
+      readonly output: number;
+      readonly cacheRead: number;
+      readonly cacheWrite: number;
+    };
+  }) => {
+    readonly input_tokens_upper_bound: number;
+  };
 }
 
 const providerRequestFixtureSpecifier: string = "@cog/provider-anthropic";
 const {
+  ANTHROPIC_REPAIR_BOUND_VERSION,
+  ANTHROPIC_REPAIR_BYTE_CAP,
   buildAnthropicRequest,
+  computeAnthropicRepairPermitBounds,
   freezeAnthropicRequest,
 } = await import(providerRequestFixtureSpecifier) as ProviderRequestFixtureModule;
 
@@ -119,10 +136,16 @@ class Client {
   }
 
   put<T>(path: string, value: unknown, epoch?: number): Promise<JsonResponse<T>> {
+    const paidPermitPath = /^\/v1\/runs\/[^/]+\/budget\/requests\/[^/]+$/u.test(path);
     return this.json<T>(path, {
       method: "PUT",
       body: JSON.stringify(value),
-      headers: epoch === undefined ? {} : { "x-run-lock-epoch": String(epoch) },
+      headers: {
+        ...(epoch === undefined ? {} : { "x-run-lock-epoch": String(epoch) }),
+        ...(paidPermitPath
+          ? { "x-cog-paid-dispatch": ANTHROPIC_REPAIR_BOUND_VERSION }
+          : {}),
+      },
     });
   }
 }
@@ -237,15 +260,18 @@ class B72ApiClientPath {
   private readonly client: Client;
   private readonly runId: string;
   private readonly lockEpoch: number;
+  private readonly repairBoundVersion: string | undefined;
 
   constructor(
     client: Client,
     runId: string,
     lockEpoch: number,
+    repairBoundVersion?: string,
   ) {
     this.client = client;
     this.runId = runId;
     this.lockEpoch = lockEpoch;
+    this.repairBoundVersion = repairBoundVersion;
   }
 
   acquireBudgetPermit<T = BudgetPermitResponse>(
@@ -278,6 +304,9 @@ class B72ApiClientPath {
         headers: {
           "content-type": "application/json",
           "x-run-lock-epoch": String(this.lockEpoch),
+          ...(this.repairBoundVersion === undefined
+            ? {}
+            : { "x-cog-paid-dispatch": this.repairBoundVersion }),
         },
         body: bodyBytes,
       },
@@ -599,6 +628,41 @@ async function negotiatedPermitBody(
     retry_of_request_id: null,
     input_tokens_upper_bound: frozen.body_byte_length + 4_096,
     max_output_tokens: context.trigger.reason === "thread_beat" ? 1_500 : 400,
+  };
+}
+
+async function repairPermitBound(
+  context: DecisionContext,
+  requestVariant: "initial" | "truncation_retry" = "initial",
+): Promise<{
+  readonly inputTokensUpperBound: number;
+  readonly maxOutputTokens: number;
+  readonly baseBodyByteLength: number;
+}> {
+  const initial = buildAnthropicRequest(context);
+  const verifiedBase = requestVariant === "truncation_retry"
+    ? {
+        ...initial,
+        max_tokens: initial.max_tokens * 2,
+        messages: [
+          ...initial.messages,
+          { role: "user" as const, content: TRUNCATION_REPAIR },
+        ],
+      }
+    : initial;
+  const frozen = await freezeAnthropicRequest(verifiedBase);
+  const bounds = computeAnthropicRepairPermitBounds({
+    verified_base_body_byte_length: frozen.body_byte_length,
+    max_output_tokens: verifiedBase.max_tokens,
+    rates: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  });
+  expect(bounds.input_tokens_upper_bound).toBe(
+    frozen.body_byte_length + ANTHROPIC_REPAIR_BYTE_CAP + 4_096,
+  );
+  return {
+    inputTokensUpperBound: bounds.input_tokens_upper_bound,
+    maxOutputTokens: verifiedBase.max_tokens,
+    baseBodyByteLength: frozen.body_byte_length,
   };
 }
 
@@ -9050,7 +9114,12 @@ describe("Milestone 3 HTTP API", () => {
       details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
     });
     const frozenRepair = await freezeAnthropicRequest(repairRequest);
-    const refused = await new B72ApiClientPath(client, runId, epoch)
+    const refused = await new B72ApiClientPath(
+      client,
+      runId,
+      epoch,
+      ANTHROPIC_REPAIR_BOUND_VERSION,
+    )
       .acquireBudgetPermit<ErrorResponse>(b72PermitRequest(
         "req-fix5-pending-negotiated-repair",
         context,
@@ -9072,7 +9141,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
   });
 
-  it("fix4 finding 2: accepts the real scheduler's exact frozen format-repair bound", async () => {
+  it("repair cap: reserves C for format repair and rejects a declaration one byte over", async () => {
     const { app, client } = await startServer({
       semanticAttemptLimit: 3,
       leaseSeconds: 3_600,
@@ -9102,22 +9171,28 @@ describe("Milestone 3 HTTP API", () => {
       details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
     });
     const frozenRepair = await freezeAnthropicRequest(repairRequest);
-    const exactBound = frozenRepair.body_byte_length + 4_096;
-    expect(exactBound).toBeGreaterThan(4_096);
-    expect(exactBound).toBeLessThan(200_000);
-    const realClientPath = new B72ApiClientPath(client, runId, epoch);
+    const repairBound = await repairPermitBound(context);
+    expect(repairBound.inputTokensUpperBound).toBeGreaterThan(4_096);
+    expect(repairBound.inputTokensUpperBound).toBeLessThan(200_000);
+    const realClientPath = new B72ApiClientPath(
+      client,
+      runId,
+      epoch,
+      ANTHROPIC_REPAIR_BOUND_VERSION,
+    );
     const repaired = await realClientPath.acquireBudgetPermit(b72PermitRequest(
       "req-fix2-repair-second",
       context,
       causeId,
       frozenRepair.body_digest,
       frozenRepair.body_byte_length,
-      exactBound,
+      repairBound.inputTokensUpperBound,
       repairRequest.max_tokens,
     ));
     expect(repaired.response.status).toBe(200);
     expect(repaired.body.dispatch_authorized).toBe(true);
-    expect(repaired.body.authorization.input_tokens_upper_bound).toBe(exactBound);
+    expect(repaired.body.authorization.input_tokens_upper_bound)
+      .toBe(repairBound.inputTokensUpperBound);
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(2);
 
     const lower = await createRun(client, "wld_fix3_semantic_repair_lower_bound");
@@ -9141,8 +9216,13 @@ describe("Milestone 3 HTTP API", () => {
       details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
     });
     const lowerFrozen = await freezeAnthropicRequest(lowerRepairRequest);
-    const lowerExactBound = lowerFrozen.body_byte_length + 4_096;
-    const lowerRealClientPath = new B72ApiClientPath(client, lower.runId, lower.epoch);
+    const lowerRepairBound = await repairPermitBound(lowerDecision.context);
+    const lowerRealClientPath = new B72ApiClientPath(
+      client,
+      lower.runId,
+      lower.epoch,
+      ANTHROPIC_REPAIR_BOUND_VERSION,
+    );
     const refusedLower = await lowerRealClientPath.acquireBudgetPermit<ErrorResponse>(
       b72PermitRequest(
         "req-fix3-repair-lower-second",
@@ -9150,17 +9230,72 @@ describe("Milestone 3 HTTP API", () => {
         lowerDecision.causeId,
         lowerFrozen.body_digest,
         lowerFrozen.body_byte_length,
-        lowerExactBound - 1,
+        lowerRepairBound.inputTokensUpperBound + 1,
         lowerRepairRequest.max_tokens,
       ),
     );
-    // Kills the submitted-bound mutant: the digest is valid, but one token below
-    // the server-rebuilt frozen body can never establish dispatch authority.
+    // A declared repair bound above the shared base + C + framing ceiling fails
+    // before a second permit or ledger row can be created.
     expectError(refusedLower, "SCHEMA_INVALID", 422);
     expect(app.gameDatabase.budgetRequests(lower.runId)).toHaveLength(1);
   });
 
-  it("fix4 finding 2: rebuilds the other repair kinds sent by the b72f972 scheduler", async () => {
+  it("repair cap version: rejects an unmodified b72f972 tab before debit", async () => {
+    const { app, client } = await startServer({
+      semanticAttemptLimit: 3,
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_repair_cap_old_tab");
+    const { context, causeId } = await paidDecision(client, runId, epoch, "chr_xiaoqing");
+    const initial = await negotiatedPermitBody(context, causeId);
+    const initialDispatch = initial["dispatch"] as Record<string, unknown>;
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/req-repair-cap-old-parent";
+    const oldInitial = await client.json<ErrorResponse>(initialPath, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        "x-run-lock-epoch": String(epoch),
+      },
+      body: JSON.stringify(initial),
+    });
+    expectError(oldInitial, "VERSION_UNSUPPORTED", 400);
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(0);
+    expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
+    expect((await client.put(initialPath + "/settlement", {
+      schema_version: "cog.v1",
+      status: "usage_unknown",
+      receipt: {
+        body_digest: initialDispatch["body_digest"],
+        provider_response_id: "msg_repair_cap_old_invalid",
+        outcome: "invalid_output",
+      },
+    })).response.status).toBe(200);
+
+    const repairRequest = buildAnthropicRequest(context, {
+      kind: "format",
+      details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
+    });
+    const frozen = await freezeAnthropicRequest(repairRequest);
+    const oldTab = await new B72ApiClientPath(client, runId, epoch)
+      .acquireBudgetPermit<ErrorResponse>(b72PermitRequest(
+        "req-repair-cap-old-repair",
+        context,
+        causeId,
+        frozen.body_digest,
+        frozen.body_byte_length,
+        frozen.body_byte_length + 4_096,
+        repairRequest.max_tokens,
+      ));
+    expectError(oldTab, "VERSION_UNSUPPORTED", 400);
+    expect(oldTab.body.error.violations).toContainEqual(expect.objectContaining({
+      path: "/headers/x-cog-paid-dispatch",
+      detail: "repair_bound_version_mismatch_reload_required",
+    }));
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
+  });
+
+  it("repair cap: authorizes format, rules, and stale repairs without rebuilding private text", async () => {
     const { app, client } = await startServer({
       semanticAttemptLimit: 3,
       leaseSeconds: 3_600,
@@ -9204,14 +9339,20 @@ describe("Milestone 3 HTTP API", () => {
     ): Promise<JsonResponse<BudgetPermitResponse>> => {
       const providerRequest = buildAnthropicRequest(prepared.context, repair);
       const frozen = await freezeAnthropicRequest(providerRequest);
-      return await new B72ApiClientPath(client, prepared.runId, prepared.epoch)
+      const bound = await repairPermitBound(prepared.context);
+      return await new B72ApiClientPath(
+        client,
+        prepared.runId,
+        prepared.epoch,
+        ANTHROPIC_REPAIR_BOUND_VERSION,
+      )
         .acquireBudgetPermit(b72PermitRequest(
           requestId,
           prepared.context,
           prepared.causeId,
           frozen.body_digest,
           frozen.body_byte_length,
-          frozen.body_byte_length + 4_096,
+          bound.inputTokensUpperBound,
           providerRequest.max_tokens,
         ));
     };
@@ -10717,7 +10858,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(foreign.body.dispatch_authorized).toBe(true);
   });
 
-  it("fix3 security: a server-verified bound mismatch trips only its run and can be cleared", async () => {
+  it("repair cap security: an over-cap declaration neither debits nor trips the run breaker", async () => {
     const { app, client } = await startServer({
       leaseSeconds: 3_600,
       budgetLimits: { maxCalls: 20, maxUsd: 10, maxTokens: 20_000_000 },
@@ -10747,26 +10888,26 @@ describe("Milestone 3 HTTP API", () => {
       details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
     });
     const repairFrozen = await freezeAnthropicRequest(repairRequest);
-    const exactBound = repairFrozen.body_byte_length + 4_096;
-    const verifiedMismatch = await client.put<ErrorResponse>(
-      "/v1/runs/" + runA.runId + "/budget/requests/req-fix3-breaker-mismatch",
-      {
-        ...initial,
-        dispatch: {
-          ...initialDispatch,
-          semantic_attempt: 2,
-          transport_order: 1,
-          body_digest: repairFrozen.body_digest,
-        },
-        input_tokens_upper_bound: exactBound - 1,
-        max_output_tokens: repairRequest.max_tokens,
-      },
+    const repairBound = await repairPermitBound(first.context);
+    const verifiedMismatch = await new B72ApiClientPath(
+      client,
+      runA.runId,
       runA.epoch,
-    );
+      ANTHROPIC_REPAIR_BOUND_VERSION,
+    ).acquireBudgetPermit<ErrorResponse>(b72PermitRequest(
+      "req-fix3-breaker-mismatch",
+      first.context,
+      first.causeId,
+      repairFrozen.body_digest,
+      repairFrozen.body_byte_length,
+      repairBound.inputTokensUpperBound + 1,
+      repairRequest.max_tokens,
+    ));
     expectError(verifiedMismatch, "SCHEMA_INVALID", 422);
+    expect(app.gameDatabase.budgetRequests(runA.runId)).toHaveLength(1);
     expect((app.gameDatabase.raw.prepare(
       "SELECT dispatch_bound_disabled FROM run_budgets WHERE run_id = ?",
-    ).get(runA.runId) as { dispatch_bound_disabled: number }).dispatch_bound_disabled).toBe(1);
+    ).get(runA.runId) as { dispatch_bound_disabled: number }).dispatch_bound_disabled).toBe(0);
 
     const blockedDecision = await paidDecision(client, runA.runId, runA.epoch, "chr_azhe");
     const blockedPath = "/v1/runs/" + runA.runId +
@@ -10775,8 +10916,9 @@ describe("Milestone 3 HTTP API", () => {
       blockedDecision.context,
       blockedDecision.causeId,
     );
-    const blocked = await client.put<ErrorResponse>(blockedPath, blockedBody, runA.epoch);
-    expectError(blocked, "VERSION_UNSUPPORTED", 400);
+    const blocked = await client.put<BudgetPermitResponse>(blockedPath, blockedBody, runA.epoch);
+    expect(blocked.response.status).toBe(200);
+    expect(blocked.body.dispatch_authorized).toBe(true);
 
     const decisionB = await paidDecision(client, runB.runId, runB.epoch, "chr_xiaoqing");
     const allowedB = await client.put<BudgetPermitResponse>(
@@ -10804,7 +10946,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(app.gameDatabase.clearDispatchBoundBreaker(runA.runId)).toBe(true);
     const cleared = await client.put<BudgetPermitResponse>(blockedPath, blockedBody, runA.epoch);
     expect(cleared.response.status).toBe(200);
-    expect(cleared.body.dispatch_authorized).toBe(true);
+    expect(cleared.body.dispatch_authorized).toBe(false);
   });
 
   it("acceptance gap: warnings are absent below 80 percent and combined settled plus reserved USD crosses it", async () => {
@@ -11956,15 +12098,21 @@ describe("Milestone 3 HTTP API", () => {
       details: ["上次輸出未能完整解析，請只回傳符合格式的內容。"],
     });
     const frozenRepair = await freezeAnthropicRequest(repairRequest);
+    const repairBound = await repairPermitBound(context);
     const repairId = "req-fix5-resume-semantic-repair";
-    const repair = await new B72ApiClientPath(client, runId, epoch)
+    const repair = await new B72ApiClientPath(
+      client,
+      runId,
+      epoch,
+      ANTHROPIC_REPAIR_BOUND_VERSION,
+    )
       .acquireBudgetPermit(b72PermitRequest(
         repairId,
         context,
         causeId,
         frozenRepair.body_digest,
         frozenRepair.body_byte_length,
-        frozenRepair.body_byte_length + 4_096,
+        repairBound.inputTokensUpperBound,
         repairRequest.max_tokens,
       ));
     expect(repair.response.status).toBe(200);

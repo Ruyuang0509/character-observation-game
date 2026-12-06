@@ -13,6 +13,18 @@ import type { ModelPrice } from "./types.ts";
  */
 export const ANTHROPIC_FRAMING_TOKEN_ALLOWANCE = 4_096;
 
+/**
+ * Maximum UTF-8 byte increase contributed by one private repair message.
+ *
+ * This bounds the difference between the complete request JSON with and
+ * without that message for the same context and transport variant. The comma,
+ * message frame, and JSON escaping are all part of the difference.
+ */
+export const ANTHROPIC_REPAIR_BYTE_CAP = 1_024;
+
+/** Version carried by repair-permit requests in X-COG-Paid-Dispatch. */
+export const ANTHROPIC_REPAIR_BOUND_VERSION = "anthropic-repair-cap.v1";
+
 /** @deprecated Use ANTHROPIC_FRAMING_TOKEN_ALLOWANCE. */
 export const PROVIDER_INPUT_TOKEN_OVERHEAD = ANTHROPIC_FRAMING_TOKEN_ALLOWANCE;
 
@@ -29,6 +41,14 @@ export interface AnthropicRequestBounds {
   readonly total_tokens_upper_bound: number;
   readonly cost_upper_bound_nanos: number;
   readonly cost_upper_bound_usd: number;
+}
+
+export interface AnthropicRepairPermitBoundInput {
+  /** Exact frozen JSON bytes after transport changes, but before private repair text. */
+  readonly verified_base_body_byte_length: number;
+  readonly max_output_tokens: number;
+  /** USD per one million tokens for each billed token kind. */
+  readonly rates: ModelPrice;
 }
 
 export interface FrozenAnthropicRequest {
@@ -83,6 +103,38 @@ export function computeAnthropicRequestBounds(
     total_tokens_upper_bound: totalTokens,
     cost_upper_bound_nanos: costNanos,
     cost_upper_bound_usd: costNanos / 1_000_000_000,
+  });
+}
+
+/**
+ * Computes the versioned reservation for a private semantic repair.
+ *
+ * The verified base excludes the private repair message. A truncation retry
+ * must first append its fixed retry message and double max_output_tokens. The
+ * reservation then adds ANTHROPIC_REPAIR_BYTE_CAP and the pinned 4,096-token
+ * framing allowance.
+ *
+ * Trust boundary: the private body is tied to permit and settlement only by its
+ * digest. A server cannot prove how many bytes a tampered client actually sends.
+ * The 4,096 allowance is a framing assumption, not proof of a universal bound;
+ * a model without evidence that supports it must not receive paid permits.
+ */
+export function computeAnthropicRepairPermitBounds(
+  input: AnthropicRepairPermitBoundInput,
+): AnthropicRequestBounds {
+  assertNonNegativeSafeInteger(
+    input.verified_base_body_byte_length,
+    "verified_base_body_byte_length",
+  );
+  const boundedBodyByteLength = input.verified_base_body_byte_length
+    + ANTHROPIC_REPAIR_BYTE_CAP;
+  if (!Number.isSafeInteger(boundedBodyByteLength)) {
+    throw new RangeError("repair body byte bound exceeds the safe integer range");
+  }
+  return computeAnthropicRequestBounds({
+    body_byte_length: boundedBodyByteLength,
+    max_output_tokens: input.max_output_tokens,
+    rates: input.rates,
   });
 }
 

@@ -16,7 +16,9 @@ import {
   type BuiltAnthropicRequest,
 } from "./request.ts";
 import {
+  ANTHROPIC_REPAIR_BYTE_CAP,
   computeAnthropicInputTokenUpperBound,
+  computeAnthropicRepairPermitBounds,
   computeAnthropicRequestBounds,
   freezeAnthropicRequest,
   type FrozenAnthropicRequest,
@@ -90,6 +92,11 @@ type PermitAcquisition =
 
 type PermitMode = "none" | "legacy" | "modern";
 
+interface ProviderRetryRequest {
+  readonly request: BuiltAnthropicRequest;
+  readonly verifiedBaseRequest?: BuiltAnthropicRequest;
+}
+
 class PermitRequestError extends Error {
   readonly reason: PermitRefusalReason;
 
@@ -127,6 +134,7 @@ export class AnthropicProvider {
   readonly #prices: PriceTable;
   readonly #priceTableVersion: string;
   readonly #onUsage: ((entry: UsageEntry) => void) | undefined;
+  readonly #providerRetryRequests = new Map<BudgetRequestId, ProviderRetryRequest>();
 
   constructor(options: AnthropicProviderOptions) {
     if (options.client === undefined && options.apiKey === undefined) {
@@ -168,7 +176,25 @@ export class AnthropicProvider {
   ): Promise<DetailedProviderResult> {
     const permitMode = permitModeFor(options);
     assertPermitConfiguration(options, permitMode);
-    const request = buildAnthropicRequest(context, repair, options, this.#config);
+    const requestedRetryOfRequestId = options?.retryOfRequestId ?? null;
+    const inheritedRetry = permitMode === "modern"
+        && options?.requestVariant === "provider_retry"
+        && requestedRetryOfRequestId !== null
+      ? this.#providerRetryRequests.get(requestedRetryOfRequestId)
+      : undefined;
+    if (inheritedRetry !== undefined && requestedRetryOfRequestId !== null) {
+      this.#providerRetryRequests.delete(requestedRetryOfRequestId);
+    }
+    const missingProviderRetry = permitMode === "modern"
+      && options?.requestVariant === "provider_retry"
+      && inheritedRetry === undefined;
+    const request = inheritedRetry?.request
+      ?? buildAnthropicRequest(context, repair, options, this.#config);
+    const verifiedBaseRequest = inheritedRetry !== undefined
+      ? inheritedRetry.verifiedBaseRequest
+      : repair === undefined
+        ? undefined
+        : buildAnthropicRequest(context, undefined, options, this.#config);
     const fixtureKey = await requestFixtureKey(request);
     const importance = determineImportance(context, options, this.#config.keyReasons);
     const startedAt = performance.now();
@@ -180,7 +206,15 @@ export class AnthropicProvider {
       usage: usageEntries,
       fixtureKey,
     });
+    if (missingProviderRetry) {
+      return finish({
+        kind: "bad_output",
+        permitRefusal: { kind: "permit_refusal", reason: "invalid_identity" },
+        latencyMs: performance.now() - startedAt,
+      });
+    }
     let currentRequest = request;
+    let currentVerifiedBaseRequest = verifiedBaseRequest;
     let requestVariant: RequestVariant = options?.requestVariant ?? "initial";
     let retryOfRequestId: BudgetRequestId | null = options?.retryOfRequestId ?? null;
     let truncationAlreadyUsed = requestVariant === "truncation_retry"
@@ -191,6 +225,9 @@ export class AnthropicProvider {
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const frozen = await freezeAnthropicRequest(currentRequest);
+      const verifiedBaseFrozen = currentVerifiedBaseRequest === undefined
+        ? undefined
+        : await freezeAnthropicRequest(currentVerifiedBaseRequest);
       let acquisition: PermitAcquisition = { kind: "none" };
       if (permitMode === "legacy") {
         acquisition = await acquireLegacyPermit(
@@ -202,6 +239,7 @@ export class AnthropicProvider {
             context,
             currentRequest,
             frozen,
+            verifiedBaseFrozen,
             requestVariant,
             retryOfRequestId,
             attempt,
@@ -290,6 +328,17 @@ export class AnthropicProvider {
               : receipt(frozen, call.error.providerRequestId, outcome),
           ),
         );
+        if (grantedPermit !== undefined
+            && call.error.providerRequestId !== null
+            && (call.error.category === "rate_limited"
+              || call.error.category === "overloaded")) {
+          this.#providerRetryRequests.set(grantedPermit.request_id, {
+            request: currentRequest,
+            ...(currentVerifiedBaseRequest === undefined
+              ? {}
+              : { verifiedBaseRequest: currentVerifiedBaseRequest }),
+          });
+        }
         return finish({
           kind: "provider_error",
           category: call.error.category,
@@ -358,6 +407,16 @@ export class AnthropicProvider {
           max_tokens: currentRequest.max_tokens * 2,
           messages: [...currentRequest.messages, { role: "user", content: TRUNCATION_REPAIR }],
         };
+        if (currentVerifiedBaseRequest !== undefined) {
+          currentVerifiedBaseRequest = {
+            ...currentVerifiedBaseRequest,
+            max_tokens: currentVerifiedBaseRequest.max_tokens * 2,
+            messages: [
+              ...currentVerifiedBaseRequest.messages,
+              { role: "user", content: TRUNCATION_REPAIR },
+            ],
+          };
+        }
         requestVariant = "truncation_retry";
         retryOfRequestId = grantedPermit?.request_id ?? null;
         truncationAlreadyUsed = true;
@@ -422,6 +481,7 @@ async function buildPermitRequest(
   context: DecisionContext,
   request: BuiltAnthropicRequest,
   frozen: FrozenAnthropicRequest,
+  verifiedBaseFrozen: FrozenAnthropicRequest | undefined,
   requestVariant: RequestVariant,
   retryOfRequestId: BudgetRequestId | null,
   attempt: number,
@@ -429,9 +489,25 @@ async function buildPermitRequest(
   priceTableVersion: string,
   prices: PriceTable,
 ): Promise<AnthropicPermitRequest> {
-  const inputTokensUpperBound = computeAnthropicInputTokenUpperBound(
-    frozen.body_byte_length,
-  );
+  let inputTokensUpperBound: number;
+  if (verifiedBaseFrozen === undefined) {
+    inputTokensUpperBound = computeAnthropicInputTokenUpperBound(frozen.body_byte_length);
+  } else {
+    const repairIncrement = frozen.body_byte_length - verifiedBaseFrozen.body_byte_length;
+    if (!Number.isSafeInteger(repairIncrement)
+      || repairIncrement < 0
+      || repairIncrement > ANTHROPIC_REPAIR_BYTE_CAP) {
+      throw new PermitRequestError(
+        "repair_too_large",
+        "Private repair request exceeds the versioned byte cap",
+      );
+    }
+    inputTokensUpperBound = computeAnthropicRepairPermitBounds({
+      verified_base_body_byte_length: verifiedBaseFrozen.body_byte_length,
+      max_output_tokens: request.max_tokens,
+      rates: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }).input_tokens_upper_bound;
+  }
   const configuredRates = priceForBound(
     request.model,
     inputTokensUpperBound,
@@ -443,11 +519,17 @@ async function buildPermitRequest(
     cacheRead: configuredRates.cacheRead,
     cacheWrite: configuredRates.cacheWrite,
   });
-  const bounds = computeAnthropicRequestBounds({
-    body_byte_length: frozen.body_byte_length,
-    max_output_tokens: request.max_tokens,
-    rates,
-  });
+  const bounds = verifiedBaseFrozen === undefined
+    ? computeAnthropicRequestBounds({
+        body_byte_length: frozen.body_byte_length,
+        max_output_tokens: request.max_tokens,
+        rates,
+      })
+    : computeAnthropicRepairPermitBounds({
+        verified_base_body_byte_length: verifiedBaseFrozen.body_byte_length,
+        max_output_tokens: request.max_tokens,
+        rates,
+      });
   const permitAttempt: PermitAttempt = Object.freeze({
     attempt,
     request_variant: requestVariant,
