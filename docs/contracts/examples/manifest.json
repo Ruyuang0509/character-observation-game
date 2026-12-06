@@ -1747,6 +1747,206 @@
         "category": "shape-rejection",
         "code": "UNKNOWN_FIELD"
       }
+    },
+    {
+      "path": "20-resumed-legacy.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/prefix_snapshot",
+        "/resume_start",
+        "/replay_segments/0"
+      ],
+      "run": "resumed-legacy",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "LoadSaveResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      },
+      "engine_only_rules": [
+        {
+          "rule": "restore_without_restore_issues",
+          "semantic": "engine"
+        },
+        {
+          "rule": "rehash_after_restore",
+          "semantic": "engine"
+        }
+      ]
+    },
+    {
+      "path": "negative/20-marked-snapshot.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/snapshot/versions"
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/snapshot/versions/contract_revision"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "RESUMED_SNAPSHOT_MARKED"
+      }
+    },
+    {
+      "path": "negative/20-prefix-chain.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/resume_start/prefix_event_chain_head"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "PREFIX_CHAIN_MISMATCH",
+        "pointer": "/resume_start/prefix_event_chain_head"
+      },
+      "first_semantic_error": "PREFIX_CHAIN_MISMATCH"
+    },
+    {
+      "path": "negative/20-replay-initial-hash.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/replay_segments/0/initial_state_hash",
+        "/replay_segments/0/checks/0/state_hash"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "REPLAY_INITIAL_HASH_MISMATCH",
+        "pointer": "/replay_segments/0/initial_state_hash"
+      },
+      "first_semantic_error": "REPLAY_INITIAL_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/20-writer-event.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/snapshot/events/1",
+        "/snapshot/event_chain_head",
+        "/replay_segments/0/origin_event_chain_head"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "WRITER_EVENT_11_INVALID",
+        "pointer": "/snapshot/events/1"
+      },
+      "first_semantic_error": "WRITER_EVENT_11_INVALID"
+    },
+    {
+      "path": "negative/20-missing-decision-record.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/replay_segments/0/steps/1",
+        "/replay_segments/0/decision_records"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "DECISION_RECORD_MISSING",
+        "pointer": "/replay_segments/0/decision_records"
+      },
+      "first_semantic_error": "DECISION_RECORD_MISSING"
+    },
+    {
+      "path": "negative/20-unverified-to.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/resume_start/unverified_state_versions/to",
+        "/resume_start/prefix_state_version"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "UNVERIFIED_VERSION_TO_MISMATCH",
+        "pointer": "/resume_start/unverified_state_versions/to"
+      },
+      "first_semantic_error": "UNVERIFIED_VERSION_TO_MISMATCH"
     }
   ]
 }

@@ -96,6 +96,11 @@ export type StateVersion = number;
 export type Sha256 = string;
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "RulesetVersionKey".
+ */
+export type RulesetVersionKey = string;
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "MoodLabel".
  */
 export type MoodLabel =
@@ -480,9 +485,20 @@ export type ReplayStep =
     };
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "UnmarkedSnapshot".
+ */
+export type UnmarkedSnapshot = SaveSnapshot & {
+  versions?: {
+    contract_revision?: never;
+    [k: string]: unknown;
+  };
+  [k: string]: unknown;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "ImportBody".
  */
-export type ImportBody = SaveSnapshot | RestoreWithEvidence;
+export type ImportBody = SaveSnapshot | RestoreWithEvidence | ResumedLegacyEnvelope;
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "DecisionHttpCase".
@@ -8286,6 +8302,23 @@ export interface ReplayTrace {
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ResumeStart".
+ */
+export interface ResumeStart {
+  contract_revision: "1.1";
+  prefix_through_seq: number;
+  prefix_state_version: StateVersion;
+  prefix_sim_tick: Tick;
+  prefix_state_hash: Sha256;
+  prefix_event_chain_head: Sha256;
+  prefix_ruleset_version: RulesetVersionKey;
+  unverified_state_versions: {
+    from: StateVersion;
+    to: StateVersion;
+  };
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "Start".
  */
 export interface Start {
@@ -8404,6 +8437,46 @@ export interface RestoreWithEvidence {
   replay_segments?: ReplayTrace1[];
 }
 export interface ReplayTrace1 {
+  origin_run_id: RunId;
+  initial_state_hash: Sha256;
+  decision_records?: DramaticDecisionRecord[];
+  origin_event_chain_head: Sha256;
+  order_high_water: number;
+  steps: ReplayStep[];
+  /**
+   * @minItems 1
+   */
+  checks: [
+    {
+      state_version: StateVersion;
+      state_hash: Sha256;
+    },
+    ...{
+      state_version: StateVersion;
+      state_hash: Sha256;
+    }[],
+  ];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ResumedLegacyEnvelope".
+ */
+export interface ResumedLegacyEnvelope {
+  snapshot: UnmarkedSnapshot;
+  prefix_snapshot: UnmarkedSnapshot & {
+    /**
+     * @maxItems 0
+     */
+    events?: [];
+    [k: string]: unknown;
+  };
+  resume_start: ResumeStart;
+  /**
+   * @minItems 1
+   */
+  replay_segments: [ReplayTrace2, ...ReplayTrace2[]];
+}
+export interface ReplayTrace2 {
   origin_run_id: RunId;
   initial_state_hash: Sha256;
   decision_records?: DramaticDecisionRecord[];

@@ -20,7 +20,14 @@ interface ManifestRow {
   definition: ContractDefinitionName;
   pending?: string;
   schema_expectation: { result: "valid" | "invalid" | "pending"; error_location: string | null };
-  semantic_expectation: { result: string; category: string; code: string | null };
+  semantic_expectation: {
+    result: string;
+    category: string;
+    code: string | null;
+    pointer?: string;
+  };
+  first_semantic_error?: string;
+  engine_only_rules?: Array<{ rule: string; semantic: string }>;
 }
 
 const examplesRoot = fileURLToPath(new URL("../../../docs/contracts/examples/", import.meta.url));
@@ -128,10 +135,41 @@ function credentialProperties(root: JsonObject): string[] {
 }
 
 describe("cog.v1 revision 1.1 bundle", () => {
-  it("strictly compiles every one of the 121 named definitions", () => {
-    expect(contractDefinitionNames).toHaveLength(121);
+  it("strictly compiles every one of the 125 named definitions", () => {
+    expect(contractDefinitionNames).toHaveLength(125);
     for (const definitionName of contractDefinitionNames) {
       expect(() => validatorFor(definitionName)).not.toThrow();
+    }
+  });
+
+  it("resolves each ImportBody shape to exactly one of its three branches", () => {
+    const bare = readJson(examplesRoot + "/07-save-snapshot.json");
+    const versioned = readJson(examplesRoot + "/08-versioned-save.json") as JsonObject;
+    const restoreWithEvidence = {
+      snapshot: versioned,
+      initial_starts: versioned.initial_starts,
+      replay_trace: versioned.replay_trace,
+    };
+    const resumed = readJson(examplesRoot + "/20-resumed-legacy.json");
+    const cases = [
+      [bare, "SaveSnapshot"],
+      [restoreWithEvidence, "RestoreWithEvidence"],
+      [resumed, "ResumedLegacyEnvelope"],
+    ] as const satisfies ReadonlyArray<
+      readonly [unknown, "SaveSnapshot" | "RestoreWithEvidence" | "ResumedLegacyEnvelope"]
+    >;
+    const branches = [
+      "SaveSnapshot",
+      "RestoreWithEvidence",
+      "ResumedLegacyEnvelope",
+    ] as const;
+
+    expect(currentSchema.$defs.ImportBody.oneOf).toHaveLength(3);
+    for (const [value, expectedBranch] of cases) {
+      expect(validateContract("ImportBody", value), expectedBranch).toBe(true);
+      expect(branches.filter((branch) => validateContract(branch, value))).toEqual([
+        expectedBranch,
+      ]);
     }
   });
 
@@ -248,6 +286,66 @@ describe("contract example manifest", () => {
     expect(validateContract("CreateSaveRequest", { label: astralLabel })).toBe(true);
     expect(utf16Length(astralLabel)).toBe(62);
     expect(utf16Length(astralLabel) <= 60).toBe(false);
+  });
+
+  it("declares the resumed-legacy engine boundary and exact negative findings", () => {
+    const positive = manifest.rows.find((row) => row.path === "20-resumed-legacy.json")!;
+    expect(positive.engine_only_rules).toEqual([
+      { rule: "restore_without_restore_issues", semantic: "engine" },
+      { rule: "rehash_after_restore", semantic: "engine" },
+    ]);
+
+    const expected: Record<string, { code: string; pointer: string; layer: "schema" | "semantic" }> = {
+      "negative/20-marked-snapshot.json": {
+        code: "RESUMED_SNAPSHOT_MARKED",
+        pointer: "/snapshot/versions",
+        layer: "schema",
+      },
+      "negative/20-prefix-chain.json": {
+        code: "PREFIX_CHAIN_MISMATCH",
+        pointer: "/resume_start/prefix_event_chain_head",
+        layer: "semantic",
+      },
+      "negative/20-replay-initial-hash.json": {
+        code: "REPLAY_INITIAL_HASH_MISMATCH",
+        pointer: "/replay_segments/0/initial_state_hash",
+        layer: "semantic",
+      },
+      "negative/20-writer-event.json": {
+        code: "WRITER_EVENT_11_INVALID",
+        pointer: "/snapshot/events/1",
+        layer: "semantic",
+      },
+      "negative/20-missing-decision-record.json": {
+        code: "DECISION_RECORD_MISSING",
+        pointer: "/replay_segments/0/decision_records",
+        layer: "semantic",
+      },
+      "negative/20-unverified-to.json": {
+        code: "UNVERIFIED_VERSION_TO_MISMATCH",
+        pointer: "/resume_start/unverified_state_versions/to",
+        layer: "semantic",
+      },
+    };
+
+    for (const [path, finding] of Object.entries(expected)) {
+      const row = manifest.rows.find((candidate) => candidate.path === path)!;
+      expect(row.semantic_expectation.code, path).toBe(finding.code);
+      if (finding.layer === "schema") {
+        expect(row.schema_expectation.error_location, path).toBe(finding.pointer);
+      } else {
+        expect(row.semantic_expectation.pointer, path).toBe(finding.pointer);
+        expect(row.first_semantic_error, path).toBe(finding.code);
+      }
+    }
+
+    const marked = readJson(examplesRoot + "/negative/20-marked-snapshot.json");
+    expect(validateContract("ResumedLegacyEnvelope", marked)).toBe(false);
+    expect(
+      validatorFor("ResumedLegacyEnvelope").errors?.some((error) =>
+        error.instancePath.startsWith("/snapshot/versions"),
+      ),
+    ).toBe(true);
   });
 });
 
