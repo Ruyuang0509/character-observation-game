@@ -34,6 +34,7 @@ interface RunRow {
   versions_json: string;
   initial_starts_json: string | null;
   writer_evidence_json: string | null;
+  writer_started: number;
   decision_order_high_water: number;
 }
 
@@ -176,6 +177,7 @@ export interface StoredRun {
   readonly versions: RunVersions;
   readonly initialStarts: readonly ResolvedStart[] | undefined;
   readonly writerEvidence: WriterEvidence | undefined;
+  readonly writerStarted: boolean;
   readonly decisionOrderHighWater: number;
 }
 
@@ -340,6 +342,20 @@ function usageTokenTotal(usage: UsageReport): number {
     (usage.cache_read_input_tokens ?? 0) + (usage.cache_write_input_tokens ?? 0);
 }
 
+function decisionRecordForRun(
+  record: DramaticDecisionRecord,
+  runId: string,
+): DramaticDecisionRecord {
+  return {
+    ...structuredClone(record),
+    result: {
+      ...structuredClone(record.result),
+      run_id: runId,
+      events: record.result.events.map((event) => ({ ...event, run_id: runId })),
+    },
+  } as DramaticDecisionRecord;
+}
+
 function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageReport {
   return {
     schema_version: "cog.v1",
@@ -485,6 +501,7 @@ function parseRun(row: RunRow): StoredRun {
     versions: parsedVersions(row.versions_json, state),
     initialStarts: parsedInitialStarts(row.initial_starts_json),
     writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
+    writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
     decisionOrderHighWater: row.decision_order_high_water,
   };
 }
@@ -609,6 +626,7 @@ export class GameDatabase {
         versions_json TEXT NOT NULL DEFAULT '',
         initial_starts_json TEXT,
         writer_evidence_json TEXT,
+        writer_started INTEGER NOT NULL DEFAULT 0,
         decision_order_high_water INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS events (
@@ -750,7 +768,11 @@ export class GameDatabase {
     this.ensureColumn("runs", "versions_json", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
+    this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
+    this.raw.prepare(
+      "UPDATE runs SET writer_started = 1 WHERE writer_evidence_json IS NOT NULL",
+    ).run();
     this.raw.prepare("UPDATE runs SET scheduler_mode = 'paid' WHERE scheduler_mode IS NULL").run();
     const maxTokensAdded = this.ensureColumn(
       "run_budgets",
@@ -976,7 +998,12 @@ export class GameDatabase {
     `);
     writerEvidenceTraces(evidence).forEach((trace, segmentIndex) => {
       for (const record of trace.decision_records ?? []) {
-        insert.run(runId, segmentIndex, record.decision_id, JSON.stringify(record));
+        insert.run(
+          runId,
+          segmentIndex,
+          record.decision_id,
+          JSON.stringify(decisionRecordForRun(record, runId)),
+        );
       }
     });
   }
@@ -998,8 +1025,8 @@ export class GameDatabase {
         INSERT INTO runs(
           run_id, player_id, seed, state_json, usage_json, created_at,
           timeline_id, timeline_generation, scheduler_mode, versions_json, initial_starts_json,
-          writer_evidence_json, decision_order_high_water
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+          writer_evidence_json, writer_started, decision_order_high_water
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
       `).run(
         runId,
         playerId,
@@ -1012,6 +1039,7 @@ export class GameDatabase {
         JSON.stringify(versions),
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
         writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
         decisionOrderHighWater,
       );
       this.raw.prepare(`
@@ -1440,11 +1468,13 @@ export class GameDatabase {
       this.raw.prepare(`
         UPDATE runs SET state_json = ?,
           writer_evidence_json = ?,
+          writer_started = MAX(writer_started, ?),
           decision_order_high_water = MAX(decision_order_high_water, ?)
         WHERE run_id = ?
       `).run(
         JSON.stringify(state),
         writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
         decision.order,
         runId,
       );
@@ -1536,10 +1566,14 @@ export class GameDatabase {
           previousState.world.state_hash !== state.world.state_hash ||
           previousState.eventChainHead !== state.eventChainHead);
       if (options.writerEvidence !== undefined || unrecordedWorldBatch) {
-        this.raw.prepare("UPDATE runs SET state_json = ?, writer_evidence_json = ? WHERE run_id = ?")
+        this.raw.prepare(
+          "UPDATE runs SET state_json = ?, writer_evidence_json = ?, " +
+          "writer_started = MAX(writer_started, ?) WHERE run_id = ?",
+        )
           .run(
             JSON.stringify(state),
             options.writerEvidence === undefined ? null : JSON.stringify(options.writerEvidence),
+            options.writerEvidence === undefined ? 0 : 1,
             runId,
           );
       } else {
@@ -1731,6 +1765,7 @@ export class GameDatabase {
         UPDATE runs
         SET seed = ?, state_json = ?, timeline_id = ?, timeline_generation = ?,
             versions_json = ?, initial_starts_json = ?, writer_evidence_json = ?,
+            writer_started = MAX(writer_started, ?),
             decision_order_high_water = MAX(decision_order_high_water, ?)
         WHERE run_id = ?
       `).run(
@@ -1741,6 +1776,7 @@ export class GameDatabase {
         JSON.stringify(versions),
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
         writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
+        writerEvidence === undefined ? 0 : 1,
         decisionOrderHighWater,
         runId,
       );

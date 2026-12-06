@@ -2083,6 +2083,7 @@ interface ReplayedIssue {
   readonly trigger: PendingDecision;
   readonly issuedTick: number;
   readonly order: number;
+  readonly contextDigest: string;
 }
 
 function assertReplayedDecisionRecord(
@@ -2119,6 +2120,7 @@ function replayOneTrace(
   initial: EngineState,
   rawTrace: ReplayTrace,
   requireRecords: boolean,
+  allowOpaquePrefixCloses = false,
 ): EngineState {
   const trace = normalizedTraceRecords(rawTrace);
   let state = initial.world.run_id === trace.origin_run_id
@@ -2137,13 +2139,17 @@ function replayOneTrace(
   const issues = new Map<string, ReplayedIssue>();
   const issuedOrders = new Set<number>();
   const seenRecords = new Set<string>();
+  const committedDecisionIds: string[] = [];
   let committedCount = 0;
+  let opaquePrefixBoundaryOpen = allowOpaquePrefixCloses;
 
   for (const step of trace.steps) {
     const before = state;
     if (step.op === "advance") {
+      opaquePrefixBoundaryOpen = false;
       state = advance(state, step.ticks, new SeededRng(state.world.rng_state)).newState;
     } else if (step.op === "issue") {
+      opaquePrefixBoundaryOpen = false;
       if (issues.has(step.decision_id) || issuedOrders.has(step.order) || step.order > trace.order_high_water) {
         replayMismatch("issue identity or order mismatch: " + step.decision_id);
       }
@@ -2170,17 +2176,31 @@ function replayOneTrace(
         trigger: structuredClone(step.trigger),
         issuedTick: before.world.sim_tick,
         order: step.order,
+        contextDigest: issued.context.context_digest,
       });
       issuedOrders.add(step.order);
     } else if (step.op === "close_lease") {
       const decision = state.runtime.decisions[step.decision_id];
-      if (decision === undefined) replayMismatch("close_lease references a closed decision");
-      let closed = step.requeue ? enqueuePendingDecision(state, decision.trigger) : state;
-      const { [step.decision_id]: _closed, ...remaining } = closed.runtime.decisions;
-      state = { ...closed, runtime: { ...closed.runtime, decisions: remaining } };
+      if (decision === undefined) {
+        // A resumed legacy prefix cannot carry its private pre-upgrade lease
+        // contexts. Leading close steps are therefore audit markers only: the
+        // cold restore has already rebuilt each real cause into the pending
+        // queue, and no model/fallback step may use these unissued ids.
+        if (!opaquePrefixBoundaryOpen || issues.has(step.decision_id)) {
+          replayMismatch("close_lease references a closed decision");
+        }
+      } else {
+        let closed = step.requeue ? enqueuePendingDecision(state, decision.trigger) : state;
+        const { [step.decision_id]: _closed, ...remaining } = closed.runtime.decisions;
+        state = { ...closed, runtime: { ...closed.runtime, decisions: remaining } };
+      }
     } else if (step.op === "model") {
+      opaquePrefixBoundaryOpen = false;
       const issue = issues.get(step.proposal.decision_id);
       if (issue === undefined) replayMismatch("model step has no issue");
+      if (step.proposal.context_digest !== issue.contextDigest) {
+        replayMismatch("CONTEXT_DIGEST_MISMATCH: " + step.proposal.decision_id);
+      }
       const applied = apply(state, step.proposal, new SeededRng(state.world.rng_state));
       if (!applied.ok) replayMismatch("model proposal failed replay: " + applied.error.code);
       state = applied.newState;
@@ -2194,11 +2214,17 @@ function replayOneTrace(
         seenRecords,
         requireRecords,
       );
+      committedDecisionIds.push(step.proposal.decision_id);
       committedCount += 1;
     } else {
+      opaquePrefixBoundaryOpen = false;
       const issue = issues.get(step.decision_id);
       const decision = state.runtime.decisions[step.decision_id];
       if (issue === undefined || decision === undefined) replayMismatch("fallback step has no issue");
+      // ReplayStep.issue has no independently recorded digest in contract 1.1.
+      // A model proposal supplies one for the comparison above; fallback and
+      // still-open leases have no independent digest until the contract grows
+      // such evidence, so structural replay is the strongest available check.
       const applied = applyFallback(
         state,
         step.decision_id,
@@ -2217,6 +2243,7 @@ function replayOneTrace(
         seenRecords,
         requireRecords,
       );
+      committedDecisionIds.push(step.decision_id);
       committedCount += 1;
     }
 
@@ -2235,9 +2262,17 @@ function replayOneTrace(
   if (state.eventChainHead !== trace.origin_event_chain_head) {
     replayMismatch("segment event-chain head mismatch");
   }
-  if ((trace.decision_records !== undefined || requireRecords) &&
-      seenRecords.size !== committedCount) {
-    replayMismatch("decision records do not match committed steps");
+  if (trace.decision_records !== undefined || requireRecords) {
+    const records = trace.decision_records ?? [];
+    const expectedIds = [...committedDecisionIds].sort((left, right) =>
+      (issues.get(left)?.order ?? 0) - (issues.get(right)?.order ?? 0));
+    const actualIds = records.map((record) => record.decision_id);
+    if (seenRecords.size !== committedCount ||
+        records.length !== committedCount ||
+        new Set(actualIds).size !== actualIds.length ||
+        !canonicalEqual(actualIds, expectedIds)) {
+      replayMismatch("decision records do not match committed steps");
+    }
   }
   return state;
 }
@@ -2246,18 +2281,29 @@ function replayTraceChain(
   initial: EngineState,
   traces: readonly ReplayTrace[],
   requireFirstRecords: boolean,
+  allowOpaquePrefixCloses = false,
 ): EngineState {
   if (traces.length === 0) replayMismatch("portable replay has no segment");
   let state = initial;
   traces.forEach((trace, index) => {
     if (index > 0) state = closeReplayStateLeases(state);
-    state = replayOneTrace(state, trace, index === 0 ? requireFirstRecords : true);
+    state = replayOneTrace(
+      state,
+      trace,
+      index === 0 ? requireFirstRecords : true,
+      index === 0 && allowOpaquePrefixCloses,
+    );
   });
   return state;
 }
 
 function assertReplayMatchesSnapshot(state: EngineState, snapshot: SaveSnapshot): void {
+  const stateWorldConfig = snapshot.versions.contract_revision === "1.1"
+    ? state.worldConfig
+    : unmarkedWorldConfig(state.worldConfig);
   if (state.world.run_id !== snapshot.run_id ||
+      !canonicalEqual(stateWorldConfig, snapshot.world_config) ||
+      !canonicalEqual(state.profiles, snapshot.profiles) ||
       !canonicalEqual(state.world, snapshot.state) ||
       !canonicalEqual(state.memories, snapshot.memories) ||
       !canonicalEqual(state.events, snapshot.events) ||
@@ -2374,10 +2420,24 @@ function validateResumedReplay(envelope: ResumedLegacyEnvelope): ValidatedPortab
   const snapshot = envelope.snapshot as SaveSnapshot;
   const prefixSnapshot = envelope.prefix_snapshot as SaveSnapshot;
   const marker = envelope.resume_start;
+  const snapshotImmutable = {
+    schema_version: snapshot.schema_version,
+    versions: snapshot.versions,
+    seed: snapshot.seed,
+    world_config: snapshot.world_config,
+    profiles: snapshot.profiles,
+  };
+  const prefixImmutable = {
+    schema_version: prefixSnapshot.schema_version,
+    versions: prefixSnapshot.versions,
+    seed: prefixSnapshot.seed,
+    world_config: prefixSnapshot.world_config,
+    profiles: prefixSnapshot.profiles,
+  };
   if (snapshot.run_id !== prefixSnapshot.run_id ||
-      snapshot.versions.ruleset_version !== prefixSnapshot.versions.ruleset_version ||
+      !canonicalEqual(snapshotImmutable, prefixImmutable) ||
       snapshot.versions.ruleset_version !== marker.prefix_ruleset_version) {
-    replayMismatch("resumed prefix run or ruleset mismatch");
+    replayMismatch("resumed prefix immutable fields mismatch");
   }
   if (!isRulesetVersion(marker.prefix_ruleset_version)) {
     throw new AppError("VERSION_UNSUPPORTED");
@@ -2414,7 +2474,7 @@ function validateResumedReplay(envelope: ResumedLegacyEnvelope): ValidatedPortab
     if (!writerEventValidator(event)) replayMismatch("post-resume event is not WriterEvent11");
   }
   const traces = envelope.replay_segments.map(normalizedTraceRecords);
-  const state = replayTraceChain(prefixState, traces, true);
+  const state = replayTraceChain(prefixState, traces, true, true);
   assertReplayMatchesSnapshot(state, snapshot);
   return {
     state,
@@ -2560,6 +2620,67 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return run.writerEvidence ?? resumeWriterForLegacy(run);
   }
 
+  function beginWriterAtLegacyLeaseBoundary(
+    run: StoredRun,
+    initialState: EngineState,
+  ): {
+    readonly state: EngineState;
+    readonly writerEvidence: WriterEvidence | undefined;
+    readonly expiredDecisionIds: readonly string[];
+    readonly started: boolean;
+  } {
+    if (run.writerEvidence !== undefined) {
+      return {
+        state: initialState,
+        writerEvidence: run.writerEvidence,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    if (run.writerStarted) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    const openDecisions = database.openDecisions(run.runId);
+    if (openDecisions.length === 0) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    let writerEvidence = resumeWriterForLegacy(run);
+    if (writerEvidence === undefined) {
+      return {
+        state: initialState,
+        writerEvidence: undefined,
+        expiredDecisionIds: [],
+        started: false,
+      };
+    }
+    let state = initialState;
+    const expiredDecisionIds: string[] = [];
+    for (const decision of openDecisions) {
+      const beforeClose = state;
+      const requeue = storedDecisionHasCause(state, decision);
+      state = requeue
+        ? invalidateDecisionLease(state, decision)
+        : discardDecisionLease(state, decision);
+      writerEvidence = appendWriterStep(writerEvidence, {
+        op: "close_lease",
+        decision_id: decision.decisionId,
+        requeue,
+      }, beforeClose, state);
+      expiredDecisionIds.push(decision.decisionId);
+    }
+    return { state, writerEvidence, expiredDecisionIds, started: true };
+  }
+
   function completedDecisionRecord(
     run: StoredRun,
     decision: StoredDecision,
@@ -2687,6 +2808,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     }
     const error = caught instanceof AppError
       ? caught
+      : (isRecord(caught) && caught["code"] === "FST_ERR_CTP_BODY_TOO_LARGE")
+        ? new AppError("SCHEMA_INVALID", {
+            status: 413,
+            retryable: false,
+            hint: "stop",
+          })
       : (isRecord(caught) && (caught["code"] === "FST_ERR_CTP_INVALID_JSON" || caught["statusCode"] === 400))
         ? new AppError("SCHEMA_INVALID")
         : new AppError("INTERNAL");
@@ -2796,9 +2923,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         deferBusyPendingDecisions(run.state),
         previouslyLeasedSources,
       );
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, reconciledState);
+      reconciledState = writerBoundary.state;
+      writerEvidence = writerBoundary.writerEvidence;
       const open: StoredDecision[] = [];
-      const expiredDecisionIds: string[] = [];
+      const expiredDecisionIds = [...writerBoundary.expiredDecisionIds];
+      const boundaryDecisionIds = new Set(writerBoundary.expiredDecisionIds);
       for (const decision of database.openDecisions(run.runId)) {
+        if (boundaryDecisionIds.has(decision.decisionId)) continue;
         const hasCause = storedDecisionHasCause(reconciledState, decision);
         if (hasCause && now <= decision.expiresAtMs && canActorDecideNow(reconciledState, decision.actorId)) {
           open.push(decision);
@@ -2905,13 +3037,18 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
       if (body.kind !== "character_action") return reply.status(204).send();
-      const existing = database.getOpenDecision(run.runId, body.actor_id);
       const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
       let decisionState = sanitizeDecisionState(
         deferBusyPendingDecisions(run.state),
         previouslyLeasedSources,
       );
-      const expiredDecisionIds: string[] = [];
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
+      decisionState = writerBoundary.state;
+      writerEvidence = writerBoundary.writerEvidence;
+      const expiredDecisionIds = [...writerBoundary.expiredDecisionIds];
+      const existing = writerBoundary.started
+        ? undefined
+        : database.getOpenDecision(run.runId, body.actor_id);
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
           const beforeClose = decisionState;
@@ -3073,11 +3210,29 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(unknownField(actionProposalValidator.errors) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       const proposal = request.body;
-      const decision = verifyDecision(run, request.params.decisionId);
+      let decision = verifyDecision(run, request.params.decisionId);
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
         });
+      }
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, run.state);
+      if (writerBoundary.started) {
+        database.commitState(
+          run.runId,
+          writerBoundary.state,
+          run.state.events.length,
+          run.state.memories.length,
+          {
+            expiredDecisionIds: writerBoundary.expiredDecisionIds,
+            writerEvidence: writerBoundary.writerEvidence,
+          },
+        );
+        decision = verifyDecision({
+          ...run,
+          state: writerBoundary.state,
+          writerEvidence: writerBoundary.writerEvidence,
+        }, request.params.decisionId);
       }
       if (!storedDecisionHasCause(run.state, decision)) {
         throw new AppError("DECISION_EXPIRED", {
@@ -3162,8 +3317,27 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     async (request, reply) => withRunLock(request.params.runId, () => {
       const run = continuableRun(request, request.params.runId);
       const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
-      const decision = verifyDecision(run, request.params.decisionId);
-      const decisionState = deferBusyPendingDecisions(run.state);
+      let decision = verifyDecision(run, request.params.decisionId);
+      let decisionState = deferBusyPendingDecisions(run.state);
+      const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
+      decisionState = writerBoundary.state;
+      if (writerBoundary.started) {
+        database.commitState(
+          run.runId,
+          decisionState,
+          run.state.events.length,
+          run.state.memories.length,
+          {
+            expiredDecisionIds: writerBoundary.expiredDecisionIds,
+            writerEvidence: writerBoundary.writerEvidence,
+          },
+        );
+        decision = verifyDecision({
+          ...run,
+          state: decisionState,
+          writerEvidence: writerBoundary.writerEvidence,
+        }, request.params.decisionId);
+      }
       if (!canActorDecideNow(decisionState, decision.actorId)) {
         const requeued = invalidateDecisionLease(decisionState, decision);
         const writerEvidence = run.writerEvidence === undefined
@@ -3371,17 +3545,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     });
   });
 
-  app.post("/v1/saves/import", async (request, reply) => {
-    const declaredLength = Number(request.headers["content-length"] ?? "0");
-    const serializedLength = utf8Bytes(JSON.stringify(request.body)).length;
-    if ((Number.isFinite(declaredLength) && declaredLength > PORTABLE_SAVE_LIMIT_BYTES) ||
-        serializedLength > PORTABLE_SAVE_LIMIT_BYTES) {
-      throw new AppError("SCHEMA_INVALID", {
-        status: 413,
-        retryable: false,
-        hint: "stop",
-      });
-    }
+  app.post("/v1/saves/import", { bodyLimit: PORTABLE_SAVE_LIMIT_BYTES }, async (request, reply) => {
     const body = validateBody<ImportBody>("ImportBody", request.body);
     const resumed = isRecord(body) && "resume_start" in body
       ? body as unknown as ResumedLegacyEnvelope

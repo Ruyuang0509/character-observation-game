@@ -6687,6 +6687,13 @@ describe("Milestone 3 HTTP API", () => {
     expect(omitted.response.status).toBe(201);
     expect(omitted.body.semantic_attempt_limit).toBeUndefined();
     expect(omitted.response.headers.get("x-cog-paid-dispatch")).toBeNull();
+    expect((await submit(
+      first.client,
+      created.runId,
+      created.epoch,
+      omitted.body,
+      proposal(omitted.body, "prp_limitomitted1"),
+    )).response.status).toBe(200);
 
     await first.app.close();
     const second = await startServer({ semanticAttemptLimit: 3 }, first.databasePath);
@@ -6700,6 +6707,13 @@ describe("Milestone 3 HTTP API", () => {
     expect(three.body.semantic_attempt_limit).toBe(3);
     expect(three.response.headers.get("x-cog-paid-dispatch")).toBe("1");
     expect(three.response.headers.get("x-cog-cause-id")).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect((await submit(
+      second.client,
+      created.runId,
+      created.epoch,
+      three.body,
+      proposal(three.body, "prp_limitthree001"),
+    )).response.status).toBe(200);
 
     await second.app.close();
     const third = await startServer({ semanticAttemptLimit: 2 }, first.databasePath);
@@ -6711,6 +6725,13 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(two.response.status).toBe(201);
     expect(two.body.semantic_attempt_limit).toBe(2);
+    expect((await submit(
+      third.client,
+      created.runId,
+      created.epoch,
+      two.body,
+      proposal(two.body, "prp_limittwo00001"),
+    )).response.status).toBe(200);
 
     const saved = await third.client.post<{ save_id: string }>(
       "/v1/runs/" + created.runId + "/saves",
@@ -6734,6 +6755,89 @@ describe("Milestone 3 HTTP API", () => {
     expect(imported.response.status).toBe(201);
     expect(target.app.gameDatabase.runVersions(imported.body.run_id)?.ruleset_version)
       .toBe(envelope.snapshot.versions.ruleset_version);
+
+    const rejectDigestTampering = async (
+      decisionId: string,
+      mutate: (step: Extract<(typeof issueSteps)[number], { op: "issue" }>) => void,
+    ): Promise<void> => {
+      const candidate = structuredClone(envelope) as ResumedLegacyEnvelope;
+      const candidateStep = candidate.replay_segments
+        .flatMap((trace) => trace.steps)
+        .find((step) => step.op === "issue" && step.decision_id === decisionId);
+      if (candidateStep === undefined || candidateStep.op !== "issue") {
+        throw new Error("Expected the model-backed issue step.");
+      }
+      mutate(candidateStep);
+      const rejectedTarget = await startServer();
+      const rejected = await rejectedTarget.client.post<ErrorResponse>("/v1/saves/import", candidate);
+      expectError(rejected, "SCHEMA_INVALID", 422);
+      expect(rejected.body.error.restore_issues).toEqual([expect.objectContaining({
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: expect.stringContaining("CONTEXT_DIGEST_MISMATCH"),
+      })]);
+      expect(runCount(rejectedTarget.app)).toBe(0);
+      expect(saveCount(rejectedTarget.app)).toBe(0);
+    };
+    await rejectDigestTampering(omitted.body.decision_id, (step) => {
+      (step as typeof step & { semantic_attempt_limit?: number }).semantic_attempt_limit = 3;
+    });
+    await rejectDigestTampering(three.body.decision_id, (step) => {
+      delete (step as typeof step & { semantic_attempt_limit?: number }).semantic_attempt_limit;
+    });
+    await rejectDigestTampering(two.body.decision_id, (step) => {
+      (step as typeof step & { semantic_attempt_limit?: number }).semantic_attempt_limit = 3;
+    });
+  });
+
+  it("documents the 1.1 digest-evidence limit for fallback and still-open leases", async () => {
+    const source = await startServer({ semanticAttemptLimit: 2 });
+    const created = await createRun(source.client, "wld_replay_digest_limit");
+    queueDramatic(source.app, created.runId, "chr_xiaoqing");
+    queueDramatic(source.app, created.runId, "chr_azhe");
+    const fallbackLease = await source.client.post<DecisionContext>(
+      "/v1/runs/" + created.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_xiaoqing", kind: "character_action" },
+      created.epoch,
+    );
+    const openLease = await source.client.post<DecisionContext>(
+      "/v1/runs/" + created.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
+      created.epoch,
+    );
+    expect(fallbackLease.response.status).toBe(201);
+    expect(openLease.response.status).toBe(201);
+    expect(fallbackLease.body.semantic_attempt_limit).toBe(2);
+    expect(openLease.body.semantic_attempt_limit).toBe(2);
+    const fallback = await source.client.post<CommitResult>(
+      "/v1/runs/" + created.runId + "/decisions/" + fallbackLease.body.decision_id + "/abandon",
+      { schema_version: "cog.v1", reason: "timeout", attempts_used: 1 },
+      created.epoch,
+    );
+    expect(fallback.response.status).toBe(200);
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + created.runId + "/saves",
+      { label: "fallback and open digest limit" },
+      created.epoch,
+    );
+    const portable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+    const candidate = structuredClone(portable.body);
+    const issueSteps = candidate.replay_segments.flatMap((trace) => trace.steps)
+      .filter((step) => step.op === "issue" &&
+        (step.decision_id === fallbackLease.body.decision_id || step.decision_id === openLease.body.decision_id));
+    expect(issueSteps).toHaveLength(2);
+    for (const step of issueSteps) {
+      if (step.op === "issue") {
+        (step as typeof step & { semantic_attempt_limit?: number }).semantic_attempt_limit = 3;
+      }
+    }
+    const target = await startServer();
+    const imported = await target.client.post<{ run_id: string }>("/v1/saves/import", candidate);
+    expect(imported.response.status).toBe(201);
+    expect(runCount(target.app)).toBe(1);
+    expect(saveCount(target.app)).toBe(1);
   });
 
   it("enforces the portable upload limit at 1,048,575, 1,048,576, and 1,048,577 bytes", async () => {
@@ -6773,6 +6877,30 @@ describe("Milestone 3 HTTP API", () => {
         expect(saveCount(target.app)).toBe(0);
       }
     }
+
+    const chunkedTarget = await startServer();
+    const chunkedBytes = new TextEncoder().encode(rawJsonAtByteLength(portable.body, 1_048_577));
+    const chunkedBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunkedBytes);
+        controller.close();
+      },
+    });
+    const chunked = await chunkedTarget.client.json<ErrorResponse>("/v1/saves/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: chunkedBody as unknown as RequestInit["body"],
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    expectError(chunked, "SCHEMA_INVALID", 413);
+    expect(runCount(chunkedTarget.app)).toBe(0);
+    expect(saveCount(chunkedTarget.app)).toBe(0);
+
+    const missingTarget = await startServer();
+    const missing = await missingTarget.client.json<ErrorResponse>("/v1/saves/import", { method: "POST" });
+    expectError(missing, "SCHEMA_INVALID", 422);
+    expect(runCount(missingTarget.app)).toBe(0);
+    expect(saveCount(missingTarget.app)).toBe(0);
   });
 
   it("portable_preserves_resumed_decision_records through two cold legacy imports and two envelope imports", async () => {
@@ -6873,9 +7001,22 @@ describe("Milestone 3 HTTP API", () => {
       portable.body,
     );
     expect(firstEnvelopeImport.response.status).toBe(201);
-    expect(normalizedDecisionRecords(firstEnvelopeTarget.app.gameDatabase.decisionRecords(
+    const firstImportedRecords = firstEnvelopeTarget.app.gameDatabase.decisionRecords(
       firstEnvelopeImport.body.run_id,
-    ))).toEqual(normalizedDecisionRecords(sourceRecords));
+    );
+    expect(normalizedDecisionRecords(firstImportedRecords)).toEqual(normalizedDecisionRecords(sourceRecords));
+    expect(firstImportedRecords.map((record) => record.result.run_id))
+      .toEqual([firstEnvelopeImport.body.run_id]);
+    expect(firstImportedRecords.flatMap((record) => record.result.events.map((event) => event.run_id)))
+      .toEqual(firstImportedRecords.flatMap((record) => record.result.events.map(() =>
+        firstEnvelopeImport.body.run_id)));
+    const firstStoredEvidence = firstEnvelopeTarget.app.gameDatabase
+      .getRun(firstEnvelopeImport.body.run_id, firstEnvelopeTarget.app.gameDatabase.playerForSession(
+        firstEnvelopeTarget.client.sessionCookie()?.split("=", 2)[1] ?? "",
+      ) ?? "")?.writerEvidence;
+    if (firstStoredEvidence?.kind !== "resumed") throw new Error("Expected resumed writer evidence.");
+    expect(firstStoredEvidence.replaySegments.flatMap((trace) => trace.decision_records ?? [])
+      .map((record) => record.result.run_id)).toEqual([continuedRunId]);
     const reexported = await firstEnvelopeTarget.client.json<ResumedLegacyEnvelope>(
       "/v1/saves/" + firstEnvelopeImport.body.save_id + "/export?format=portable",
     );
@@ -6888,9 +7029,15 @@ describe("Milestone 3 HTTP API", () => {
       reexported.body,
     );
     expect(secondEnvelopeImport.response.status).toBe(201);
-    expect(normalizedDecisionRecords(secondEnvelopeTarget.app.gameDatabase.decisionRecords(
+    const secondImportedRecords = secondEnvelopeTarget.app.gameDatabase.decisionRecords(
       secondEnvelopeImport.body.run_id,
-    ))).toEqual(normalizedDecisionRecords(sourceRecords));
+    );
+    expect(normalizedDecisionRecords(secondImportedRecords)).toEqual(normalizedDecisionRecords(sourceRecords));
+    expect(secondImportedRecords.map((record) => record.result.run_id))
+      .toEqual([secondEnvelopeImport.body.run_id]);
+    expect(secondImportedRecords.flatMap((record) => record.result.events.map((event) => event.run_id)))
+      .toEqual(secondImportedRecords.flatMap((record) => record.result.events.map(() =>
+        secondEnvelopeImport.body.run_id)));
 
     const rejectMutation = async (
       mutate: (candidate: any) => void,
@@ -6940,6 +7087,131 @@ describe("Milestone 3 HTTP API", () => {
     await rejectMutation((candidate) => {
       candidate.resume_start.unverified_state_versions.to += 1;
     }, "resumed unverified_state_versions mismatch");
+    await rejectMutation((candidate) => {
+      candidate.prefix_snapshot.profiles[0].summary += " altered prefix";
+    }, "resumed prefix immutable fields mismatch");
+    await rejectMutation((candidate) => {
+      const segment = candidate.replay_segments.find((trace: { decision_records?: DramaticDecisionRecord[] }) =>
+        (trace.decision_records?.length ?? 0) > 0);
+      const existing = segment?.decision_records?.[0];
+      if (segment === undefined || existing === undefined) throw new Error("Expected a segment decision record.");
+      segment.decision_records?.push({
+        ...structuredClone(existing),
+        decision_id: "dec_surplusrecord01",
+        order: existing.order + 100,
+        result: {
+          ...structuredClone(existing.result),
+          decision_id: "dec_surplusrecord01",
+        },
+      });
+    }, "decision records do not match committed steps");
+  });
+
+  it("invalidates and requeues pre-upgrade leases before proposal or abandon completion", async () => {
+    for (const completionKind of ["proposal", "abandon"] as const) {
+      const source = await startServer();
+      const run = await createRun(source.client, "wld_preupgrade_" + completionKind);
+      const trigger = queueDramatic(source.app, run.runId, "chr_xiaoqing");
+      const legacyLease = await source.client.post<DecisionContext>(
+        "/v1/runs/" + run.runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: trigger.actor_id, kind: "character_action" },
+        run.epoch,
+      );
+      expect(legacyLease.response.status).toBe(201);
+      source.app.gameDatabase.raw.prepare(
+        "UPDATE runs SET writer_evidence_json = NULL, writer_started = 0 WHERE run_id = ?",
+      ).run(run.runId);
+
+      const stale = completionKind === "proposal"
+        ? await submit(
+            source.client,
+            run.runId,
+            run.epoch,
+            legacyLease.body,
+            proposal(legacyLease.body, "prp_preupgradeold1"),
+          ) as unknown as JsonResponse<ErrorResponse>
+        : await source.client.post<ErrorResponse>(
+            "/v1/runs/" + run.runId + "/decisions/" + legacyLease.body.decision_id + "/abandon",
+            { schema_version: "cog.v1", reason: "timeout", attempts_used: 1 },
+            run.epoch,
+          );
+      expectError(stale, "DECISION_ALREADY_RESOLVED", 409);
+      expect(storedState(source.app, run.runId).pendingDecisions).toContainEqual(trigger);
+
+      const reissued = await source.client.post<DecisionContext>(
+        "/v1/runs/" + run.runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: trigger.actor_id, kind: "character_action" },
+        run.epoch,
+      );
+      expect(reissued.response.status).toBe(201);
+      expect(reissued.body.decision_id).not.toBe(legacyLease.body.decision_id);
+      expect(reissued.body.turn_id).toBeGreaterThan(legacyLease.body.turn_id);
+      expect(reissued.body.trigger).toEqual({
+        reason: trigger.reason,
+        source_event_id: trigger.source_event_id,
+      });
+      if (completionKind === "proposal") {
+        const committed = await submit(
+          source.client,
+          run.runId,
+          run.epoch,
+          reissued.body,
+          proposal(reissued.body, "prp_preupgradenew1"),
+        );
+        expect(committed.response.status).toBe(200);
+      } else {
+        const committed = await source.client.post<CommitResult>(
+          "/v1/runs/" + run.runId + "/decisions/" + reissued.body.decision_id + "/abandon",
+          { schema_version: "cog.v1", reason: "timeout", attempts_used: 1 },
+          run.epoch,
+        );
+        expect(committed.response.status).toBe(200);
+      }
+
+      const sourceRecords = source.app.gameDatabase.decisionRecords(run.runId);
+      expect(sourceRecords).toHaveLength(1);
+      expect(sourceRecords[0]).toMatchObject({
+        decision_id: reissued.body.decision_id,
+        outcome: completionKind === "proposal" ? "model" : "fallback",
+      });
+      expect(sourceRecords[0]?.result.run_id).toBe(run.runId);
+      const saved = await source.client.post<{ save_id: string }>(
+        "/v1/runs/" + run.runId + "/saves",
+        { label: "pre-upgrade " + completionKind },
+        run.epoch,
+      );
+      const portable = await source.client.json<ResumedLegacyEnvelope>(
+        "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+      );
+      expect(portable.response.status).toBe(200);
+      const steps = portable.body.replay_segments.flatMap((trace) => trace.steps);
+      expect(steps).toContainEqual({
+        op: "close_lease",
+        decision_id: legacyLease.body.decision_id,
+        requeue: true,
+      });
+      expect(steps.some((step) => step.op === "issue" &&
+        step.decision_id === reissued.body.decision_id)).toBe(true);
+      expect(steps.some((step) => step.op === "model"
+        ? step.proposal.decision_id === reissued.body.decision_id
+        : step.op === "fallback" && step.decision_id === reissued.body.decision_id)).toBe(true);
+      expect(steps.some((step) => step.op === "model"
+        ? step.proposal.decision_id === legacyLease.body.decision_id
+        : step.op === "fallback" && step.decision_id === legacyLease.body.decision_id)).toBe(false);
+
+      const target = await startServer();
+      const imported = await target.client.post<{ run_id: string }>("/v1/saves/import", portable.body);
+      expect(imported.response.status).toBe(201);
+      const importedRecords = target.app.gameDatabase.decisionRecords(imported.body.run_id);
+      expect(importedRecords).toHaveLength(1);
+      expect(importedRecords[0]).toMatchObject({
+        decision_id: reissued.body.decision_id,
+        outcome: completionKind === "proposal" ? "model" : "fallback",
+        result: { run_id: imported.body.run_id },
+      });
+      expect(importedRecords[0]?.result.events.every((event) =>
+        event.run_id === imported.body.run_id)).toBe(true);
+    }
   });
 
   it("preserves lease cut points, reverse completion, and order high-water through load and portable import", async () => {
