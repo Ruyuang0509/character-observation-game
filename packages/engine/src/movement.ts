@@ -1,4 +1,4 @@
-import type { CharacterState, Position } from "@cog/contracts";
+import type { CharacterState, Position, WorldConfig } from "@cog/contracts";
 
 import { findPath, type GridMap } from "./pathfinding.js";
 import type { MutableEngineState } from "./mutations.js";
@@ -13,22 +13,27 @@ export function samePosition(left: Position, right: Position): boolean {
 }
 
 /** The single static movement grid used by offers, validation, routines and walking. */
-export function staticGridFor(state: EngineState): GridMap {
+export function staticGridForWorldConfig(worldConfig: WorldConfig): GridMap {
   const blocked = new Map<string, Position>();
-  for (const tile of state.worldConfig.scene.grid.blocked_tiles) {
+  for (const tile of worldConfig.scene.grid.blocked_tiles) {
     blocked.set(positionKey(tile), { ...tile });
   }
   // Object anchors are furniture even when older/custom content forgot to repeat
   // the anchor in blocked_tiles. Additional footprint tiles remain represented by
   // blocked_tiles because ObjectDef intentionally has no rendering footprint.
-  for (const object of state.worldConfig.scene.objects) {
+  for (const object of worldConfig.scene.objects) {
     blocked.set(positionKey(object.tile), { ...object.tile });
   }
   return {
-    width: state.worldConfig.scene.grid.width,
-    height: state.worldConfig.scene.grid.height,
+    width: worldConfig.scene.grid.width,
+    height: worldConfig.scene.grid.height,
     blocked: [...blocked.values()],
   };
+}
+
+/** The single static movement grid used by offers, validation, routines and walking. */
+export function staticGridFor(state: EngineState): GridMap {
+  return staticGridForWorldConfig(state.worldConfig);
 }
 
 export function isStaticWalkable(grid: GridMap, position: Position): boolean {

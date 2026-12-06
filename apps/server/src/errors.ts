@@ -7,7 +7,7 @@ type ContractRuleViolation = ErrorResponse["error"]["violations"][number];
 
 export type ErrorDetails = Partial<Pick<
   ErrorResponse["error"],
-  "run_id" | "decision_id" | "proposal_id" | "current_state_version"
+  "run_id" | "decision_id" | "proposal_id" | "current_state_version" | "request_issue"
 >>;
 
 interface ErrorPolicy {
@@ -78,6 +78,11 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
       : {}),
     ...(error.details.current_state_version !== undefined && error.details.current_state_version >= 0
       ? { current_state_version: error.details.current_state_version }
+      : {}),
+    ...(error.details.request_issue !== undefined &&
+        error.details.request_issue.code === "FIELD_COMBINATION" &&
+        error.details.request_issue.request_pointer.startsWith("/")
+      ? { request_issue: error.details.request_issue }
       : {}),
   };
   return {

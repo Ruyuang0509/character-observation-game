@@ -21,12 +21,15 @@ import {
   type CharacterProfile,
   type CommittedEvent,
   type CommitResult,
+  type CreateRunRequest,
+  type CreateRunResponse,
   type DecisionRequest,
   type ErrorCode,
   type ErrorResponse,
   type ModelOutput,
   type PendingDecision,
   type Position,
+  type ResolvedStart,
   type SaveSnapshot,
   type UsageReport,
   type WorldConfig,
@@ -38,6 +41,7 @@ import {
   CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
+  RunStartError,
   advance,
   apply,
   applyFallback,
@@ -57,11 +61,14 @@ import {
   nextEventChainHash,
   planCompletePendingAllowed,
   readyPendingDecisions,
+  resolveInitialStarts,
+  resolvedStartsFromState,
   rebuildEntertainmentTolerance,
   replayPlanCompleteChains,
   sha256,
   stateHash,
   utf8Bytes,
+  validateRunProfileReferences,
   withStateHash,
   type CanonicalJsonValue,
   type DecisionRecord,
@@ -76,6 +83,7 @@ import {
   type BudgetRequestVariant,
   type BudgetReservationRecord,
   type BudgetStatus,
+  type RunVersions,
   type StoredDecision,
   type StoredRun,
 } from "./database.js";
@@ -100,11 +108,7 @@ export interface ServerOptions {
 
 export type CogServer = FastifyInstance & { readonly gameDatabase: GameDatabase };
 
-interface CreateRunBody {
-  readonly world_config: WorldConfig;
-  readonly profiles: CharacterProfile[];
-  readonly seed?: string;
-}
+type CreateRunBody = CreateRunRequest;
 
 interface BudgetPermitRequest {
   readonly schema_version: "cog.v1";
@@ -135,6 +139,10 @@ interface BudgetSettlementRequest {
 
 const SESSION_COOKIE = "cog_session";
 const DEFAULT_SEED = "5f2c9a7e13b40d68";
+const ENGINE_VERSION = "0.1.0";
+const PROMPT_TEMPLATE_VERSION = "pt_char_action.1";
+const LOG_TEMPLATE_VERSION = "lt_zh_tw.1";
+const createRunResponseValidator = validatorFor<CreateRunResponse>("CreateRunResponse");
 const NANOS_PER_USD = 1_000_000_000;
 const DEFAULT_BUDGET_MAX_CALLS = 600;
 const DEFAULT_BUDGET_MAX_USD = 0.5;
@@ -179,20 +187,7 @@ function validateBody<T>(name: Parameters<typeof validatorFor>[0], value: unknow
 }
 
 function validateCreateRun(value: unknown): CreateRunBody {
-  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
-  const allowed = new Set(["world_config", "profiles", "seed"]);
-  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
-  const worldConfig = validateBody<WorldConfig>("WorldConfig", value["world_config"]);
-  const profilesValue = value["profiles"];
-  if (!Array.isArray(profilesValue) || profilesValue.length < 1 || profilesValue.length > 8) {
-    throw new AppError("SCHEMA_INVALID");
-  }
-  const profiles = profilesValue.map((profile) => validateBody<CharacterProfile>("CharacterProfile", profile));
-  const seed = value["seed"];
-  if (seed !== undefined && (typeof seed !== "string" || !/^[0-9a-f]{16}$/u.test(seed))) {
-    throw new AppError("SCHEMA_INVALID");
-  }
-  return { world_config: worldConfig, profiles, ...(seed === undefined ? {} : { seed }) };
+  return validateBody<CreateRunRequest>("CreateRunRequest", value);
 }
 
 function finiteInteger(value: unknown, maximum: number): value is number {
@@ -494,13 +489,19 @@ function settlementResponse(
   };
 }
 
-function createInitialState(body: CreateRunBody, runId: string, seed: string): EngineState {
+function usesBuiltInInitializer(body: CreateRunBody): boolean {
   const builtInIds = new Set(BUILT_IN_PROFILES.map((profile) => profile.character_id));
-  const useBuiltIn = body.world_config.world_id === BUILT_IN_WORLD_CONFIG.world_id &&
+  const sceneTemplateVersion = body.world_config.scene_template_version ?? body.world_config.content_version;
+  return body.world_config.world_id === BUILT_IN_WORLD_CONFIG.world_id &&
+    body.world_config.scene.scene_id === BUILT_IN_WORLD_CONFIG.scene.scene_id &&
+    sceneTemplateVersion === (BUILT_IN_WORLD_CONFIG.scene_template_version ?? BUILT_IN_WORLD_CONFIG.content_version) &&
     body.profiles.length === BUILT_IN_PROFILES.length &&
     body.profiles.every((profile) => builtInIds.has(profile.character_id));
-  if (useBuiltIn) {
-    const sample = createBuiltInSample(seed);
+}
+
+function createLegacyInitialState(body: CreateRunBody, runId: string, seed: string): EngineState {
+  if (usesBuiltInInitializer(body)) {
+    const sample = createBuiltInSample(seed, CURRENT_RULESET_VERSION);
     return withStateHash({
       ...sample,
       worldConfig: body.world_config,
@@ -542,7 +543,100 @@ function createInitialState(body: CreateRunBody, runId: string, seed: string): E
       item.item_id,
       { kind: "location" as const, id: firstLocation.location_id },
     ])),
+    rulesetVersion: CURRENT_RULESET_VERSION,
   });
+}
+
+interface InitialRunState {
+  readonly state: EngineState;
+  readonly initialStarts: readonly ResolvedStart[];
+}
+
+function createInitialState(body: CreateRunBody, runId: string, seed: string): InitialRunState {
+  validateRunProfileReferences(body.world_config, body.profiles);
+  if (body.starts === undefined) {
+    const state = createLegacyInitialState(body, runId, seed);
+    return { state, initialStarts: resolvedStartsFromState(state.world.characters) };
+  }
+
+  const builtIn = usesBuiltInInitializer(body);
+  const builtInState = builtIn
+    ? createLegacyInitialState(body, runId, seed)
+    : undefined;
+  const resolved = builtInState === undefined
+    ? resolveInitialStarts(body.world_config, body.profiles, body.starts)
+    : resolveInitialStarts(
+        body.world_config,
+        body.profiles,
+        body.starts,
+        resolvedStartsFromState(builtInState.world.characters),
+      );
+  const startsByCharacter = new Map(resolved.map((start) => [start.character_id, start]));
+
+  if (builtInState !== undefined) {
+    const characters = builtInState.world.characters.map((character) => {
+      const start = startsByCharacter.get(character.character_id);
+      return start === undefined
+        ? character
+        : { ...character, location_id: start.location_id, position: { ...start.position } };
+    }) as WorldState["characters"];
+    return {
+      state: withStateHash({
+        ...builtInState,
+        world: { ...builtInState.world, characters },
+      }),
+      initialStarts: resolved,
+    };
+  }
+
+  const firstLocation = body.world_config.scene.locations[0];
+  if (firstLocation === undefined) throw new AppError("SCHEMA_INVALID");
+  const characters = body.profiles.map((profile) => {
+    const start = startsByCharacter.get(profile.character_id);
+    if (start === undefined) throw new AppError("INTERNAL");
+    return {
+      character_id: profile.character_id,
+      entity_version: 1,
+      status: "active" as const,
+      location_id: start.location_id,
+      position: { ...start.position },
+      current_action: null,
+      needs: { hunger: 40, energy: 40, social: 40, fun: 40 },
+      mood: { valence: 0, arousal: 30, label: "calm" as const },
+      inventory: [],
+      short_term_intent: null,
+      conversation_id: null,
+    };
+  });
+  return {
+    state: createEngineState({
+      worldConfig: body.world_config,
+      profiles: body.profiles,
+      runId,
+      seed,
+      characters: characters as WorldState["characters"],
+      itemHolders: Object.fromEntries(body.world_config.items.map((item) => [
+        item.item_id,
+        { kind: "location" as const, id: firstLocation.location_id },
+      ])),
+      rulesetVersion: CURRENT_RULESET_VERSION,
+    }),
+    initialStarts: resolved,
+  };
+}
+
+function createRunFieldError(error: unknown): never {
+  if (error instanceof RunStartError) {
+    throw new AppError("SCHEMA_INVALID", {
+      details: {
+        request_issue: {
+          code: "FIELD_COMBINATION",
+          request_pointer: error.requestPointer,
+        },
+      },
+    });
+  }
+  throw error;
 }
 
 function retainOpenDecisionRecords(
@@ -729,6 +823,104 @@ function snapshotHistoryIsValid(snapshot: SaveSnapshot): boolean {
     stateHash(snapshot.state) === snapshot.state.state_hash;
 }
 
+function runVersionsForCreate(body: CreateRunBody): RunVersions {
+  return {
+    engine_version: ENGINE_VERSION,
+    ruleset_version: CURRENT_RULESET_VERSION,
+    content_version: body.world_config.content_version,
+    scene_template_version: body.world_config.scene_template_version ?? body.world_config.content_version,
+    profile_versions: Object.fromEntries(body.profiles.map((profile) => [
+      profile.character_id,
+      profile.profile_version,
+    ])),
+    prompt_template_version: PROMPT_TEMPLATE_VERSION,
+    log_template_version: LOG_TEMPLATE_VERSION,
+  };
+}
+
+function versionMismatch(path: string, detail: string): never {
+  throw new AppError("SCHEMA_INVALID", {
+    violations: [{ code: "FIELD_COMBINATION", path, detail }],
+  });
+}
+
+function versionsFromSnapshot(snapshot: SaveSnapshot): RunVersions {
+  if (snapshot.versions.content_version !== snapshot.world_config.content_version) {
+    versionMismatch("/versions/content_version", "存檔的世界內容版本互相矛盾。");
+  }
+  const profileVersions = Object.fromEntries(snapshot.profiles.map((profile) => [
+    profile.character_id,
+    profile.profile_version,
+  ]));
+  const sceneTemplateVersion = snapshot.versions.contract_revision === "1.1"
+    ? snapshot.versions.scene_template_version
+    : snapshot.versions.content_version;
+  if (sceneTemplateVersion === undefined) {
+    versionMismatch("/versions/scene_template_version", "存檔缺少場景範本版本。");
+  }
+  if (snapshot.versions.contract_revision === "1.1") {
+    if (Object.keys(profileVersions).length !== snapshot.profiles.length) {
+      versionMismatch("/profiles", "存檔包含重複的角色識別碼。");
+    }
+    if (snapshot.world_config.scene_template_version !== sceneTemplateVersion) {
+      versionMismatch("/versions/scene_template_version", "存檔的場景範本版本互相矛盾。");
+    }
+    const indexed = snapshot.versions.profile_versions;
+    const expectedEntries = Object.entries(profileVersions).sort(([left], [right]) => left.localeCompare(right));
+    const actualEntries = Object.entries(indexed ?? {}).sort(([left], [right]) => left.localeCompare(right));
+    if (JSON.stringify(actualEntries) !== JSON.stringify(expectedEntries)) {
+      versionMismatch("/versions/profile_versions", "存檔的角色版本索引與角色卡不一致。");
+    }
+  }
+  if (!isRulesetVersion(snapshot.versions.ruleset_version)) {
+    throw new AppError("VERSION_UNSUPPORTED");
+  }
+  return {
+    engine_version: snapshot.versions.engine_version,
+    ruleset_version: snapshot.versions.ruleset_version,
+    content_version: snapshot.versions.content_version,
+    scene_template_version: sceneTemplateVersion,
+    profile_versions: profileVersions,
+    prompt_template_version: snapshot.versions.prompt_template_version,
+    log_template_version: snapshot.versions.log_template_version,
+  };
+}
+
+function ensureSupportedRunVersions(versions: RunVersions): void {
+  if (!isRulesetVersion(versions.ruleset_version)) throw new AppError("VERSION_UNSUPPORTED");
+}
+
+function assertStoredVersionsMatchSnapshot(snapshot: SaveSnapshot, versions: RunVersions): void {
+  const pairs: Array<[keyof Pick<RunVersions,
+    "engine_version" | "ruleset_version" | "content_version" |
+    "prompt_template_version" | "log_template_version">, string]> = [
+    ["engine_version", snapshot.versions.engine_version],
+    ["ruleset_version", snapshot.versions.ruleset_version],
+    ["content_version", snapshot.versions.content_version],
+    ["prompt_template_version", snapshot.versions.prompt_template_version],
+    ["log_template_version", snapshot.versions.log_template_version],
+  ];
+  for (const [key, value] of pairs) {
+    if (versions[key] !== value) {
+      versionMismatch("/versions/" + key, "存檔版本與內部保存的版本集合不一致。");
+    }
+  }
+}
+
+function unmarkedWorldConfig(worldConfig: WorldConfig): WorldConfig {
+  const { scene_template_version: _sceneTemplateVersion, ...legacyWorld } = worldConfig;
+  return {
+    ...legacyWorld,
+    scene: {
+      ...legacyWorld.scene,
+      locations: legacyWorld.scene.locations.map((location) => {
+        const { room_kind: _roomKind, ...legacyLocation } = location;
+        return legacyLocation;
+      }) as WorldConfig["scene"]["locations"],
+    },
+  };
+}
+
 function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: string): SaveSnapshot {
   const snapshot: SaveSnapshot = {
     schema_version: "cog.v1",
@@ -737,14 +929,14 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     created_at: createdAt,
     label,
     versions: {
-      engine_version: "0.1.0",
-      ruleset_version: run.state.runtime.rulesetVersion ?? CURRENT_RULESET_VERSION,
-      content_version: run.state.worldConfig.content_version,
-      prompt_template_version: "pt_char_action.1",
-      log_template_version: "lt_zh_tw.1",
+      engine_version: run.versions.engine_version,
+      ruleset_version: run.versions.ruleset_version,
+      content_version: run.versions.content_version,
+      prompt_template_version: run.versions.prompt_template_version,
+      log_template_version: run.versions.log_template_version,
     },
     seed: run.seed,
-    world_config: run.state.worldConfig,
+    world_config: unmarkedWorldConfig(run.state.worldConfig),
     profiles: run.state.profiles as SaveSnapshot["profiles"],
     state: run.state.world,
     memories: run.state.memories,
@@ -1232,8 +1424,10 @@ function stateFromSnapshot(
   runId: string,
   savedState?: EngineState,
   knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
+  runVersions?: RunVersions,
+  sourceWorldConfig?: WorldConfig,
 ): EngineState {
-  const rules = portableRestoreRules(snapshot.versions.ruleset_version);
+  const rules = portableRestoreRules(runVersions?.ruleset_version ?? snapshot.versions.ruleset_version);
   const privateState = savedStateMatchesSnapshot(savedState, snapshot) ? savedState : undefined;
   const profileFactTexts = Object.fromEntries(snapshot.profiles.flatMap((profile) => [
     ...profile.backstory_facts.map((fact) => [fact.fact_id, fact.text] as const),
@@ -1276,8 +1470,14 @@ function stateFromSnapshot(
   const replyWaits = privateState === undefined
     ? rebuiltReplyWaits(snapshot, planReplay)
     : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
+  const restoredWorldConfig = sourceWorldConfig ?? privateState?.worldConfig ?? {
+    ...snapshot.world_config,
+    scene_template_version: runVersions?.scene_template_version ??
+      snapshot.versions.scene_template_version ??
+      snapshot.versions.content_version,
+  };
   const restored: EngineState = {
-    worldConfig: snapshot.world_config,
+    worldConfig: restoredWorldConfig,
     profiles: snapshot.profiles,
     world: { ...snapshot.state, run_id: runId },
     memories: snapshot.memories,
@@ -1512,23 +1712,44 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const body = validateCreateRun(request.body);
     const runId = id("run");
     const seed = body.seed ?? DEFAULT_SEED;
-    const state = createInitialState(body, runId, seed);
-    database.createRun(runId, playerId(request), seed, state, clock.now().toISOString());
-    reply.status(201).send({
+    const initialized = (() => {
+      try {
+        return createInitialState(body, runId, seed);
+      } catch (error) {
+        return createRunFieldError(error);
+      }
+    })();
+    const versions = runVersionsForCreate(body);
+    database.createRun(
+      runId,
+      playerId(request),
+      seed,
+      initialized.state,
+      clock.now().toISOString(),
+      versions,
+      initialized.initialStarts,
+      body.scheduler_mode,
+    );
+    const response: CreateRunResponse = {
       schema_version: "cog.v1",
       run_id: runId,
-      state_version: state.world.state_version,
-      sim_tick: state.world.sim_tick,
-      state: state.world,
-      events: state.events,
-      event_chain_head: state.eventChainHead,
-    });
+      state_version: initialized.state.world.state_version,
+      sim_tick: initialized.state.world.sim_tick,
+      state: initialized.state.world,
+      events: initialized.state.events,
+      event_chain_head: initialized.state.eventChainHead,
+    };
+    if (!createRunResponseValidator(response)) {
+      throw selfCheckFailure("CreateRunResponse", createRunResponseValidator.errors);
+    }
+    reply.status(201).send(response);
   });
 
   app.get<{ Params: { runId: string } }>("/v1/runs/:runId", async (request) => {
     const run = ownedRun(request, request.params.runId);
     return {
       schema_version: "cog.v1",
+      ...(run.schedulerMode === undefined ? {} : { scheduler_mode: run.schedulerMode }),
       run_id: run.runId,
       state_version: run.state.world.state_version,
       sim_tick: run.state.world.sim_tick,
@@ -1933,7 +2154,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (typeof label !== "string" || label.length > 60) throw new AppError("SCHEMA_INVALID");
       const saveId = id("sav");
       const snapshot = snapshotFor(run, saveId, label, clock.now().toISOString());
-      database.createSave(snapshot, playerId(request), run.state);
+      database.createSave(snapshot, playerId(request), run.state, run.versions, run.initialStarts);
       reply.status(201);
       return { schema_version: "cog.v1", save_id: saveId };
     }));
@@ -1953,9 +2174,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return withRunLock(snapshot.run_id, () => {
       const run = writableRun(request, snapshot.run_id);
       if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
-      const savedState = database.getSaveState(request.params.saveId, playerId(request));
-      const restored = stateFromSnapshot(snapshot, run.runId, savedState);
-      database.loadSave(run.runId, restored, snapshot);
+      const ownerId = playerId(request);
+      const snapshotVersions = versionsFromSnapshot(snapshot);
+      const versions = database.getSaveVersions(request.params.saveId, ownerId) ?? snapshotVersions;
+      assertStoredVersionsMatchSnapshot(snapshot, versions);
+      ensureSupportedRunVersions(versions);
+      const initialStarts = database.getSaveInitialStarts(request.params.saveId, ownerId);
+      const savedState = database.getSaveState(request.params.saveId, ownerId);
+      const restored = stateFromSnapshot(snapshot, run.runId, savedState, undefined, versions);
+      database.loadSave(run.runId, restored, snapshot, versions, initialStarts);
       return {
         schema_version: "cog.v1",
         run_id: run.runId,
@@ -1970,6 +2197,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post("/v1/saves/import", async (request, reply) => {
     const snapshot = validateBody<SaveSnapshot>("SaveSnapshot", request.body);
     if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
+    const snapshotVersions = versionsFromSnapshot(snapshot);
     const ownerId = playerId(request);
     const localSnapshot = database.getSave(snapshot.save_id, ownerId);
     const exactLocalExport = localSnapshot !== undefined &&
@@ -1978,6 +2206,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const localState = exactLocalExport
       ? database.getSaveState(snapshot.save_id, ownerId)
       : undefined;
+    const versions = exactLocalExport
+      ? database.getSaveVersions(snapshot.save_id, ownerId) ?? snapshotVersions
+      : snapshotVersions;
+    if (exactLocalExport) assertStoredVersionsMatchSnapshot(snapshot, versions);
+    ensureSupportedRunVersions(versions);
+    const initialStarts = exactLocalExport
+      ? database.getSaveInitialStarts(snapshot.save_id, ownerId) ?? snapshot.initial_starts
+      : snapshot.initial_starts;
     const knownOpenLeaseSources = new Map<string, Set<string>>();
     if (savedStateMatchesSnapshot(localState, snapshot)) {
       for (const decision of Object.values(localState.runtime.decisions)) {
@@ -1991,7 +2227,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const runId = id("run");
     const saveId = id("sav");
     const createdAt = clock.now().toISOString();
-    const state = stateFromSnapshot(snapshot, runId, undefined, knownOpenLeaseSources);
+    const state = stateFromSnapshot(
+      snapshot,
+      runId,
+      undefined,
+      knownOpenLeaseSources,
+      versions,
+      exactLocalExport ? localState?.worldConfig : undefined,
+    );
     const importedSnapshot: SaveSnapshot = {
       ...snapshot,
       save_id: saveId,
@@ -2004,7 +2247,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (!saveSnapshotValidator(importedSnapshot) || !snapshotHistoryIsValid(importedSnapshot)) {
       throw new AppError("INTERNAL");
     }
-    database.importRun(runId, ownerId, snapshot.seed, state, importedSnapshot, createdAt);
+    database.importRun(
+      runId,
+      ownerId,
+      snapshot.seed,
+      state,
+      importedSnapshot,
+      createdAt,
+      versions,
+      initialStarts,
+    );
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });

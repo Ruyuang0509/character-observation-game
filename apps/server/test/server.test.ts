@@ -8,11 +8,13 @@ import type {
   ActionProposal,
   CommittedEvent,
   CommitResult,
+  CreateRunResponse,
   DecisionContext,
   ErrorCode,
   ErrorResponse,
   ModelOutput,
   PendingDecision,
+  ResolvedStart,
   SaveSnapshot,
   WorldConfig,
 } from "@cog/contracts";
@@ -221,6 +223,66 @@ function storedState(app: CogServer, runId: string): EngineState {
     .get(runId) as { state_json: string } | undefined;
   if (row === undefined) throw new Error("Missing stored run.");
   return JSON.parse(row.state_json) as EngineState;
+}
+
+function startExampleBody(): Record<string, unknown> {
+  const profiles = structuredClone(BUILT_IN_PROFILES.slice(0, 2));
+  const first = profiles[0];
+  const second = profiles[1];
+  if (first === undefined || second === undefined) throw new Error("Expected two profiles.");
+  first.character_id = "chr_a";
+  first.name = "A";
+  first.backstory_facts = [];
+  first.secrets = [];
+  second.character_id = "chr_b";
+  second.name = "B";
+  second.backstory_facts = [];
+  second.secrets = [];
+  const world = structuredClone(BUILT_IN_WORLD_CONFIG);
+  world.world_id = "wld_start_example";
+  world.content_version = "custom.1";
+  world.scene_template_version = "scene.2";
+  world.scene = {
+    scene_id: "scn_start_example",
+    grid: { width: 6, height: 4, blocked_tiles: [] },
+    locations: [
+      {
+        location_id: "loc_bedroom",
+        name: "Bedroom",
+        bounds: { x: 1, y: 1, w: 1, h: 1 },
+        connects_to: ["loc_shared"],
+        room_kind: "bedroom",
+      },
+      {
+        location_id: "loc_shared",
+        name: "Shared",
+        bounds: { x: 3, y: 1, w: 2, h: 1 },
+        connects_to: ["loc_bedroom"],
+        room_kind: "shared",
+      },
+    ],
+    objects: [],
+  };
+  world.items = [];
+  world.initial_relationships = [];
+  world.event_deck = [];
+  return {
+    world_config: world,
+    profiles,
+    seed: "1111222233334444",
+  };
+}
+
+function characterStarts(response: CreateRunResponse): ResolvedStart[] {
+  return response.state.characters.map((character) => ({
+    character_id: character.character_id,
+    location_id: character.location_id,
+    position: character.position,
+  }));
+}
+
+function runCount(app: CogServer): number {
+  return (app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs").get() as { count: number }).count;
 }
 
 const TRUNCATION_REPAIR =
@@ -536,6 +598,330 @@ function downgradeBudgetSchemaTo6465577(app: CogServer): void {
 }
 
 describe("Milestone 3 HTTP API", () => {
+  it("allocates specified and partial starts in profile order and persists scheduler/version metadata", async () => {
+    const { app, client } = await startServer();
+    const partial = startExampleBody();
+    partial["starts"] = [{ character_id: "chr_b", location_id: "loc_bedroom" }];
+    partial["scheduler_mode"] = "mock";
+    const first = await client.post<CreateRunResponse>("/v1/runs", partial);
+    expect(first.response.status).toBe(201);
+    const expectedPartial = [
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 3, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+    ];
+    expect(characterStarts(first.body)).toEqual(expectedPartial);
+    expect(app.gameDatabase.initialStarts(first.body.run_id)).toEqual(expectedPartial);
+    expect(app.gameDatabase.runVersions(first.body.run_id)).toEqual({
+      engine_version: "0.1.0",
+      ruleset_version: "rs_m6.3",
+      content_version: "custom.1",
+      scene_template_version: "scene.2",
+      profile_versions: { chr_a: 2, chr_b: 1 },
+      prompt_template_version: "pt_char_action.1",
+      log_template_version: "lt_zh_tw.1",
+    });
+    const summary = await client.json<{ scheduler_mode?: string }>("/v1/runs/" + first.body.run_id);
+    expect(summary.body.scheduler_mode).toBe("mock");
+
+    const shared = startExampleBody();
+    shared["starts"] = [
+      { character_id: "chr_b", location_id: "loc_shared" },
+      { character_id: "chr_a", location_id: "loc_shared" },
+    ];
+    const second = await client.post<CreateRunResponse>("/v1/runs", shared);
+    expect(second.response.status).toBe(201);
+    expect(characterStarts(second.body)).toEqual([
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 3, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_shared", position: { x: 4, y: 1 } },
+    ]);
+  });
+
+  it("keeps the legacy initializer bit-for-bit when starts is omitted", async () => {
+    const { app, client } = await startServer();
+    const body = startExampleBody();
+    const world = body["world_config"] as WorldConfig;
+    const firstRoom = world.scene.locations[0];
+    if (firstRoom === undefined) throw new Error("Expected first room.");
+    firstRoom.bounds = { x: 1, y: 1, w: 2, h: 1 };
+
+    const first = await client.post<CreateRunResponse>("/v1/runs", body);
+    const second = await client.post<CreateRunResponse>("/v1/runs", body);
+    expect(first.response.status).toBe(201);
+    expect(second.response.status).toBe(201);
+    const expected = [
+      { character_id: "chr_a", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_bedroom", position: { x: 2, y: 1 } },
+    ];
+    expect(characterStarts(first.body)).toEqual(expected);
+    expect(characterStarts(second.body)).toEqual(expected);
+    expect(first.body.state.state_hash).toBe(second.body.state.state_hash);
+    expect(app.gameDatabase.initialStarts(first.body.run_id)).toEqual(expected);
+  });
+
+  it("rejects every start-allocation failure with its input-row pointer and no run write", async () => {
+    const { app, client } = await startServer();
+    const attempts: Array<{
+      readonly pointer: string;
+      readonly change: (body: Record<string, unknown>) => void;
+    }> = [
+      {
+        pointer: "/starts/0",
+        change: (body) => { body["starts"] = [{ character_id: "chr_a", location_id: "loc_missing" }]; },
+      },
+      {
+        pointer: "/starts/0",
+        change: (body) => { body["starts"] = [{ character_id: "chr_missing", location_id: "loc_shared" }]; },
+      },
+      {
+        pointer: "/starts/1",
+        change: (body) => {
+          body["starts"] = [
+            { character_id: "chr_a", location_id: "loc_bedroom" },
+            { character_id: "chr_a", location_id: "loc_shared" },
+          ];
+        },
+      },
+      {
+        pointer: "/starts/1",
+        change: (body) => {
+          body["starts"] = [
+            { character_id: "chr_a", location_id: "loc_bedroom" },
+            { character_id: "chr_b", location_id: "loc_bedroom" },
+          ];
+        },
+      },
+      {
+        pointer: "/profiles/1",
+        change: (body) => {
+          const world = body["world_config"] as WorldConfig;
+          world.scene.locations = [{
+            location_id: "loc_only",
+            name: "Only room",
+            bounds: { x: 1, y: 1, w: 1, h: 1 },
+            connects_to: [],
+          }];
+          body["starts"] = [{ character_id: "chr_a", location_id: "loc_only" }];
+        },
+      },
+    ];
+
+    for (const attempt of attempts) {
+      const body = startExampleBody();
+      attempt.change(body);
+      const before = runCount(app);
+      const result = await client.post<ErrorResponse>("/v1/runs", body);
+      expectError(result, "SCHEMA_INVALID", 422);
+      expect(result.body.error.request_issue).toEqual({
+        code: "FIELD_COMBINATION",
+        request_pointer: attempt.pointer,
+      });
+      expect(runCount(app)).toBe(before);
+    }
+
+    const unknownField = startExampleBody();
+    unknownField["starts"] = [{
+      character_id: "chr_a",
+      location_id: "loc_shared",
+      unexpected: true,
+    }];
+    const beforeUnknown = runCount(app);
+    const rejected = await client.post<ErrorResponse>("/v1/runs", unknownField);
+    expectError(rejected, "UNKNOWN_FIELD", 422);
+    expect(runCount(app)).toBe(beforeUnknown);
+  });
+
+  it("excludes furniture anchors and rejects a room whose bounds leave the grid", async () => {
+    const { app, client } = await startServer();
+    const furnitureBody = startExampleBody();
+    const furnitureWorld = furnitureBody["world_config"] as WorldConfig;
+    furnitureWorld.scene.locations = [{
+      location_id: "loc_shared",
+      name: "Shared",
+      bounds: { x: 1, y: 1, w: 3, h: 1 },
+      connects_to: [],
+      room_kind: "shared",
+    }];
+    const furniture = structuredClone(BUILT_IN_WORLD_CONFIG.scene.objects[0]);
+    if (furniture === undefined) throw new Error("Expected furniture.");
+    furniture.object_id = "obj_furniture";
+    furniture.location_id = "loc_shared";
+    furniture.tile = { x: 1, y: 1 };
+    furnitureWorld.scene.objects = [furniture];
+    furnitureBody["starts"] = [
+      { character_id: "chr_a", location_id: "loc_shared" },
+      { character_id: "chr_b", location_id: "loc_shared" },
+    ];
+    const created = await client.post<CreateRunResponse>("/v1/runs", furnitureBody);
+    expect(created.response.status).toBe(201);
+    expect(characterStarts(created.body)).toEqual([
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 2, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_shared", position: { x: 3, y: 1 } },
+    ]);
+
+    const outside = startExampleBody();
+    const outsideWorld = outside["world_config"] as WorldConfig;
+    const sharedRoom = outsideWorld.scene.locations[1];
+    if (sharedRoom === undefined) throw new Error("Expected shared room.");
+    sharedRoom.bounds = { x: 5, y: 1, w: 2, h: 1 };
+    outside["starts"] = [{ character_id: "chr_a", location_id: "loc_shared" }];
+    const before = runCount(app);
+    const rejected = await client.post<ErrorResponse>("/v1/runs", outside);
+    expectError(rejected, "SCHEMA_INVALID", 422);
+    expect(rejected.body.error.request_issue?.request_pointer).toBe("/world_config/scene/locations/1");
+    expect(runCount(app)).toBe(before);
+  });
+
+  it("keeps original initial starts through a moved save, load, and exact local import", async () => {
+    const { app, client } = await startServer();
+    const body = startExampleBody();
+    body["starts"] = [
+      { character_id: "chr_a", location_id: "loc_shared" },
+      { character_id: "chr_b", location_id: "loc_shared" },
+    ];
+    const created = await client.post<CreateRunResponse>("/v1/runs", body);
+    expect(created.response.status).toBe(201);
+    const claimed = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    const originalStarts = app.gameDatabase.initialStarts(created.body.run_id);
+    expect(originalStarts).toEqual(characterStarts(created.body));
+
+    const base = storedState(app, created.body.run_id);
+    const moved = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((character) =>
+          character.character_id === "chr_a"
+            ? { ...character, location_id: "loc_bedroom", position: { x: 1, y: 1 } }
+            : character) as WorldState["characters"],
+      },
+    });
+    app.gameDatabase.commitState(
+      created.body.run_id,
+      moved,
+      base.events.length,
+      base.memories.length,
+    );
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + created.body.run_id + "/saves",
+      { label: "moved" },
+      claimed.body.run_lock_epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(exported.body.initial_starts).toBeUndefined();
+    expect(exported.body.versions.contract_revision).toBeUndefined();
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(app.gameDatabase.initialStarts(created.body.run_id)).toEqual(originalStarts);
+    expect(storedState(app, created.body.run_id).worldConfig.scene_template_version).toBe("scene.2");
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    expect(app.gameDatabase.initialStarts(imported.body.run_id)).toEqual(originalStarts);
+    expect(storedState(app, imported.body.run_id).worldConfig.scene_template_version).toBe("scene.2");
+  });
+
+  it("pins supported save versions across import, load, continued save, and another import", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_version_pin_source");
+    const sourceSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "version source" },
+      epoch,
+    );
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + sourceSave.body.save_id + "/export");
+    const legacy = structuredClone(exported.body);
+    legacy.versions = {
+      ...legacy.versions,
+      engine_version: "0.0.7",
+      ruleset_version: "rs_core.1",
+      prompt_template_version: "pt_legacy.7",
+      log_template_version: "lt_legacy.7",
+    };
+    const expectedVersions = structuredClone(legacy.versions);
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", legacy);
+    expect(imported.response.status).toBe(201);
+    expect(app.gameDatabase.runVersions(imported.body.run_id)).toMatchObject(expectedVersions);
+    const claimed = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    const firstSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "continued" },
+      claimed.body.run_lock_epoch,
+    );
+    const firstExport = await client.json<SaveSnapshot>("/v1/saves/" + firstSave.body.save_id + "/export");
+    expect(firstExport.body.versions).toEqual(expectedVersions);
+
+    const loaded = await client.post(
+      "/v1/saves/" + firstSave.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const secondSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "loaded" },
+      claimed.body.run_lock_epoch,
+    );
+    const secondExport = await client.json<SaveSnapshot>("/v1/saves/" + secondSave.body.save_id + "/export");
+    expect(secondExport.body.versions).toEqual(expectedVersions);
+
+    const importedAgain = await client.post<{ run_id: string }>("/v1/saves/import", secondExport.body);
+    expect(importedAgain.response.status).toBe(201);
+    const claimedAgain = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + importedAgain.body.run_id + "/claim",
+      {},
+    );
+    const finalSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + importedAgain.body.run_id + "/saves",
+      { label: "imported again" },
+      claimedAgain.body.run_lock_epoch,
+    );
+    const finalExport = await client.json<SaveSnapshot>("/v1/saves/" + finalSave.body.save_id + "/export");
+    expect(finalExport.body.versions).toEqual(expectedVersions);
+  });
+
+  it("rejects unsupported rulesets and contradictory version pairs without changing runs or the source save", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_version_rejections");
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "version rejection source" },
+      epoch,
+    );
+    const original = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    const before = runCount(app);
+
+    const unsupported = structuredClone(original.body);
+    unsupported.versions.ruleset_version = "rs_future.1";
+    const unsupportedResult = await client.post<ErrorResponse>("/v1/saves/import", unsupported);
+    expectError(unsupportedResult, "VERSION_UNSUPPORTED", 400);
+    expect(runCount(app)).toBe(before);
+
+    const contradictory = structuredClone(original.body);
+    contradictory.versions.content_version = "other.1";
+    const contradictionResult = await client.post<ErrorResponse>("/v1/saves/import", contradictory);
+    expectError(contradictionResult, "SCHEMA_INVALID", 422);
+    expect(contradictionResult.body.error.violations).toContainEqual(expect.objectContaining({
+      code: "FIELD_COMBINATION",
+      path: "/versions/content_version",
+    }));
+    expect(runCount(app)).toBe(before);
+    const stillOriginal = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(stillOriginal.body).toEqual(original.body);
+  });
+
   it("prints chain-end diagnostics once per advance only when enabled", async () => {
     const previousDebugValue = process.env["COG_DEBUG_CHAIN"];
     const output = vi.spyOn(console, "log").mockImplementation(() => undefined);

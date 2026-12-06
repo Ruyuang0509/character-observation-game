@@ -4,6 +4,25 @@ import { CURRENT_RULESET_VERSION, type RulesetVersion } from "./rulesets.js";
 import { createEngineState, withStateHash } from "./state.js";
 import type { EngineState } from "./types.js";
 
+export type RoomKind = "bedroom" | "shared";
+
+/** Versioned room semantics for the built-in apartment template. */
+export const BUILT_IN_ROOM_KINDS = Object.freeze({
+  "apt4.0": Object.freeze({
+    sceneId: "scn_apartment",
+    locations: Object.freeze<Record<string, RoomKind>>({
+      loc_room_xiaoqing: "bedroom",
+      loc_room_azhe: "bedroom",
+      loc_room_wenwen: "bedroom",
+      loc_bathroom: "shared",
+      loc_hall: "shared",
+      loc_genkan: "shared",
+      loc_kitchen: "shared",
+      loc_living: "shared",
+    }),
+  }),
+});
+
 export const BUILT_IN_WORLD_CONFIG = {
   "schema_version": "cog.v1",
   "world_id": "wld_taipei_apartment",
