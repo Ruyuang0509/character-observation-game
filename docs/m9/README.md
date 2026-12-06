@@ -1,6 +1,6 @@
 # M9 早期草案：OC Studio → 觀察屋 角色／世界匯入格式
 
-狀態：**早期草案（m9-draft.1）**，2026-12-05。路線圖把 M9 排在 M8 簽收之後；這份是提前做的版本，只有文件與範例，沒有匯入器程式。
+狀態：**早期草案（m9-draft.2）**，2026-12-06。路線圖把 M9 排在 M8 簽收之後；這份是提前做的版本，只有文件與範例，沒有匯入器程式。§7 的三題已有顧問共識（[consensus.md](consensus.md)），本版已把結論寫進 §3、§4、§5。
 
 **結論。** OC Studio 的帳號匯出檔（`app: "oc-studio"`，版本 2）可以直接當來源。三位角色加一個世界，能轉成一份通過 `cog.v1` 契約、也能被 apt4.0 場景美術載入的 `{world_config, profiles, seed}`。可直接或轉換帶過去的有：名字、簡介、個性、背景、願望、秘密、喜惡、世界簡介與設定條目、角色之間的關係。OC Studio 沒有的：**口吻、底線、開場情境、關係數值**，這幾項要作者補，或先用預設值。觀察屋這邊也有缺口，最大的是建局時不能指定誰住哪間房，而且角色顏色、預設台詞都綁死內建三人的 ID（見 §5）。
 
@@ -14,10 +14,10 @@
 檢查方式（repo 根目錄）：
 
 ```
-node --experimental-strip-types --experimental-loader ./apps/server/scripts/typescript-loader.mjs docs/m9/check-examples.mjs
+node --experimental-transform-types --experimental-loader ./apps/server/scripts/typescript-loader.mjs docs/m9/check-examples.mjs
 ```
 
-2026-12-05 在本分支的結果：5 項全部 PASS。
+2026-12-06 併入最新 `claude/project-thread-o34b9u`（含 M5、M6 修正）後的結果：5 項全部 PASS。前端場景美術用了 TypeScript 參數屬性，所以要用 `--experimental-transform-types`，只剝型別的模式載入不了。
 
 ---
 
@@ -56,11 +56,11 @@ node --experimental-strip-types --experimental-loader ./apps/server/scripts/type
 | `name`（1–20 字） | `name`（≤200） | **直映**，超過 20 字截斷並標 `issues`。 |
 | `summary`（≤400） | `tagline` + 身分 + 年齡 + 外觀 | **轉換**：依序串成短段落，超出 400 字從外觀開始截。 |
 | `traits`（≤8 項，每項 ≤20） | 性格；`tags` 備選 | **轉換**：性格欄用 `，、。；` 切句，每句一項。超過 20 字的句子改進 `backstory_facts` 並標 `issues`。`tags` 多半是作者的分類（例：「袖口記事」），預設不進 traits。 |
-| `speech_style`（≤200） | 無；`interaction.lines` 可參考 | **待補**。OC Studio 沒有口吻欄。`interaction.lines`（角色頁上的互動台詞）有的話列在 `issues` 給作者參考，不自動改寫。 |
+| `speech_style`（≤200） | 無；`interaction.lines` 可參考 | **待補**，可留白。OC Studio 沒有口吻欄。作者可以自己寫，或先勾選幾句台詞（`interaction.lines` 或自己貼）再按「請 GPT 擬稿」：只送出勾選的台詞，草稿旁標「推論」，作者按「採用」才寫進角色卡（改過也一樣）。不自動擬稿。[共識第 1 題](consensus.md) |
 | `backstory_facts`（≤12 項，每項 ≤200） | 背景故事、能力、其他沒對到的公開／劇透欄、關係的 `note / noteA / noteB` | **轉換**：背景故事按句號切；能力寫成「能力：…」；關係寫成「關於{對方}：{label}，{note}」（有 `noteA/noteB` 時用該方向的那句）。`fact_id` = `fact_oc_<來源角色短碼>_<n>`。超過 12 項，依上列順序保留前 12 項並標 `issues`。 |
 | `long_term_goals`（≤4，`priority` 1–3） | 「真正的願望／願望／目標」等自訂欄 | **轉換**：每個欄一個目標，priority 依欄位順序 1、2、3。預設範本沒有這欄，所以多數角色會是**待補**。 |
-| `hard_limits`（≤6，每項 ≤120） | 無 | **待補**。可為空陣列。 |
-| `secrets`（≤4，每項 ≤200） | 秘密 | **轉換 + 作者決定**：改成對角色本人說的第二人稱（內建卡的寫法：「你喜歡文文。」）。**作者要確認角色本人知道這件事**，見 §5.1 的第 2 點。 |
+| `hard_limits`（≤6，每項 ≤120） | 無 | **待補**，只由作者寫，只帶作者明寫的內容，可為空陣列。不請模型擬稿，因為模型可能把一句玩笑寫成永久禁忌。[共識第 1 題](consensus.md) |
+| `secrets`（≤4，每項 ≤200） | 秘密 | **轉換 + 作者決定**：改成對角色本人說的第二人稱（內建卡的寫法：「你喜歡文文。」）。每條**預設不勾**，作者逐條勾「角色本人知道這件事，我也同意讓本局模型讀取」才帶入，見 §5.1 的第 2 點。 |
 | `likes / dislikes`（各 ≤8，每項 ≤30） | 喜歡與討厭 | **轉換**：以「喜歡…討厭…」切成兩半，再用 `和、與、，` 拆項。拆不出來就整段放 `backstory_facts` 並標 `issues`。 |
 | `sprite_key`（`[a-z0-9_]{1,40}`） | 無（`pictures[].recipe` 有髮型、髮色、膚色、衣服） | **預設** `oc_placeholder_v1`。前端目前完全不讀 `sprite_key`，見 §5.2。 |
 | `locked` | — | 固定 `true`。 |
@@ -74,7 +74,7 @@ node --experimental-strip-types --experimental-loader ./apps/server/scripts/type
 **分級（tier）規則。** OC Studio 的 `public / spoiler / private` 是「讀者看不看得到」，不是「角色本人知不知道」。所以：
 
 - `public`、`spoiler` 的欄位照上表帶入（作者匯入自己的作品，劇透不是問題）。
-- `private` 的欄位只有「秘密」會預設帶入；其他 `private` 欄（例：朔夜的「最怕的事」）預設**不帶**，標 `作者決定`，因為作者常把筆記放在不公開欄。
+- `private` 的欄位只有「秘密」會列為候選（仍要作者逐條勾選）；其他 `private` 欄（例：朔夜的「最怕的事」）預設**不帶**，標 `作者決定`，因為作者常把筆記放在不公開欄。
 - 富文字（`format: "rich"` 或 `"markdown"`）一律先轉純文字。
 
 ### 3.2 世界：`worlds[]` → `WorldConfig`
@@ -167,7 +167,23 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 2. 交叉核對：`character_id`、`fact_id` 不重複；關係兩端都在 `profiles` 裡、不指向自己；`content_version`、`scene.grid`、地點與物件 ID 和範本一致；`room_assignment` 一人一間。
 3. 前端 `assertWorldAssetsAvailable(world_config)` 不丟錯（apt4.0 美術能載入）。
 
+4. 匯入包的 `profile_version`：建局時角色設定封存；作者之後再改，重匯時升版（§3.1）。
+
 反例要被擋：缺 `sprite_key` 與名字超過 20 字被契約拒絕；關係指向不在本局的角色時契約會**放行**，要靠第 2 點的交叉核對抓到。這表示真正的匯入器不能只跑 `validateContract`。
+
+**分房。** 共識決定在 M7 前的 `cog.v1` 修訂加入建局選填欄位 `starts`。在那之前，匯入包用頂層的 `room_assignment` 記分房；修訂上線後改放 `run_request.starts`，欄位形狀以修訂後的契約為準。拒絕條件一樣：房間不存在、指派局外角色、一人兩房、兩人同一間臥室。M9 只驗分房範例，選房介面等匯入器再驗。
+
+**讀 zip 的規則（M9 入口 A：在本機讀 OC Studio 匯出檔，不串帳號）。**
+
+1. 只讀 zip 裡唯一的 `library.json`，其他檔（`images/`、`posts/`）不解壓；限制實際解壓後的大小，防解壓炸彈。
+2. 核對 `app == "oc-studio"`、外層 `version` 是 1 或 2；不認得就拒絕。
+3. 備份裡有私人筆記（`notes`）和社交紀錄，一律不讀。
+4. 建局前，原文和轉換結果並排給作者看，被截短的設定要看得出來；只送出作者勾選的欄位。
+5. 建局端重新驗 `run_request` 的契約和交叉引用（局外指派、一人兩房、懸空關係、自己指向自己），不信任前端的檢查。
+
+「匯出到觀察屋」按鈕（入口 B）之後再做，不屬於 M9，產生的也是同一份經作者確認的 `run_request`。
+
+**提示詞放置。** 匯入的角色文字和 `world_rules` 放進使用者訊息，標明是遊戲資料，不放進系統提示。作者確認過的文字仍然可能被拿來做提示注入。
 
 **`issues` 的嚴重度**：`author_fill`（要作者補）、`author_decide`（帶或不帶要作者選）、`default`（用了預設值）、`dropped`（略過了）、`game_gap`（觀察屋這邊還做不到）。只要還有 `author_fill`，介面就應該先讓作者看過再建局；但這些欄位在契約上都可以是空的，所以不擋建局。
 
@@ -184,9 +200,9 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 
 ### 5.2 觀察屋這邊（目標缺的能力）
 
-1. **建局不能指定房間。** `POST /v1/runs` 只收 `{world_config, profiles, seed}`。非內建局走通用路徑，所有人從 `scene.locations[0]`（小晴的房間）出發，需求值一律 40。匯入包先用 `room_assignment` 記下來，但目前沒有地方送。建議 M9 正式版之前，在 `CreateRunBody` 加選填的 `starts: [{character_id, location_id, needs?}]`（要改契約）。
+1. **建局不能指定房間。** `POST /v1/runs` 只收 `{world_config, profiles, seed}`。非內建局走通用路徑，所有人從 `scene.locations[0]`（小晴的房間）出發，需求值一律 40。匯入包先用 `room_assignment` 記下來，但目前沒有地方送。**已定案**：排入 M7 驗收前的 `cog.v1` 修訂，建局可選帶 `starts`；不帶時照現行規則，實際起點存下來給回放用（[共識第 2 題](consensus.md)、[路線圖](../plan/04-roadmap-milestones.md)）。
 2. **角色外觀綁死內建 ID。** `apps/web/src/scene.tsx` 的角色顏色、`scene-art.ts` 的色票、`mock-provider.ts` 的預設台詞都以 `chr_xiaoqing` 等 ID 為鍵；`sprite_key` 前端完全沒讀。匯入的角色會落到預設顏色、沒有專屬台詞。建議改成依 `sprite_key` 或依角色順序取色。
-3. **`content_version` 同時代表場景美術版本和世界內容版本。** 美術檢查要求兩者相等，所以匯入的世界只能填 `apt4.0`，世界內容改了也沒辦法用 `content_version` 區分。建議拆成 `scene_template_version`（給美術）和 `content_version`（給世界內容）。
+3. **`content_version` 同時代表場景美術版本和世界內容版本。** 美術檢查要求兩者相等，所以匯入的世界只能填 `apt4.0`，世界內容改了也沒辦法用 `content_version` 區分。**已定案**：同一次 `cog.v1` 修訂拆成 `scene_template_version`（給美術）和 `content_version`（給世界內容）；舊存檔照原本的版本配美術，`apt3.1` 沒有美術時明確拒載。
 4. **公寓是現代台北的。** 電視、瓦斯爐、管理員送包裹這些物件和事件不適合奇幻世界。物件可以只改顯示名稱（ID 不動），但事件牌組的 `label` 和物品（布丁、雨傘）目前都跟範本一起來。M9 可以先只允許改顯示文字。
 5. **房間數。** apt4.0 只有三間臥室；API 收 1–8 人，產品目標 2–4 人。第四人要等地圖後續範圍（沙發床）。
 6. **關係沒有文字欄。** 兩人之間的故事只能寫進各自的 `backstory_facts`，佔掉 12 個名額。
@@ -206,6 +222,13 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 
 > 2026-12-05 已定案：下面三題都已經有顧問共識，主持人也接受了，結論見 [consensus.md](consensus.md)。
 
-1. 口吻、底線要不要請 GPT 先擬稿（標推論，作者確認）？還是一律留給作者？
-2. §5.2 第 1 點（建局指定房間）和第 3 點（拆 `content_version`）要不要排進 M9 正式版，還是更早？兩者都要改 `cog.v1` 契約。
-3. 匯入的入口放哪：觀察屋讀 OC Studio 的匯出 zip（不需要帳號串接，草案預設），還是 OC Studio 加一個「匯出到觀察屋」按鈕直接產生 `run_request`？
+1. 口吻、底線要不要請 GPT 先擬稿（標推論，作者確認）？還是一律留給作者？→ 底線只由作者寫；口吻可選擇請 GPT 擬稿，標「推論」、按「採用」才寫入。
+2. §5.2 第 1 點（建局指定房間）和第 3 點（拆 `content_version`）要不要排進 M9 正式版，還是更早？兩者都要改 `cog.v1` 契約。→ 在 M7 驗收前做一次 `cog.v1` 修訂，兩項一起改。
+3. 匯入的入口放哪：觀察屋讀 OC Studio 的匯出 zip（不需要帳號串接，草案預設），還是 OC Studio 加一個「匯出到觀察屋」按鈕直接產生 `run_request`？→ M9 用讀 zip（A），按鈕（B）之後再做。
+
+## 8. 還剩下什麼
+
+- **`cog.v1` 修訂（M7 前，不在本 PR）**：`starts` 與 `scene_template_version`。修訂上線後，本草案的 `room_assignment` 要搬到 `run_request.starts`，範例和 `check-examples.mjs` 跟著更新。
+- **匯入器（M9 正式版，M8 簽收後）**：讀 zip、並排審閱、勾選秘密、口吻擬稿與「採用」、建局端複驗。
+- **還沒有人接的觀察屋缺口**：§5.2 第 2 點（角色顏色與 mock 台詞綁死內建 ID）、第 4 點（現代公寓物件與事件不適合奇幻世界）、第 6 點（關係沒有文字欄）。
+- **作者側**：OC Studio 要不要加口吻、底線欄，沒有排程。

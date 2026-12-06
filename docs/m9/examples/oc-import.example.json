@@ -1,6 +1,6 @@
 {
   "format": "cog.oc-import.v0",
-  "mapping_version": "m9-draft.1",
+  "mapping_version": "m9-draft.2",
   "target_schema": "cog.v1",
   "source": {
     "app": "oc-studio",
@@ -63,7 +63,8 @@
     {
       "target": "profiles[*].speech_style",
       "source": null,
-      "mode": "author_fill"
+      "mode": "author_fill",
+      "rule": "作者自寫，或勾選台詞後請 GPT 擬稿（標推論，按採用才寫入）"
     },
     {
       "target": "profiles[*].backstory_facts",
@@ -78,13 +79,14 @@
     {
       "target": "profiles[*].hard_limits",
       "source": null,
-      "mode": "author_fill"
+      "mode": "author_fill",
+      "rule": "只由作者寫"
     },
     {
       "target": "profiles[*].secrets",
       "source": "fields[秘密]",
       "mode": "transform",
-      "rule": "改為第二人稱；作者須確認角色本人知道"
+      "rule": "改為第二人稱；預設不勾，作者逐條確認本人知道且同意模型讀取"
     },
     {
       "target": "profiles[*].likes/dislikes",
@@ -142,8 +144,13 @@
     },
     {
       "severity": "author_decide",
+      "target": "profiles[c-02,c-03].secrets",
+      "message": "範例假設作者已逐條勾選「角色本人知道這件事，我也同意讓本局模型讀取」。"
+    },
+    {
+      "severity": "author_decide",
       "source": "characters[c-01].fields[秘密]",
-      "message": "「他燒掉的第一段記憶，是關於親姊姊的一切」：角色本人不記得，不是他會藏的秘密，已略過。作者可改寫成別人知道的秘密，或留作作者筆記。"
+      "message": "「他燒掉的第一段記憶，是關於親姊姊的一切」：角色本人不記得，不是他會藏的秘密，作者未勾選，不帶入。作者可改寫成別人知道的秘密，或留作作者筆記。"
     },
     {
       "severity": "author_decide",
@@ -188,7 +195,7 @@
     {
       "severity": "game_gap",
       "target": "room_assignment",
-      "message": "cog.v1 的建局請求不能指定角色起始房間；目前非內建局全員從 scene.locations[0] 出發。"
+      "message": "cog.v1 的建局請求目前不能指定角色起始房間（非內建局全員從 scene.locations[0] 出發）。M7 前的 cog.v1 修訂會加入 run_request.starts，屆時搬過去。"
     }
   ],
   "run_request": {

@@ -1,6 +1,6 @@
 // M9 草案的範例檢查：不是匯入器。只確認 docs/m9/examples/ 的正反例和草案說的一樣。
 // 從 repo 根目錄執行（和 apps/server 的 dev 指令用同一個 TypeScript 載入器）：
-//   node --experimental-strip-types --experimental-loader ./apps/server/scripts/typescript-loader.mjs docs/m9/check-examples.mjs
+//   node --experimental-transform-types --experimental-loader ./apps/server/scripts/typescript-loader.mjs docs/m9/check-examples.mjs
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
