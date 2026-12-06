@@ -24,16 +24,17 @@ import type {
 import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
+  attachEventLogFollower,
   appStatus,
   currentActionActivityLabel,
-  isEventLogNearBottom,
+  displayedAppStatus,
   playbackStatusTransition,
   sceneUtterancesForPrefix,
+  type EventLogFollower,
 } from "./app-ui.js";
 import {
   BudgetGuard,
   type BudgetLimits,
-  type BudgetWarning,
   type BudgetUsage,
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
@@ -165,7 +166,6 @@ export function App(): React.JSX.Element {
   const displayedEvents = displaySnapshot.displayed;
   const renderedPositions = displaySnapshot.renderedPositions;
   const [paused, setPaused] = useState(true);
-  const [eventLogFollowing, setEventLogFollowing] = useState(true);
   const [speed, setSpeed] = useState<SimulationSpeed>(1);
   const [mode, setMode] = useState<MockMode>("normal");
   const [status, setStatus] = useState(() => appStatus("請先載入範例。"));
@@ -200,24 +200,22 @@ export function App(): React.JSX.Element {
   const stopKeyRevision = useRef(0);
   const player = useRef(new PrefixPlayer());
   const eventLogRef = useRef<HTMLOListElement | null>(null);
+  const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
+  const eventLogFollower = useRef<EventLogFollower | null>(null);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const replayResult = useRef<boolean | null>(null);
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
-  const budgetWarning = (warning: BudgetWarning): void => {
-    const labels = { calls: "呼叫次數", tokens: "token 數", usd: "美元金額" } as const;
-    setStatus(appStatus(`本局${labels[warning.dimension]}已使用八成。`, "warning"));
-  };
   // The real-model budget. Only Claude calls count toward it and only it is
   // reported to /usage; the mock provider has its own budget, unlimited unless
   // the player sets one (acceptance 1 runs far past 200 mock calls).
   if (budgetGuard.current === null) {
-    budgetGuard.current = new BudgetGuard({ onWarning: budgetWarning });
+    budgetGuard.current = new BudgetGuard();
   }
   if (mockBudgetGuard.current === null) {
-    mockBudgetGuard.current = new BudgetGuard({ limits: UNLIMITED_BUDGET, onWarning: budgetWarning });
+    mockBudgetGuard.current = new BudgetGuard({ limits: UNLIMITED_BUDGET });
   }
   if (anthropicProvider.current === null) {
     const vault = keyVault.current;
@@ -450,7 +448,6 @@ export function App(): React.JSX.Element {
           if (stop.reason === "auth") {
             stopKeyRevision.current = keyRevisionRef.current;
           }
-          setStatus(appStatus(stop.message, "stop"));
         }
       },
       onBudgetChange: (usage) => {
@@ -597,7 +594,7 @@ export function App(): React.JSX.Element {
       if (import.meta.env.DEV && window.__cog !== undefined) {
         window.__cog.replayComparisons = [];
       }
-      setEventLogFollowing(true);
+      eventLogFollower.current?.resumeFollowing();
       setStatus(appStatus("範例已載入，可以開始觀察。"));
       syncDebug();
     } catch (error) {
@@ -635,7 +632,7 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(played);
       setActiveWorldConfig(loadedWorldConfig);
       setWorld(snapshot.state);
-      setEventLogFollowing(true);
+      eventLogFollower.current?.resumeFollowing();
       setStatus(appStatus("已讀取存檔。"));
     } catch (error) {
       setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
@@ -674,7 +671,7 @@ export function App(): React.JSX.Element {
     player.current.resume();
     const replayStart = player.current.snapshot();
     setDisplaySnapshot(replayStart);
-    setEventLogFollowing(true);
+    eventLogFollower.current?.resumeFollowing();
     setStatus(appStatus(
       prepared.matches
         ? "雜湊驗證完成，正從第一個事件依序回放。"
@@ -706,7 +703,7 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(player.current.snapshot());
       setLastSaveId(imported.save_id);
       setLastExport(snapshot);
-      setEventLogFollowing(true);
+      eventLogFollower.current?.resumeFollowing();
       setStatus(appStatus("存檔已匯入成新的遊戲局。"));
     } catch (error) {
       setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
@@ -732,19 +729,19 @@ export function App(): React.JSX.Element {
   const latestDisplayedEventId = displayedEvents.at(-1)?.event_id;
   useLayoutEffect(() => {
     const log = eventLogRef.current;
-    if (!eventLogFollowing || log === null) return;
-    log.scrollTop = log.scrollHeight;
-  }, [eventLogFollowing, latestDisplayedEventId]);
-  const handleEventLogScroll = useCallback(() => {
-    const log = eventLogRef.current;
-    if (log === null) return;
-    setEventLogFollowing(isEventLogNearBottom(log));
+    const jumpControl = eventLogJumpRef.current;
+    if (log === null || jumpControl === null) return;
+    const follower = attachEventLogFollower(log, jumpControl);
+    eventLogFollower.current = follower;
+    follower.followNewEvents();
+    return () => {
+      follower.dispose();
+      if (eventLogFollower.current === follower) eventLogFollower.current = null;
+    };
   }, []);
-  const jumpToLatestEvent = useCallback(() => {
-    setEventLogFollowing(true);
-    const log = eventLogRef.current;
-    if (log !== null) log.scrollTop = log.scrollHeight;
-  }, []);
+  useLayoutEffect(() => {
+    eventLogFollower.current?.followNewEvents();
+  }, [latestDisplayedEventId]);
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
     // An empty field means no limit (the mock provider's default).
     const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
@@ -785,16 +782,26 @@ export function App(): React.JSX.Element {
       remainingStop === null ? "info" : "stop",
     ));
   };
-  const startObservation = (): void => {
-    if (scheduler.current === null) return;
-    scheduler.current.start();
-    setStatus((current) => playbackStatusTransition(current, false));
+  const startObservation = (): boolean => {
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return false;
+    currentScheduler.start();
+    setStatus((current) => playbackStatusTransition(current, currentScheduler.paused));
+    return !currentScheduler.paused;
   };
   const pauseObservation = (): void => {
-    if (scheduler.current === null) return;
-    scheduler.current.pause();
-    setStatus((current) => playbackStatusTransition(current, true));
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return;
+    currentScheduler.pause();
+    setStatus((current) => playbackStatusTransition(current, currentScheduler.paused));
   };
+  const displayedStatus = displayedAppStatus(status, {
+    paused,
+    lockLost,
+    stopMessage: schedulerStop?.message ?? null,
+    budgetUsage,
+    budgetLimits: { maxCalls, maxTokens, maxUsd },
+  });
 
   return (
     <main className="app-shell">
@@ -804,11 +811,11 @@ export function App(): React.JSX.Element {
           <p>看三位室友在雨夜公寓裡自行生活與交談。</p>
         </div>
         <output
-          className={status.tone === "error" || status.tone === "stop"
+          className={displayedStatus.tone === "error" || displayedStatus.tone === "stop"
             ? "status status-error"
             : "status"}
           aria-live="polite"
-        >{status.text}</output>
+        >{displayedStatus.text}</output>
       </header>
 
       <section className="control-bar" aria-label="播放控制">
@@ -843,10 +850,13 @@ export function App(): React.JSX.Element {
           </button>
         ))}
         {needsResume && (
-          <button type="button" onClick={() => {
-            setNeedsResume(false);
-            startObservation();
-          }}>繼續</button>
+          <button
+            type="button"
+            disabled={lockLost || schedulerStop !== null}
+            onClick={() => {
+              if (startObservation()) setNeedsResume(false);
+            }}
+          >繼續</button>
         )}
       </section>
 
@@ -908,7 +918,6 @@ export function App(): React.JSX.Element {
             <ol
               ref={eventLogRef}
               className="event-log"
-              onScroll={handleEventLogScroll}
             >
               {displayedEvents.map((event) => (
                 <li key={event.event_id} data-event-id={event.event_id}>
@@ -922,13 +931,12 @@ export function App(): React.JSX.Element {
                 </li>
               ))}
             </ol>
-            {!eventLogFollowing && (
-              <button
-                type="button"
-                className="event-log-jump"
-                onClick={jumpToLatestEvent}
-              >跳到最新</button>
-            )}
+            <button
+              ref={eventLogJumpRef}
+              type="button"
+              className="event-log-jump"
+              hidden
+            >跳到最新</button>
           </div>
         </section>
 

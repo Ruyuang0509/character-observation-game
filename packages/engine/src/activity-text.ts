@@ -24,14 +24,15 @@ function affordanceLabel(state: EngineState, output: ModelOutput): string {
 const SHARED_MEAL_AFFORDANCE_ID = "aff_share_table";
 
 /**
- * A companion is an active non-actor who has reserved the target table, is
- * currently using its shared-meal affordance, or stands on one of the four
- * orthogonally adjacent tiles in the table's location.
+ * At meal start, a companion may be present by reservation, a matching meal
+ * action, or one of the four orthogonally adjacent tiles. At completion, only
+ * a matching meal action proves that the companion also ate.
  */
 function sharedMealCompanionIds(
   state: EngineState,
   actorId: string,
   output: ModelOutput,
+  completed: boolean,
 ): string[] {
   const object = state.worldConfig.scene.objects.find((entry) =>
     entry.object_id === output.target_id);
@@ -46,6 +47,7 @@ function sharedMealCompanionIds(
       const isUsingTable = action?.action_type === "interact_with"
         && action.target_id === output.target_id
         && action.affordance_id === SHARED_MEAL_AFFORDANCE_ID;
+      if (completed) return isUsingTable;
       const isReservedAtTable = occupiedBy.includes(character.character_id);
       const isBesideTable = character.location_id === object.location_id
         && Math.abs(character.position.x - object.tile.x)
@@ -75,7 +77,7 @@ function sharedMealText(
   output: ModelOutput,
   completed: boolean,
 ): string {
-  const companions = sharedMealCompanionIds(state, actorId, output);
+  const companions = sharedMealCompanionIds(state, actorId, output, completed);
   const target = targetName(state, output.target_id);
   if (companions.length === 0) {
     return profileName(state, actorId)

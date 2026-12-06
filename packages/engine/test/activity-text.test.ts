@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   withStateHash,
+  type CurrentAction,
   type EngineState,
   type WorldState,
 } from "../src/index.js";
@@ -15,6 +16,18 @@ const SHARED_MEAL = outputFor("interact_with", {
   target_id: "obj_dining_table",
   affordance_id: "aff_share_table",
 });
+
+function interaction(targetId: string, affordanceId: string): CurrentAction {
+  return {
+    action_type: "interact_with",
+    target_id: targetId,
+    affordance_id: affordanceId,
+    started_tick: 1,
+    end_tick: 20,
+    interruptible: true,
+    started_event_id: "evt_activity_text",
+  };
+}
 
 function withTableCompanions(): EngineState {
   const base = kitchenState();
@@ -37,6 +50,41 @@ function withTableCompanions(): EngineState {
   });
 }
 
+function withEatingCompanions(): EngineState {
+  const base = withTableCompanions();
+  return withStateHash({
+    ...base,
+    world: {
+      ...base.world,
+      characters: base.world.characters.map((character) =>
+        character.character_id === "chr_xiaoqing"
+          ? character
+          : {
+              ...character,
+              current_action: interaction("obj_dining_table", "aff_share_table"),
+            }) as WorldState["characters"],
+    },
+  });
+}
+
+function withCookBesideTable(): EngineState {
+  const base = kitchenState();
+  return withStateHash({
+    ...base,
+    world: {
+      ...base.world,
+      characters: base.world.characters.map((character) =>
+        character.character_id === "chr_azhe"
+          ? {
+              ...character,
+              position: { x: 7, y: 10 },
+              current_action: interaction("obj_stove", "aff_cook"),
+            }
+          : character) as WorldState["characters"],
+    },
+  });
+}
+
 describe("shared meal activity text", () => {
   it("names companions in stable character-id order when a meal starts", () => {
     expect(actionStartedText(
@@ -52,9 +100,9 @@ describe("shared meal activity text", () => {
     expect(text).not.toContain("一起");
   });
 
-  it("uses the same companion and alone rules when a meal finishes", () => {
+  it("names only companions with a matching meal action when a meal finishes", () => {
     expect(actionCompletedText(
-      withTableCompanions(),
+      withEatingCompanions(),
       "chr_xiaoqing",
       SHARED_MEAL,
     )).toBe("小晴、阿哲和文文一起吃完了東西。");
@@ -63,5 +111,13 @@ describe("shared meal activity text", () => {
       "chr_xiaoqing",
       SHARED_MEAL,
     )).toBe("小晴吃完了東西。");
+  });
+
+  it("describes a cook beside the table as present at start but not as having eaten", () => {
+    const state = withCookBesideTable();
+    expect(actionStartedText(state, "chr_xiaoqing", SHARED_MEAL))
+      .toBe("小晴和阿哲在餐桌一起吃東西。");
+    expect(actionCompletedText(state, "chr_xiaoqing", SHARED_MEAL))
+      .toBe("小晴吃完了東西。");
   });
 });

@@ -1,5 +1,7 @@
 import type { CommittedEvent, CurrentAction, WorldConfig } from "@cog/contracts";
 
+import type { BudgetLimits, BudgetUsage } from "./budget-guard.js";
+
 const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
   move_to: "移動",
   talk_to: "交談",
@@ -31,8 +33,11 @@ function genericActionActivityLabel(type: string | undefined): string {
   return label === undefined ? "進行活動" : label + (label.endsWith("中") ? "" : "中");
 }
 
-function ongoingActivityLabel(label: string): string {
-  const activeLabel = ACTIVE_AFFORDANCE_LABELS[label] ?? label;
+function ongoingActivityLabel(label: string): string | null {
+  const activeLabel = Object.hasOwn(ACTIVE_AFFORDANCE_LABELS, label)
+    ? ACTIVE_AFFORDANCE_LABELS[label]
+    : label;
+  if (activeLabel === undefined || activeLabel.trim().length === 0) return null;
   return activeLabel + (activeLabel.endsWith("中") ? "" : "中");
 }
 
@@ -46,13 +51,67 @@ export function currentActionActivityLabel(
       entry.object_id === action.target_id);
     const affordance = object?.affordances.find((entry) =>
       entry.affordance_id === action.affordance_id);
-    if (affordance !== undefined) return ongoingActivityLabel(affordance.label);
+    if (affordance !== undefined) {
+      const label = ongoingActivityLabel(affordance.label);
+      if (label !== null) return label;
+    }
   }
   if (action.action_type === "use_item" && action.item_id !== undefined) {
     const item = worldConfig.items.find((entry) => entry.item_id === action.item_id);
-    if (item !== undefined) return ongoingActivityLabel("使用" + item.name);
+    if (item !== undefined) {
+      const label = ongoingActivityLabel("使用" + item.name);
+      if (label !== null) return label;
+    }
   }
   return genericActionActivityLabel(action.action_type);
+}
+
+export interface EventLogFollower {
+  readonly isFollowing: () => boolean;
+  readonly followNewEvents: () => void;
+  readonly resumeFollowing: () => void;
+  readonly dispose: () => void;
+}
+
+/**
+ * Owns the event log's DOM scroll state. New rows only move the viewport while
+ * following is enabled; the jump control is the explicit way to resume it.
+ */
+export function attachEventLogFollower(
+  log: HTMLElement,
+  jumpControl: HTMLButtonElement,
+): EventLogFollower {
+  let following = true;
+
+  const syncJumpControl = (): void => {
+    jumpControl.hidden = following;
+  };
+  const handleScroll = (): void => {
+    following = isEventLogNearBottom(log);
+    syncJumpControl();
+  };
+  const resumeFollowing = (): void => {
+    following = true;
+    log.scrollTop = log.scrollHeight;
+    syncJumpControl();
+  };
+  const followNewEvents = (): void => {
+    if (following) log.scrollTop = log.scrollHeight;
+  };
+
+  log.addEventListener("scroll", handleScroll);
+  jumpControl.addEventListener("click", resumeFollowing);
+  syncJumpControl();
+
+  return {
+    isFollowing: () => following,
+    followNewEvents,
+    resumeFollowing,
+    dispose: () => {
+      log.removeEventListener("scroll", handleScroll);
+      jumpControl.removeEventListener("click", resumeFollowing);
+    },
+  };
 }
 
 /**
@@ -72,27 +131,22 @@ export function sceneUtterancesForPrefix(
   displayedEvents: readonly CommittedEvent[],
   displayTick: number,
 ): VisibleSceneUtterance[] {
-  const latestByActor = new Map<string, {
-    readonly utterance: VisibleSceneUtterance;
-    readonly seq: number;
-    readonly tick: number;
-  }>();
-  for (const event of displayedEvents) {
+  const selected: VisibleSceneUtterance[] = [];
+  const seenActors = new Set<string>();
+  for (let index = displayedEvents.length - 1; index >= 0; index -= 1) {
+    const event = displayedEvents[index];
+    if (event === undefined) continue;
+    if (event.tick > displayTick) continue;
+    if (displayTick - event.tick > SCENE_UTTERANCE_VISIBLE_TICKS) break;
     const text = event.payload["text"];
-    if (event.type !== "utterance" || event.actor_id === null || typeof text !== "string") {
+    if (event.type !== "utterance" || event.actor_id === null
+        || typeof text !== "string" || seenActors.has(event.actor_id)) {
       continue;
     }
-    latestByActor.set(event.actor_id, {
-      utterance: { eventId: event.event_id, actorId: event.actor_id, text },
-      seq: event.seq,
-      tick: event.tick,
-    });
+    seenActors.add(event.actor_id);
+    selected.push({ eventId: event.event_id, actorId: event.actor_id, text });
   }
-  return [...latestByActor.values()]
-    .filter(({ tick }) => tick <= displayTick
-      && displayTick - tick <= SCENE_UTTERANCE_VISIBLE_TICKS)
-    .sort((left, right) => left.seq - right.seq)
-    .map(({ utterance }) => utterance);
+  return selected.reverse();
 }
 
 export type AppStatusTone = "info" | "warning" | "error" | "stop";
@@ -100,13 +154,63 @@ export type AppStatusTone = "info" | "warning" | "error" | "stop";
 export interface AppStatus {
   readonly text: string;
   readonly tone: AppStatusTone;
+  readonly tracksPlayback?: boolean;
 }
 
 export function appStatus(text: string, tone: AppStatusTone = "info"): AppStatus {
   return { text, tone };
 }
 
-export function playbackStatusTransition(current: AppStatus, paused: boolean): AppStatus {
-  if (current.tone !== "info") return current;
-  return appStatus(paused ? "已暫停。" : "觀察中…");
+export function playbackStatusTransition(_current: AppStatus, paused: boolean): AppStatus {
+  if (_current.tone !== "info") return _current;
+  return { ...appStatus(paused ? "已暫停。" : "觀察中…"), tracksPlayback: true };
+}
+
+interface BudgetStatusEntry {
+  readonly label: string;
+  readonly usage: number;
+  readonly limit: number;
+}
+
+function applicableBudgetWarning(
+  usage: BudgetUsage,
+  limits: BudgetLimits,
+): AppStatus | null {
+  const entries: readonly BudgetStatusEntry[] = [
+    { label: "呼叫次數", usage: usage.calls, limit: limits.maxCalls },
+    { label: "token 數", usage: usage.tokens, limit: limits.maxTokens },
+    { label: "美元金額", usage: usage.usd, limit: limits.maxUsd },
+  ];
+  const warning = entries.find((entry) => Number.isFinite(entry.limit)
+    && entry.limit > 0
+    && entry.usage / entry.limit >= 0.8
+    && entry.usage < entry.limit);
+  return warning === undefined
+    ? null
+    : appStatus(`本局${warning.label}已使用八成。`, "warning");
+}
+
+export interface AppStatusContext {
+  readonly paused: boolean;
+  readonly lockLost: boolean;
+  readonly stopMessage: string | null;
+  readonly budgetUsage: BudgetUsage;
+  readonly budgetLimits: BudgetLimits;
+}
+
+/** Resolve transient notices against the authoritative state that can block playback. */
+export function displayedAppStatus(
+  current: AppStatus,
+  context: AppStatusContext,
+): AppStatus {
+  if (context.lockLost) return appStatus("另一個分頁已接手", "error");
+  if (context.stopMessage !== null) return appStatus(context.stopMessage, "stop");
+  if (current.tone === "error" || current.tone === "stop" || current.tone === "warning") {
+    return current;
+  }
+  const warning = applicableBudgetWarning(context.budgetUsage, context.budgetLimits);
+  if (warning !== null) return warning;
+  return current.tracksPlayback === true
+    ? playbackStatusTransition(current, context.paused)
+    : current;
 }

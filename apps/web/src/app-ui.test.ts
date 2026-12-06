@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { CommittedEvent, CurrentAction } from "@cog/contracts";
+import type { CommittedEvent, CurrentAction, WorldConfig } from "@cog/contracts";
 import { BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 
 import {
   SCENE_UTTERANCE_VISIBLE_TICKS,
   appStatus,
   currentActionActivityLabel,
+  displayedAppStatus,
   isEventLogNearBottom,
   playbackStatusTransition,
   sceneUtterancesForPrefix,
@@ -50,6 +51,28 @@ function event(
   } as CommittedEvent;
 }
 
+function withAffordanceLabel(label: string): WorldConfig {
+  const config: WorldConfig = structuredClone(BUILT_IN_WORLD_CONFIG);
+  const affordance = config.scene.objects
+    .find((object) => object.object_id === "obj_stove")
+    ?.affordances.find((entry) => entry.affordance_id === "aff_cook");
+  if (affordance === undefined) throw new Error("Missing built-in cooking affordance.");
+  affordance.label = label;
+  return config;
+}
+
+const DEFAULT_STATUS_CONTEXT = {
+  paused: true,
+  lockLost: false,
+  stopMessage: null,
+  budgetUsage: { calls: 0, tokens: 0, usd: 0 },
+  budgetLimits: {
+    maxCalls: Number.POSITIVE_INFINITY,
+    maxTokens: Number.POSITIVE_INFINITY,
+    maxUsd: Number.POSITIVE_INFINITY,
+  },
+} as const;
+
 describe("event log following", () => {
   it("keeps following while the reader is near the newest event", () => {
     expect(isEventLogNearBottom({
@@ -87,21 +110,39 @@ describe("character activity labels", () => {
       affordance_id: "aff_missing",
     }), BUILT_IN_WORLD_CONFIG)).toBe("使用物件中");
   });
+
+  it("uses only own alias keys for configured labels", () => {
+    expect(currentActionActivityLabel(
+      action(),
+      withAffordanceLabel("constructor"),
+    )).toBe("constructor中");
+  });
+
+  it("falls back to the generic activity when a configured label is blank", () => {
+    expect(currentActionActivityLabel(
+      action(),
+      withAffordanceLabel("   "),
+    )).toBe("使用物件中");
+  });
 });
 
 describe("map utterance lifetime", () => {
-  it("persists after newer non-utterance events and then expires by displayed tick", () => {
-    const utterance = event(1, 10, "utterance", "chr_xiaoqing", { text: "你有聽到雨聲嗎？" });
-    const movement = event(2, 20, "environment_event", "chr_azhe", { kind: "movement_timing" });
+  it("keeps three speakers past two newer non-utterances, then expires by displayed tick", () => {
+    const xiaoqing = event(1, 10, "utterance", "chr_xiaoqing", { text: "你有聽到雨聲嗎？" });
+    const azhe = event(2, 11, "utterance", "chr_azhe", { text: "有，雨變大了。" });
+    const wenwen = event(3, 12, "utterance", "chr_wenwen", { text: "窗邊聽得很清楚。" });
+    const movement = event(4, 20, "environment_event", "chr_azhe", { kind: "movement_timing" });
+    const weather = event(5, 21, "environment_event", null, { kind: "weather" });
+    const prefix = [xiaoqing, azhe, wenwen, movement, weather];
 
-    expect(sceneUtterancesForPrefix([utterance, movement], 20)).toEqual([{
-      eventId: utterance.event_id,
-      actorId: "chr_xiaoqing",
-      text: "你有聽到雨聲嗎？",
-    }]);
+    expect(sceneUtterancesForPrefix(prefix, 21)).toEqual([
+      { eventId: xiaoqing.event_id, actorId: "chr_xiaoqing", text: "你有聽到雨聲嗎？" },
+      { eventId: azhe.event_id, actorId: "chr_azhe", text: "有，雨變大了。" },
+      { eventId: wenwen.event_id, actorId: "chr_wenwen", text: "窗邊聽得很清楚。" },
+    ]);
     expect(sceneUtterancesForPrefix(
-      [utterance, movement],
-      10 + SCENE_UTTERANCE_VISIBLE_TICKS + 1,
+      prefix,
+      12 + SCENE_UTTERANCE_VISIBLE_TICKS + 1,
     )).toEqual([]);
   });
 
@@ -120,10 +161,16 @@ describe("map utterance lifetime", () => {
 describe("playback status", () => {
   it("moves through start, pause, and resume", () => {
     const started = playbackStatusTransition(appStatus("範例已載入，可以開始觀察。"), false);
-    expect(started.text).toBe("觀察中…");
+    expect(displayedAppStatus(started, {
+      ...DEFAULT_STATUS_CONTEXT,
+      paused: false,
+    }).text).toBe("觀察中…");
     const paused = playbackStatusTransition(started, true);
-    expect(paused.text).toBe("已暫停。");
-    expect(playbackStatusTransition(paused, false).text).toBe("觀察中…");
+    expect(displayedAppStatus(paused, DEFAULT_STATUS_CONTEXT).text).toBe("已暫停。");
+    expect(displayedAppStatus(playbackStatusTransition(paused, false), {
+      ...DEFAULT_STATUS_CONTEXT,
+      paused: false,
+    }).text).toBe("觀察中…");
   });
 
   it.each(["warning", "error", "stop"] as const)(
@@ -134,4 +181,54 @@ describe("playback status", () => {
       expect(playbackStatusTransition(protectedStatus, true)).toBe(protectedStatus);
     },
   );
+
+  it("keeps a budget stop visible when backgrounding auto-pauses playback", () => {
+    const backgroundPause = appStatus("分頁進入背景，已自動暫停。");
+    expect(displayedAppStatus(backgroundPause, {
+      ...DEFAULT_STATUS_CONTEXT,
+      stopMessage: "本局的呼叫次數預算已用完。",
+    })).toEqual(appStatus("本局的呼叫次數預算已用完。", "stop"));
+  });
+
+  it("does not claim playback started when start or resume was refused", () => {
+    const attemptedStart = playbackStatusTransition(appStatus("準備開始。"), false);
+    expect(displayedAppStatus(attemptedStart, {
+      ...DEFAULT_STATUS_CONTEXT,
+      stopMessage: "供應商已停止。",
+    }).text).toBe("供應商已停止。");
+    expect(displayedAppStatus(attemptedStart, DEFAULT_STATUS_CONTEXT).text).toBe("已暫停。");
+  });
+
+  it("shows only a currently applicable 80% warning", () => {
+    const started = playbackStatusTransition(appStatus("準備開始。"), false);
+    const nearLimit = {
+      ...DEFAULT_STATUS_CONTEXT,
+      paused: false,
+      budgetUsage: { calls: 80, tokens: 0, usd: 0 },
+      budgetLimits: { ...DEFAULT_STATUS_CONTEXT.budgetLimits, maxCalls: 100 },
+    };
+    expect(displayedAppStatus(started, nearLimit)).toEqual(
+      appStatus("本局呼叫次數已使用八成。", "warning"),
+    );
+    expect(displayedAppStatus(started, {
+      ...nearLimit,
+      budgetLimits: { ...nearLimit.budgetLimits, maxCalls: 200 },
+    }).text).toBe("觀察中…");
+    expect(displayedAppStatus(playbackStatusTransition(started, true), {
+      ...nearLimit,
+      paused: true,
+      budgetLimits: { ...nearLimit.budgetLimits, maxCalls: 200 },
+    }).text).toBe("已暫停。");
+  });
+
+  it("keeps lock and error messages ahead of playback", () => {
+    const started = playbackStatusTransition(appStatus("準備開始。"), false);
+    expect(displayedAppStatus(started, {
+      ...DEFAULT_STATUS_CONTEXT,
+      paused: false,
+      lockLost: true,
+    })).toEqual(appStatus("另一個分頁已接手", "error"));
+    const error = appStatus("載入失敗。", "error");
+    expect(displayedAppStatus(error, DEFAULT_STATUS_CONTEXT)).toBe(error);
+  });
 });
