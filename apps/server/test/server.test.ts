@@ -51,7 +51,11 @@ interface JsonResponse<T> {
 class Client {
   private cookie: string | undefined;
 
-  constructor(readonly baseUrl: string) {}
+  readonly baseUrl: string;
+
+  constructor(baseUrl: string) {
+    this.baseUrl = baseUrl;
+  }
 
   sessionCookie(): string | undefined {
     return this.cookie;

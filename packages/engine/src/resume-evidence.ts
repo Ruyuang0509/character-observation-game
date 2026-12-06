@@ -25,8 +25,13 @@ const PENDING_PRIORITY: Readonly<Record<DramaticReason, number>> = {
 };
 
 export class ResumeEvidenceError extends Error {
-  constructor(readonly detail: string) {
+  // No TypeScript parameter property: the server runs engine sources under Node's
+  // strip-only TypeScript mode, which rejects non-erasable syntax.
+  readonly detail: string;
+
+  constructor(detail: string) {
     super(detail);
+    this.detail = detail;
     this.name = "ResumeEvidenceError";
   }
 }
