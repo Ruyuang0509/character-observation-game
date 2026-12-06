@@ -140,12 +140,15 @@ interface BudgetRow {
   baseline_cache_write_input_tokens: number;
   usage_baseline_migrated: number;
   usage_baseline_fields_repaired: number;
+  usage_baseline_fields_repaired_v2: number;
   hard_stopped: number;
   awaiting_resume: number;
   latched_exhausted_limits_json: string;
   legacy_overlap_unresolved: number;
   legacy_coverage_json: string;
   dispatch_bound_disabled: number;
+  dispatch_bound_disabled_reason: string | null;
+  dispatch_bound_disabled_at: string | null;
 }
 
 interface BudgetRequestRow {
@@ -448,6 +451,23 @@ function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageRepo
     cache_write_input_tokens: Math.max(
       previous.cache_write_input_tokens ?? 0,
       reported.cache_write_input_tokens ?? 0,
+    ),
+  };
+}
+
+function usageIncrement(previous: UsageReport, current: UsageReport): UsageReport {
+  return {
+    schema_version: "cog.v1",
+    calls: Math.max(0, current.calls - previous.calls),
+    input_tokens: Math.max(0, current.input_tokens - previous.input_tokens),
+    output_tokens: Math.max(0, current.output_tokens - previous.output_tokens),
+    cache_read_input_tokens: Math.max(
+      0,
+      (current.cache_read_input_tokens ?? 0) - (previous.cache_read_input_tokens ?? 0),
+    ),
+    cache_write_input_tokens: Math.max(
+      0,
+      (current.cache_write_input_tokens ?? 0) - (previous.cache_write_input_tokens ?? 0),
     ),
   };
 }
@@ -806,7 +826,7 @@ export class GameDatabase {
         event_id TEXT NOT NULL,
         source_timeline_id TEXT NOT NULL,
         source_event_chain_hash TEXT NOT NULL,
-        PRIMARY KEY (run_id, event_id),
+        PRIMARY KEY (run_id, event_id, source_event_chain_hash),
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS run_budgets (
@@ -822,12 +842,15 @@ export class GameDatabase {
         baseline_cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
         usage_baseline_migrated INTEGER NOT NULL DEFAULT 0,
         usage_baseline_fields_repaired INTEGER NOT NULL DEFAULT 1,
+        usage_baseline_fields_repaired_v2 INTEGER NOT NULL DEFAULT 1,
         hard_stopped INTEGER NOT NULL DEFAULT 0,
         awaiting_resume INTEGER NOT NULL DEFAULT 0,
         latched_exhausted_limits_json TEXT NOT NULL DEFAULT '[]',
         legacy_overlap_unresolved INTEGER NOT NULL DEFAULT 0,
         legacy_coverage_json TEXT NOT NULL DEFAULT '{"schema_version":"cog.v1","calls":0,"input_tokens":0,"output_tokens":0}',
         dispatch_bound_disabled INTEGER NOT NULL DEFAULT 0,
+        dispatch_bound_disabled_reason TEXT,
+        dispatch_bound_disabled_at TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS budget_requests (
@@ -879,14 +902,8 @@ export class GameDatabase {
       );
       CREATE INDEX IF NOT EXISTS budget_requests_run_created
         ON budget_requests(run_id, created_at);
-      CREATE TABLE IF NOT EXISTS disabled_dispatch_bounds (
-        model TEXT NOT NULL,
-        prompt_template_version TEXT NOT NULL,
-        bound_version TEXT NOT NULL,
-        disabled_at TEXT NOT NULL,
-        PRIMARY KEY (model, prompt_template_version, bound_version)
-      );
     `);
+    this.migrateEventOrigins();
     this.ensureColumn("decisions", "reason", "TEXT");
     this.ensureColumn("decisions", "source_event_id", "TEXT");
     this.ensureColumn("decisions", "decision_order", "INTEGER");
@@ -932,6 +949,11 @@ export class GameDatabase {
       "usage_baseline_fields_repaired",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    this.ensureColumn(
+      "run_budgets",
+      "usage_baseline_fields_repaired_v2",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
     this.ensureColumn("run_budgets", "hard_stopped", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("run_budgets", "awaiting_resume", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn(
@@ -950,6 +972,11 @@ export class GameDatabase {
       "TEXT NOT NULL DEFAULT '" + JSON.stringify(EMPTY_USAGE) + "'",
     );
     this.ensureColumn("run_budgets", "dispatch_bound_disabled", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("run_budgets", "dispatch_bound_disabled_reason", "TEXT");
+    this.ensureColumn("run_budgets", "dispatch_bound_disabled_at", "TEXT");
+    // fix2 briefly persisted a server-global breaker. It was unsafe because a
+    // settlement from one player could disable paid dispatch for every run.
+    this.raw.exec("DROP TABLE IF EXISTS disabled_dispatch_bounds");
     this.ensureColumn("budget_requests", "actual_input_tokens", "INTEGER");
     this.ensureColumn("budget_requests", "actual_output_tokens", "INTEGER");
     this.ensureColumn("budget_requests", "actual_cache_read_input_tokens", "INTEGER");
@@ -1065,6 +1092,32 @@ export class GameDatabase {
     `).run();
     this.migrateUsageBaselines();
     this.repairFlattenedUsageBaselines();
+  }
+
+  private migrateEventOrigins(): void {
+    const primaryKey = (this.raw.pragma("table_info(event_origins)") as Array<{
+      name: string;
+      pk: number;
+    }>)
+      .filter((column) => column.pk > 0)
+      .sort((left, right) => left.pk - right.pk)
+      .map((column) => column.name);
+    if (primaryKey.includes("source_event_chain_hash")) return;
+
+    this.raw.exec(
+      "BEGIN IMMEDIATE;" +
+      "ALTER TABLE event_origins RENAME TO event_origins_before_chain_identity;" +
+      "CREATE TABLE event_origins (" +
+      "run_id TEXT NOT NULL, event_id TEXT NOT NULL, source_timeline_id TEXT NOT NULL, " +
+      "source_event_chain_hash TEXT NOT NULL, " +
+      "PRIMARY KEY (run_id, event_id, source_event_chain_hash), " +
+      "FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE);" +
+      "INSERT INTO event_origins(run_id, event_id, source_timeline_id, source_event_chain_hash) " +
+      "SELECT run_id, event_id, source_timeline_id, source_event_chain_hash " +
+      "FROM event_origins_before_chain_identity;" +
+      "DROP TABLE event_origins_before_chain_identity;" +
+      "COMMIT;",
+    );
   }
 
   private migrateBudgetRequestVariants(): void {
@@ -1343,37 +1396,44 @@ export class GameDatabase {
     const rows = this.raw.prepare(
       "SELECT budgets.*, runs.usage_json FROM run_budgets AS budgets " +
       "JOIN runs ON runs.run_id = budgets.run_id " +
-      "WHERE budgets.usage_baseline_fields_repaired = 0",
+      "WHERE budgets.usage_baseline_fields_repaired_v2 = 0",
     ).all() as Array<BudgetRow & { run_id: string; usage_json: string }>;
     const update = this.raw.prepare(
       "UPDATE run_budgets SET baseline_input_tokens = ?, baseline_output_tokens = ?, " +
       "baseline_cache_read_input_tokens = ?, baseline_cache_write_input_tokens = ?, " +
-      "usage_baseline_fields_repaired = 1 WHERE run_id = ?",
-    );
-    const mark = this.raw.prepare(
-      "UPDATE run_budgets SET usage_baseline_fields_repaired = 1 WHERE run_id = ?",
+      "usage_baseline_fields_repaired = 1, usage_baseline_fields_repaired_v2 = 1, " +
+      "legacy_overlap_unresolved = MAX(legacy_overlap_unresolved, ?), " +
+      "legacy_coverage_json = ? WHERE run_id = ?",
     );
     const transaction = this.raw.transaction(() => {
       for (const row of rows) {
         const mirror = JSON.parse(row.usage_json) as UsageReport;
+        const baselineTotal = row.baseline_input_tokens + row.baseline_output_tokens +
+          row.baseline_cache_read_input_tokens + row.baseline_cache_write_input_tokens;
+        const mirrorTotal = usageTokenTotal(mirror);
         const looksFlattened = row.usage_baseline_migrated === 1 &&
-          row.baseline_input_tokens === usageTokenTotal(mirror) &&
           row.baseline_output_tokens === 0 &&
           row.baseline_cache_read_input_tokens === 0 &&
           row.baseline_cache_write_input_tokens === 0 &&
           (mirror.output_tokens > 0 ||
             (mirror.cache_read_input_tokens ?? 0) > 0 ||
             (mirror.cache_write_input_tokens ?? 0) > 0);
-        if (!looksFlattened) {
-          mark.run(row.run_id);
-          continue;
-        }
-        const commitments = this.budgetCommitmentsUnsafe(row.run_id);
+        const mirrorProvesAllFourFields = looksFlattened && baselineTotal === mirrorTotal;
+        // A mismatched old flattened total may encode overlap with negotiated
+        // rows. Preserve that exact total and keep the overlap unresolved; do
+        // not guess which token kind the old writer subtracted.
+        const unresolved = looksFlattened && !mirrorProvesAllFourFields && mirrorTotal > 0;
         update.run(
-          Math.max(0, mirror.input_tokens - commitments.inputTokens),
-          Math.max(0, mirror.output_tokens - commitments.outputTokens),
-          Math.max(0, (mirror.cache_read_input_tokens ?? 0) - commitments.cacheReadInputTokens),
-          Math.max(0, (mirror.cache_write_input_tokens ?? 0) - commitments.cacheWriteInputTokens),
+          mirrorProvesAllFourFields ? mirror.input_tokens : row.baseline_input_tokens,
+          mirrorProvesAllFourFields ? mirror.output_tokens : row.baseline_output_tokens,
+          mirrorProvesAllFourFields
+            ? mirror.cache_read_input_tokens ?? 0
+            : row.baseline_cache_read_input_tokens,
+          mirrorProvesAllFourFields
+            ? mirror.cache_write_input_tokens ?? 0
+            : row.baseline_cache_write_input_tokens,
+          Number(unresolved),
+          JSON.stringify(mirror),
           row.run_id,
         );
       }
@@ -1506,11 +1566,12 @@ export class GameDatabase {
   eventOrigin(
     runId: string,
     eventId: string,
+    chainHash: string,
   ): { readonly timelineId: string; readonly chainHash: string } | undefined {
     const row = this.raw.prepare(
       "SELECT source_timeline_id, source_event_chain_hash FROM event_origins " +
-      "WHERE run_id = ? AND event_id = ?",
-    ).get(runId, eventId) as {
+      "WHERE run_id = ? AND event_id = ? AND source_event_chain_hash = ?",
+    ).get(runId, eventId, chainHash) as {
       source_timeline_id: string;
       source_event_chain_hash: string;
     } | undefined;
@@ -1582,6 +1643,7 @@ export class GameDatabase {
           "baseline_cache_read_input_tokens = MAX(baseline_cache_read_input_tokens, ?), " +
           "baseline_cache_write_input_tokens = MAX(baseline_cache_write_input_tokens, ?), " +
           "usage_baseline_migrated = 1, usage_baseline_fields_repaired = 1, " +
+          "usage_baseline_fields_repaired_v2 = 1, " +
           "legacy_overlap_unresolved = 0, " +
           "legacy_coverage_json = ? WHERE run_id = ?",
         ).run(
@@ -1613,63 +1675,31 @@ export class GameDatabase {
     ).get(runId) as (BudgetRow & { usage_json: string }) | undefined;
     if (row === undefined) return;
     const mirror = suppliedMirror ?? JSON.parse(row.usage_json) as UsageReport;
-    const requestTotals = this.raw.prepare(
-      "SELECT COUNT(*) AS calls, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN actual_usd_nanos ELSE 0 END), 0) AS usd_nanos, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_input_tokens, 0) ELSE 0 END), 0) AS input_tokens, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_output_tokens, 0) ELSE 0 END), 0) AS output_tokens, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_cache_read_input_tokens, 0) ELSE 0 END), 0) AS cache_read_input_tokens, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_cache_write_input_tokens, 0) ELSE 0 END), 0) AS cache_write_input_tokens, " +
-      "COALESCE(SUM(CASE WHEN state = 'settled' THEN 0 ELSE 1 END), 0) AS unsettled " +
-      "FROM budget_requests WHERE run_id = ?",
-    ).get(runId) as {
-      calls: number;
-      usd_nanos: number;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_input_tokens: number;
-      cache_write_input_tokens: number;
-      unsettled: number;
-    };
-    const independentlyVisibleIncrement = mirror.calls > requestTotals.calls ||
-      mirror.input_tokens > requestTotals.input_tokens ||
-      mirror.output_tokens > requestTotals.output_tokens ||
-      (mirror.cache_read_input_tokens ?? 0) > requestTotals.cache_read_input_tokens ||
-      (mirror.cache_write_input_tokens ?? 0) > requestTotals.cache_write_input_tokens;
-    if (requestTotals.unsettled === 0 &&
-        (row.legacy_overlap_unresolved === 0 || independentlyVisibleIncrement)) {
-      this.raw.prepare(
-        "UPDATE run_budgets SET baseline_calls = MAX(baseline_calls, ?), " +
-        "baseline_usd_nanos = MAX(baseline_usd_nanos, ?), " +
-        "baseline_input_tokens = MAX(baseline_input_tokens, ?), " +
-        "baseline_output_tokens = MAX(baseline_output_tokens, ?), " +
-        "baseline_cache_read_input_tokens = MAX(baseline_cache_read_input_tokens, ?), " +
-        "baseline_cache_write_input_tokens = MAX(baseline_cache_write_input_tokens, ?), " +
-        "usage_baseline_migrated = 1, usage_baseline_fields_repaired = 1, " +
-        "legacy_overlap_unresolved = 0, " +
-        "legacy_coverage_json = ? WHERE run_id = ?",
-      ).run(
-        Math.max(0, mirror.calls - requestTotals.calls),
-        Math.max(0, this.#legacyUsageCostNanos(mirror) - requestTotals.usd_nanos),
-        Math.max(0, mirror.input_tokens - requestTotals.input_tokens),
-        Math.max(0, mirror.output_tokens - requestTotals.output_tokens),
-        Math.max(0, (mirror.cache_read_input_tokens ?? 0) - requestTotals.cache_read_input_tokens),
-        Math.max(0, (mirror.cache_write_input_tokens ?? 0) - requestTotals.cache_write_input_tokens),
-        JSON.stringify(mirror),
-        runId,
-      );
-      return;
-    }
     const coverage = JSON.parse(row.legacy_coverage_json) as UsageReport;
-    const advanced = mirror.calls > coverage.calls ||
-      mirror.input_tokens > coverage.input_tokens ||
-      mirror.output_tokens > coverage.output_tokens ||
-      (mirror.cache_read_input_tokens ?? 0) > (coverage.cache_read_input_tokens ?? 0) ||
-      (mirror.cache_write_input_tokens ?? 0) > (coverage.cache_write_input_tokens ?? 0);
+    const increment = usageIncrement(coverage, mirror);
+    const advanced = increment.calls > 0 || usageTokenTotal(increment) > 0;
+    if (!advanced) return;
+    const nextCoverage = monotonicUsage(coverage, mirror);
     this.raw.prepare(
-      "UPDATE run_budgets SET usage_baseline_migrated = 1, " +
-      "legacy_overlap_unresolved = MAX(legacy_overlap_unresolved, ?) WHERE run_id = ?",
-    ).run(Number(advanced), runId);
+      "UPDATE run_budgets SET baseline_calls = baseline_calls + ?, " +
+      "baseline_usd_nanos = baseline_usd_nanos + ?, " +
+      "baseline_input_tokens = baseline_input_tokens + ?, " +
+      "baseline_output_tokens = baseline_output_tokens + ?, " +
+      "baseline_cache_read_input_tokens = baseline_cache_read_input_tokens + ?, " +
+      "baseline_cache_write_input_tokens = baseline_cache_write_input_tokens + ?, " +
+      "usage_baseline_migrated = 1, usage_baseline_fields_repaired = 1, " +
+      "usage_baseline_fields_repaired_v2 = 1, legacy_overlap_unresolved = 1, " +
+      "legacy_coverage_json = ? WHERE run_id = ?",
+    ).run(
+      increment.calls,
+      this.#legacyUsageCostNanos(increment),
+      increment.input_tokens,
+      increment.output_tokens,
+      increment.cache_read_input_tokens ?? 0,
+      increment.cache_write_input_tokens ?? 0,
+      JSON.stringify(nextCoverage),
+      runId,
+    );
   }
 
   budgetStatus(runId: string): BudgetStatus {
@@ -1684,6 +1714,24 @@ export class GameDatabase {
       return result.changes === 0 ? undefined : this.budgetStatusUnsafe(runId);
     });
     return transaction();
+  }
+
+  markVerifiedDispatchBoundFailure(runId: string, disabledAt: string): boolean {
+    const result = this.raw.prepare(
+      "UPDATE run_budgets SET dispatch_bound_disabled = 1, " +
+      "dispatch_bound_disabled_reason = 'server_recomputed_mismatch', " +
+      "dispatch_bound_disabled_at = ? WHERE run_id = ?",
+    ).run(disabledAt, runId);
+    return result.changes === 1;
+  }
+
+  clearDispatchBoundBreaker(runId: string): boolean {
+    const result = this.raw.prepare(
+      "UPDATE run_budgets SET dispatch_bound_disabled = 0, " +
+      "dispatch_bound_disabled_reason = NULL, dispatch_bound_disabled_at = NULL " +
+      "WHERE run_id = ?",
+    ).run(runId);
+    return result.changes === 1;
   }
 
   enablePaidDispatch(
@@ -1953,17 +2001,7 @@ export class GameDatabase {
       const bound = this.raw.prepare(
         "SELECT dispatch_bound_disabled FROM run_budgets WHERE run_id = ?",
       ).get(reservation.runId) as { dispatch_bound_disabled: number };
-      const globallyDisabled = dispatch === null
-        ? undefined
-        : this.raw.prepare(
-            "SELECT 1 AS disabled FROM disabled_dispatch_bounds " +
-            "WHERE model = ? AND prompt_template_version = ? AND bound_version = ?",
-          ).get(
-            reservation.model,
-            reservation.promptTemplateVersion,
-            reservation.boundVersion,
-          ) as { disabled: number } | undefined;
-      if (dispatch !== null && (bound.dispatch_bound_disabled === 1 || globallyDisabled !== undefined)) {
+      if (dispatch !== null && bound.dispatch_bound_disabled === 1) {
         return {
           kind: "unavailable",
           reason: "bound_disabled",
@@ -2277,31 +2315,6 @@ export class GameDatabase {
         runId,
         requestId,
       );
-      const actualTokens = actual.inputTokens === null || actual.outputTokens === null ||
-          actual.cacheReadInputTokens === null || actual.cacheWriteInputTokens === null
-        ? null
-        : actual.inputTokens + actual.outputTokens +
-          actual.cacheReadInputTokens + actual.cacheWriteInputTokens;
-      if (existing.dispatch !== null && actual.usdNanos !== null && (
-        actual.usdNanos > existing.reservedUsdNanos ||
-        actualTokens !== null &&
-          actualTokens > existing.inputTokensUpperBound + existing.maxOutputTokens
-      )) {
-        this.raw.prepare(
-          "UPDATE run_budgets SET dispatch_bound_disabled = 1 WHERE run_id = ?",
-        ).run(runId);
-        if (existing.promptTemplateVersion !== "" && existing.boundVersion !== "") {
-          this.raw.prepare(
-            "INSERT OR IGNORE INTO disabled_dispatch_bounds(" +
-            "model, prompt_template_version, bound_version, disabled_at) VALUES (?, ?, ?, ?)",
-          ).run(
-            existing.model,
-            existing.promptTemplateVersion,
-            existing.boundVersion,
-            updatedAt,
-          );
-        }
-      }
       this.reconcileLegacyUsageUnsafe(runId);
       const status = this.budgetStatusUnsafe(runId);
       const updated = this.getBudgetRequest(runId, requestId);
@@ -2347,12 +2360,15 @@ export class GameDatabase {
         baseline_cache_write_input_tokens: 0,
         usage_baseline_migrated: 1,
         usage_baseline_fields_repaired: 1,
+        usage_baseline_fields_repaired_v2: 1,
         hard_stopped: 0,
         awaiting_resume: 0,
         latched_exhausted_limits_json: "[]",
         legacy_overlap_unresolved: 0,
         legacy_coverage_json: JSON.stringify(EMPTY_USAGE),
         dispatch_bound_disabled: 0,
+        dispatch_bound_disabled_reason: null,
+        dispatch_bound_disabled_at: null,
       };
     }
     const totals = this.raw.prepare(`

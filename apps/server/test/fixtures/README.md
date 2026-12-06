@@ -1,3 +1,15 @@
 # Budget ledger fixtures
 
 `df089a0-budget-ledger.sqlite` was emitted by running the exact `df089a0` `apps/server/src/{server,database,errors}.ts` blobs against the repository's pinned engine/contracts packages, then exercising the real HTTP permit, settlement, and cumulative-usage routes. It preserves the original writer's hashes, cached responses, flat December rates, and already-migrated cumulative baseline bytes.
+
+The original generation made two deliberate fixture-only edits. `req-fixture-unpriced` had only its `price_table_version` column changed to `legacy-private-table` so an unprovable historical price survives upgrade; its stored wire request remains the original December request. Before `req-fixture-long-rate` was authorized, the decision context's first perception text was padded to make the old writer compute an input ceiling of exactly 100,001. The pending and unknown rows, their hashes and cached responses, the long-rate row's 100/500 December rates, and the flattened usage baseline were otherwise written by the real `df089a0` server.
+
+`extend-df089a0-fixture.mjs` loads the exact three old source blobs by their verified object hashes without invoking a Git command. It extends a copy through the real old HTTP routes with mirror-first and settlement-first runs, each combining a 10-input/20-output cumulative mirror with a five-input-token settlement, then replaces the fixture only after the old server closes. Those two posting-order runs contain no manual row edits.
+
+Databases written by `a6c5313` are out of scope. That intermediate schema was never merged or shipped and no real database was written by it. Do not add special-case handling for `a6c5313` upgrade paths. This includes duplicate paid sends across that upgrade, correcting charges already settled by that version, and its in-flight permits; the run-scoped verified-evidence breaker supersedes the last case.
+
+## Dispatch-bound breaker operations
+
+The breaker is stored on one run in `run_budgets`. It is set only when the server can rebuild a frozen paid-dispatch request, confirm its digest, and prove that the submitted input ceiling differs from the rebuilt request. Client-reported settlement usage does not set it, and a disabled run does not disable another run or player.
+
+After the bound implementation has been checked or repaired, an operator can clear that run's breaker with `GameDatabase.clearDispatchBoundBreaker(runId)`. The method returns `false` when the run does not exist; do not clear the flag merely to bypass an unexplained server-recomputed mismatch.
