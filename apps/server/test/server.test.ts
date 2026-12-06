@@ -24,6 +24,7 @@ import {
   advance,
   apply,
   canonicalJson,
+  enqueuePendingDecision,
   issueDecision,
   nextEventChainHash,
   runtimeWithPlanCompleteReset,
@@ -356,6 +357,58 @@ function queueDramatic(
 
 function queueAddressed(app: CogServer, runId: string, actorId = "chr_xiaoqing"): PendingDecision {
   return queueDramatic(app, runId, actorId, "addressed");
+}
+
+function enqueuePowerFlicker(
+  app: CogServer,
+  runId: string,
+  actorId = "chr_xiaoqing",
+): PendingDecision {
+  const base = storedState(app, runId);
+  const seq = base.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: "evt_" + String(seq).padStart(6, "0"),
+    run_id: runId,
+    seq,
+    state_version: base.world.state_version + 1,
+    tick: base.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "env_power_flicker", template_id: "env_power_flicker" },
+    source: "director",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [actorId],
+    log_text: "燈光忽然閃爍。",
+  };
+  const pending: PendingDecision = {
+    actor_id: actorId,
+    reason: "perceived_event",
+    source_event_id: event.event_id,
+    not_before_tick: event.tick,
+  };
+  const withEvent: EngineState = {
+    ...base,
+    world: {
+      ...base.world,
+      state_version: event.state_version,
+      last_event_seq: event.seq,
+    },
+    events: [...base.events, event],
+    eventChainHead: nextEventChainHash(
+      base.eventChainHead,
+      event as unknown as CanonicalJsonValue,
+    ),
+  };
+  const enqueued = withStateHash(enqueuePendingDecision(withEvent, pending));
+  app.gameDatabase.commitState(
+    runId,
+    enqueued,
+    base.events.length,
+    base.memories.length,
+  );
+  return pending;
 }
 
 function seedHistoricalPermits(
@@ -2508,6 +2561,304 @@ describe("Milestone 3 HTTP API", () => {
     expect(normalized(seedImportedSegment.events)).toEqual(normalized(seedUnbroken.events));
     expect(seedLoadedSegment.state.pendingDecisions).toEqual(seedUnbroken.state.pendingDecisions);
     expect(seedImportedSegment.state.pendingDecisions).toEqual(seedUnbroken.state.pendingDecisions);
+
+    // Replacement-chain regression: the old continuation is queued first,
+    // then a real enqueue resets the chain and the replacement action supplies
+    // the only continuation that may survive replay.
+    const replacementRun = await createRun(client, "wld_replacement_chain_queue");
+    const replacementBase = storedState(app, replacementRun.runId);
+    const kitchenPositions: Readonly<Record<string, { readonly x: number; readonly y: number }>> = {
+      chr_xiaoqing: { x: 7, y: 9 },
+      chr_azhe: { x: 9, y: 9 },
+      chr_wenwen: { x: 5, y: 8 },
+    };
+    const replacementKitchen = withStateHash({
+      ...replacementBase,
+      world: {
+        ...replacementBase.world,
+        characters: replacementBase.world.characters.map((character) => ({
+          ...character,
+          status: "active",
+          location_id: "loc_kitchen",
+          position: kitchenPositions[character.character_id] ?? character.position,
+          current_action: null,
+          conversation_id: null,
+        })) as WorldState["characters"],
+      },
+      runtime: { ...replacementBase.runtime, inFlight: {} },
+    });
+    app.gameDatabase.commitState(
+      replacementRun.runId,
+      replacementKitchen,
+      replacementBase.events.length,
+      replacementBase.memories.length,
+    );
+    const replacementStarter = enqueuePowerFlicker(app, replacementRun.runId, actorId);
+    const replacementStarterDecision = await decision(
+      client,
+      replacementRun.runId,
+      replacementRun.epoch,
+      actorId,
+    );
+    expect(replacementStarterDecision.trigger.source_event_id)
+      .toBe(replacementStarter.source_event_id);
+    expect((await submit(
+      client,
+      replacementRun.runId,
+      replacementRun.epoch,
+      replacementStarterDecision,
+      proposal(replacementStarterDecision, "prp_replstarter01", {
+        ...waitOutput(1),
+        intent: "先完成舊鏈的等待",
+      }),
+    )).response.status).toBe(200);
+    await finishCurrentAction(replacementRun.runId, replacementRun.epoch);
+    const obsoleteContinuation = storedState(app, replacementRun.runId).pendingDecisions.find(
+      (pending) => pending.actor_id === actorId && pending.reason === "plan_complete",
+    );
+    expect(obsoleteContinuation).toBeDefined();
+    expect(obsoleteContinuation?.source_event_id).toBe("evt_000003");
+
+    const replacementFlicker = enqueuePowerFlicker(app, replacementRun.runId, actorId);
+    expect(replacementFlicker.source_event_id).toBe("evt_000008");
+    expect(storedState(app, replacementRun.runId).pendingDecisions)
+      .not.toContainEqual(obsoleteContinuation);
+    const replacementDecision = await decision(
+      client,
+      replacementRun.runId,
+      replacementRun.epoch,
+      actorId,
+    );
+    expect(replacementDecision.trigger.source_event_id).toBe(replacementFlicker.source_event_id);
+    expect((await submit(
+      client,
+      replacementRun.runId,
+      replacementRun.epoch,
+      replacementDecision,
+      proposal(replacementDecision, "prp_replacement01", {
+        ...waitOutput(1),
+        intent: "完成替代鏈的等待",
+      }),
+    )).response.status).toBe(200);
+    await finishCurrentAction(replacementRun.runId, replacementRun.epoch);
+    const replacementBoundary = storedState(app, replacementRun.runId);
+    const validContinuation = replacementBoundary.pendingDecisions.find((pending) =>
+      pending.actor_id === actorId && pending.reason === "plan_complete");
+    expect(validContinuation).toBeDefined();
+    expect(replacementBoundary.world.sim_tick).toBe(1_083);
+    expect(validContinuation).toMatchObject({
+      source_event_id: "evt_000011",
+      not_before_tick: 1_083,
+    });
+    expect(replacementBoundary.runtime.planCompleteSourceOwners?.[
+      validContinuation?.source_event_id ?? ""
+    ]).toBe("evt_000008");
+
+    const replacementSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + replacementRun.runId + "/saves",
+      { label: "replacement chain first continuation" },
+      replacementRun.epoch,
+    );
+    expect(replacementSave.response.status).toBe(201);
+    const replacementExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + replacementSave.body.save_id + "/export",
+    );
+    const replacementImport = await client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      replacementExport.body,
+    );
+    expect(replacementImport.response.status).toBe(201);
+    const replacementImportClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + replacementImport.body.run_id + "/claim",
+      {},
+    );
+    expect(replacementImportClaim.response.status).toBe(200);
+    expect(storedState(app, replacementImport.body.run_id).pendingDecisions)
+      .toContainEqual(validContinuation);
+
+    const resolveReplacementContinuation = async (
+      runId: string,
+      epoch: number,
+      proposalId: string,
+    ): Promise<{ readonly events: CommittedEvent[]; readonly state: EngineState }> => {
+      const baseEventCount = storedState(app, runId).events.length;
+      const context = await decision(client, runId, epoch, actorId);
+      expect(context.trigger).toEqual({
+        reason: "plan_complete",
+        source_event_id: validContinuation?.source_event_id,
+      });
+      expect((await submit(
+        client,
+        runId,
+        epoch,
+        context,
+        proposal(context, proposalId, waitOutput(1)),
+      )).response.status).toBe(200);
+      await finishCurrentAction(runId, epoch);
+      const state = storedState(app, runId);
+      return { events: state.events.slice(baseEventCount), state };
+    };
+    const replacementUnbroken = await resolveReplacementContinuation(
+      replacementRun.runId,
+      replacementRun.epoch,
+      "prp_repllive0001",
+    );
+    const replacementLoaded = await client.post(
+      "/v1/saves/" + replacementSave.body.save_id + "/load",
+      {},
+      replacementRun.epoch,
+    );
+    expect(replacementLoaded.response.status).toBe(200);
+    expect(storedState(app, replacementRun.runId).pendingDecisions)
+      .toContainEqual(validContinuation);
+    const replacementLoadedSegment = await resolveReplacementContinuation(
+      replacementRun.runId,
+      replacementRun.epoch,
+      "prp_replload0001",
+    );
+    const replacementImportedSegment = await resolveReplacementContinuation(
+      replacementImport.body.run_id,
+      replacementImportClaim.body.run_lock_epoch,
+      "prp_replimpt0001",
+    );
+    expect(normalized(replacementLoadedSegment.events))
+      .toEqual(normalized(replacementUnbroken.events));
+    expect(normalized(replacementImportedSegment.events))
+      .toEqual(normalized(replacementUnbroken.events));
+    expect(replacementLoadedSegment.state.pendingDecisions)
+      .toEqual(replacementUnbroken.state.pendingDecisions);
+    expect(replacementImportedSegment.state.pendingDecisions)
+      .toEqual(replacementUnbroken.state.pendingDecisions);
+
+    // If two power flickers enqueue before either is leased, live enqueue
+    // coalesces the second. Committing the first must not let import revive it.
+    const coalescedRun = await createRun(client, "wld_unleased_flicker_coalescing");
+    const coalescedFirst = enqueuePowerFlicker(app, coalescedRun.runId, actorId);
+    enqueuePowerFlicker(app, coalescedRun.runId, actorId);
+    expect(storedState(app, coalescedRun.runId).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "perceived_event"))
+      .toEqual([coalescedFirst]);
+    const coalescedLease = await decision(
+      client,
+      coalescedRun.runId,
+      coalescedRun.epoch,
+      actorId,
+    );
+    expect(coalescedLease.trigger.source_event_id).toBe(coalescedFirst.source_event_id);
+    expect((await submit(
+      client,
+      coalescedRun.runId,
+      coalescedRun.epoch,
+      coalescedLease,
+      proposal(coalescedLease, "prp_unleasedflick1", waitOutput(1)),
+    )).response.status).toBe(200);
+    const coalescedBoundary = storedState(app, coalescedRun.runId);
+    expect(coalescedBoundary.pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "perceived_event")).toEqual([]);
+    const coalescedSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + coalescedRun.runId + "/saves",
+      { label: "unleased flickers coalesced" },
+      coalescedRun.epoch,
+    );
+    expect(coalescedSave.response.status).toBe(201);
+    const coalescedExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + coalescedSave.body.save_id + "/export",
+    );
+    const coalescedImport = await client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      coalescedExport.body,
+    );
+    expect(coalescedImport.response.status).toBe(201);
+    const coalescedImportClaim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + coalescedImport.body.run_id + "/claim",
+      {},
+    );
+    expect(coalescedImportClaim.response.status).toBe(200);
+    expect(storedState(app, coalescedImport.body.run_id).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "perceived_event")).toEqual([]);
+    const coalescedUnbroken = await continueSeed(coalescedRun.runId, coalescedRun.epoch);
+    const coalescedLoaded = await client.post(
+      "/v1/saves/" + coalescedSave.body.save_id + "/load",
+      {},
+      coalescedRun.epoch,
+    );
+    expect(coalescedLoaded.response.status).toBe(200);
+    expect(storedState(app, coalescedRun.runId).pendingDecisions.filter((pending) =>
+      pending.actor_id === actorId && pending.reason === "perceived_event")).toEqual([]);
+    const coalescedLoadedSegment = await continueSeed(
+      coalescedRun.runId,
+      coalescedRun.epoch,
+    );
+    const coalescedImportedSegment = await continueSeed(
+      coalescedImport.body.run_id,
+      coalescedImportClaim.body.run_lock_epoch,
+    );
+    expect(normalized(coalescedLoadedSegment.events))
+      .toEqual(normalized(coalescedUnbroken.events));
+    expect(normalized(coalescedImportedSegment.events))
+      .toEqual(normalized(coalescedUnbroken.events));
+    expect(coalescedLoadedSegment.state.pendingDecisions)
+      .toEqual(coalescedUnbroken.state.pendingDecisions);
+    expect(coalescedImportedSegment.state.pendingDecisions)
+      .toEqual(coalescedUnbroken.state.pendingDecisions);
+
+    // If the first flicker is already leased, the later source is genuinely
+    // queued. Losing that lease at either restore boundary must retain both.
+    const openLeaseRun = await createRun(client, "wld_open_flicker_lease");
+    const openLeaseFirst = enqueuePowerFlicker(app, openLeaseRun.runId, actorId);
+    const openLease = await decision(
+      client,
+      openLeaseRun.runId,
+      openLeaseRun.epoch,
+      actorId,
+    );
+    expect(openLease.trigger.source_event_id).toBe(openLeaseFirst.source_event_id);
+    const openLeaseSecond = enqueuePowerFlicker(app, openLeaseRun.runId, actorId);
+    expect(storedState(app, openLeaseRun.runId).pendingDecisions)
+      .toContainEqual(openLeaseSecond);
+    const openLeaseSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + openLeaseRun.runId + "/saves",
+      { label: "open flicker lease" },
+      openLeaseRun.epoch,
+    );
+    expect(openLeaseSave.response.status).toBe(201);
+    const openLeaseExport = await client.json<SaveSnapshot>(
+      "/v1/saves/" + openLeaseSave.body.save_id + "/export",
+    );
+    const openLeaseImport = await client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      openLeaseExport.body,
+    );
+    expect(openLeaseImport.response.status).toBe(201);
+    const openLeaseImportState = storedState(app, openLeaseImport.body.run_id);
+    const dramaticSources = (state: EngineState): Array<string | null> => [
+      ...state.pendingDecisions.filter((pending) =>
+        pending.actor_id === actorId && pending.reason === "perceived_event"),
+      ...Object.values(state.runtime.decisions).map((record) => record.trigger).filter((trigger) =>
+        trigger.actor_id === actorId && trigger.reason === "perceived_event"),
+    ]
+      .map((pending) => pending.source_event_id)
+      .filter((sourceEventId, index, sources) => sources.indexOf(sourceEventId) === index)
+      .sort((left, right) => {
+        const leftSeq = state.events.find((event) => event.event_id === left)?.seq ?? 0;
+        const rightSeq = state.events.find((event) => event.event_id === right)?.seq ?? 0;
+        return leftSeq - rightSeq;
+      });
+    const expectedOpenLeaseSources = [
+      openLeaseFirst.source_event_id,
+      openLeaseSecond.source_event_id,
+    ];
+    expect(dramaticSources(storedState(app, openLeaseRun.runId)))
+      .toEqual(expectedOpenLeaseSources);
+    expect(dramaticSources(openLeaseImportState)).toEqual(expectedOpenLeaseSources);
+    const openLeaseLoaded = await client.post(
+      "/v1/saves/" + openLeaseSave.body.save_id + "/load",
+      {},
+      openLeaseRun.epoch,
+    );
+    expect(openLeaseLoaded.response.status).toBe(200);
+    expect(dramaticSources(storedState(app, openLeaseRun.runId)))
+      .toEqual(expectedOpenLeaseSources);
   });
 
   it("replays and continues an rs_m6.2 save with the old two-action rule and no bucket", async () => {
@@ -2572,6 +2923,9 @@ describe("Milestone 3 HTTP API", () => {
       count: 1,
       deadlineUsed: false,
     });
+    const expectedLegacyChains = structuredClone(restored.runtime.planCompleteChains ?? {});
+    const expectedLegacyActorChain = expectedLegacyChains[actorId];
+    expect(expectedLegacyActorChain).toBeDefined();
     const expectedPending = restored.pendingDecisions.find((pending) =>
       pending.actor_id === actorId && pending.reason === "plan_complete");
     expect(expectedPending).toBeDefined();
@@ -2592,6 +2946,28 @@ describe("Milestone 3 HTTP API", () => {
       "/v1/saves/" + segmentSave.body.save_id + "/export",
     );
     expect(segmentExport.body.versions.ruleset_version).toBe("rs_m6.2");
+    const privateSegmentSave = app.gameDatabase.raw.prepare(
+      "SELECT engine_state_json FROM saves WHERE save_id = ?",
+    ).get(segmentSave.body.save_id) as { engine_state_json: string } | undefined;
+    if (privateSegmentSave === undefined) throw new Error("Missing legacy private save cache.");
+    const corruptedLegacyCache = JSON.parse(privateSegmentSave.engine_state_json) as EngineState;
+    const cachedLegacyActorChain = corruptedLegacyCache.runtime.planCompleteChains?.[actorId];
+    if (cachedLegacyActorChain === undefined) throw new Error("Missing legacy actor chain cache.");
+    app.gameDatabase.raw.prepare(
+      "UPDATE saves SET engine_state_json = ? WHERE save_id = ?",
+    ).run(JSON.stringify({
+      ...corruptedLegacyCache,
+      runtime: {
+        ...corruptedLegacyCache.runtime,
+        planCompleteChains: {
+          ...(corruptedLegacyCache.runtime.planCompleteChains ?? {}),
+          [actorId]: {
+            ...cachedLegacyActorChain,
+            threadResetCauseEventIds: ["evt_corrupted_legacy_cache"],
+          },
+        },
+      },
+    }), segmentSave.body.save_id);
     const portable = await client.post<{ run_id: string }>("/v1/saves/import", segmentExport.body);
     expect(portable.response.status).toBe(201);
     const portableClaim = await client.post<{ run_lock_epoch: number }>(
@@ -2599,6 +2975,10 @@ describe("Milestone 3 HTTP API", () => {
       {},
     );
     expect(portableClaim.response.status).toBe(200);
+    const portableBoundary = storedState(app, portable.body.run_id);
+    expect(portableBoundary.runtime.planCompleteChains).toEqual(expectedLegacyChains);
+    expect(portableBoundary.runtime.planCompleteChains?.[actorId])
+      .toEqual(expectedLegacyActorChain);
 
     const resolveLegacyFinal = async (
       runId: string,
@@ -2647,6 +3027,9 @@ describe("Milestone 3 HTTP API", () => {
     const loadedBoundary = storedState(app, imported.body.run_id);
     expect(loadedBoundary.runtime.rulesetVersion).toBe("rs_m6.2");
     expect(loadedBoundary.runtime.planCompleteBudget).toBeUndefined();
+    expect(loadedBoundary.runtime.planCompleteChains).toEqual(expectedLegacyChains);
+    expect(loadedBoundary.runtime.planCompleteChains?.[actorId])
+      .toEqual(expectedLegacyActorChain);
     expect(loadedBoundary.pendingDecisions.find((pending) =>
       pending.actor_id === actorId && pending.reason === "plan_complete")).toEqual(expectedPending);
     const loadedSegment = await resolveLegacyFinal(

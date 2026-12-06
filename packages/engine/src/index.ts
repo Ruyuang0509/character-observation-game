@@ -103,6 +103,10 @@ export {
 } from "./rulesets.js";
 export { SeededRng } from "./rng.js";
 export {
+  enqueuePendingDecision,
+  type EnqueuePendingDecisionOptions,
+} from "./mutations.js";
+export {
   selectRoutine,
   type ProtectedRoutine,
   type RoutineSelection,

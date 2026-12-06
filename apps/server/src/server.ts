@@ -46,6 +46,7 @@ import {
   createBuiltInSample,
   createEngineState,
   deferBusyPendingDecisions,
+  enqueuePendingDecision,
   entityVersion,
   isDecisionStale,
   isDramaticPendingDecision,
@@ -991,10 +992,15 @@ function rebuiltPendingFromEvents(
   state: EngineState,
   planReplay: PlanCompleteChainReplay,
 ): PendingDecision[] {
-  const queue: PendingDecision[] = [];
+  let queue: PendingDecision[] = [];
   const inferredLeasedSources = new Set<string>();
+  const coalescedCandidates: Array<{
+    readonly blockedBySource: string;
+    readonly pending: PendingDecision;
+  }> = [];
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
+  const eventsById = new Map(events.map((event) => [event.event_id, event]));
   const eventuallyConsumedSources = new Set(events.flatMap((event) =>
     event.type === "action_started" || event.type === "decision_fallback"
       ? event.cause_event_ids
@@ -1006,42 +1012,53 @@ function rebuiltPendingFromEvents(
       left.actor_id.localeCompare(right.actor_id));
   };
   const add = (pending: PendingDecision): void => {
-    const existing = queue.find((entry) =>
+    const actorBusy = busy.get(pending.actor_id);
+    const queuedForReason = queue.find((entry) =>
       entry.actor_id === pending.actor_id &&
       entry.reason === pending.reason &&
-      entry.source_event_id === pending.source_event_id);
-    const actorBusy = busy.get(pending.actor_id);
-    const deferred = actorBusy?.interruptible === false
-      ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actorBusy.endTick) }
-      : pending;
-    if (existing !== undefined &&
-        actorBusy?.interruptible === false &&
-        existing.not_before_tick < actorBusy.endTick) {
-      const index = queue.indexOf(existing);
-      queue[index] = { ...existing, not_before_tick: actorBusy.endTick };
-    } else if (existing === undefined) {
-      const queuedForReason = queue.find((entry) =>
-        entry.actor_id === pending.actor_id &&
-        entry.reason === pending.reason &&
-        (entry.source_event_id === null || !inferredLeasedSources.has(entry.source_event_id)));
-      if (queuedForReason === undefined) {
-        queue.push(deferred);
-      } else {
-        const queuedSource = queuedForReason.source_event_id;
-        const firstWasLeased = actorBusy?.interruptible !== false &&
-          queuedSource !== null &&
-          eventuallyConsumedSources.has(queuedSource);
-        if (firstWasLeased) {
-          inferredLeasedSources.add(queuedSource);
-          queue.push(deferred);
-        } else if (actorBusy?.interruptible === false &&
-            queuedForReason.not_before_tick < actorBusy.endTick) {
-          const index = queue.indexOf(queuedForReason);
-          queue[index] = { ...queuedForReason, not_before_tick: actorBusy.endTick };
-        }
-      }
+      entry.source_event_id !== pending.source_event_id &&
+      (entry.source_event_id === null || !inferredLeasedSources.has(entry.source_event_id)));
+    const queuedSource = queuedForReason?.source_event_id;
+    const queuedEvent = queuedSource === null || queuedSource === undefined
+      ? undefined
+      : eventsById.get(queuedSource);
+    const pendingEvent = pending.source_event_id === null
+      ? undefined
+      : eventsById.get(pending.source_event_id);
+    // Portable history has no lease-open event. A later commit therefore does
+    // not prove that the first of two identical flickers was leased when the
+    // second arrived: live enqueue coalesces them if both were still queued.
+    // If the blocker survives to the save boundary, the post-pass below treats
+    // it as a lost open lease and restores the coalesced candidate instead.
+    const coalescedPowerFlickers = pending.reason === "perceived_event" &&
+      queuedEvent?.type === "environment_event" &&
+      queuedEvent.payload["kind"] === "env_power_flicker" &&
+      pendingEvent?.type === "environment_event" &&
+      pendingEvent.payload["kind"] === "env_power_flicker";
+    const firstWasLeased = actorBusy?.interruptible !== false &&
+      queuedSource !== null &&
+      queuedSource !== undefined &&
+      eventuallyConsumedSources.has(queuedSource) &&
+      !coalescedPowerFlickers;
+    if (firstWasLeased) {
+      inferredLeasedSources.add(queuedSource);
     }
-    sortQueue();
+    queue = enqueuePendingDecision(
+      { ...state, pendingDecisions: queue },
+      pending,
+      {
+        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
+        retainedLeasedSources: inferredLeasedSources,
+      },
+    ).pendingDecisions;
+    if (queuedSource !== null &&
+        queuedSource !== undefined &&
+        !queue.some((candidate) =>
+          candidate.actor_id === pending.actor_id &&
+          candidate.reason === pending.reason &&
+          candidate.source_event_id === pending.source_event_id)) {
+      coalescedCandidates.push({ blockedBySource: queuedSource, pending });
+    }
   };
   const consume = (event: CommittedEvent): void => {
     if (event.actor_id === null || event.decision_id === null) return;
@@ -1173,7 +1190,22 @@ function rebuiltPendingFromEvents(
       }
     }
   });
-  return normalizedDramaticPending(state, queue);
+  for (const candidate of coalescedCandidates) {
+    const blocker = queue.find((pending) =>
+      pending.source_event_id === candidate.blockedBySource);
+    if (blocker === undefined) continue;
+    inferredLeasedSources.add(candidate.blockedBySource);
+    const actorBusy = busy.get(candidate.pending.actor_id);
+    queue = enqueuePendingDecision(
+      { ...state, pendingDecisions: queue },
+      candidate.pending,
+      {
+        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
+        retainedLeasedSources: inferredLeasedSources,
+      },
+    ).pendingDecisions;
+  }
+  return normalizedDramaticPending(state, queue, inferredLeasedSources);
 }
 
 interface PortableRestoreRules {
@@ -1275,7 +1307,14 @@ function stateFromSnapshot(
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
       ];
   const previouslyLeasedSources = new Set(privateState === undefined
-    ? []
+    ? pendingCandidates.flatMap((candidate, index) =>
+        candidate.source_event_id !== null &&
+          pendingCandidates.some((later, laterIndex) =>
+            laterIndex > index &&
+            later.actor_id === candidate.actor_id &&
+            later.reason === candidate.reason)
+          ? [candidate.source_event_id]
+          : [])
     : Object.values(privateState.runtime.decisions).flatMap((decision) =>
         decision.trigger.source_event_id === null ? [] : [decision.trigger.source_event_id]));
   return deferBusyPendingDecisions({

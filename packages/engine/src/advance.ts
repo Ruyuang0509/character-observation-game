@@ -8,7 +8,12 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
-import { actionCompletedText, movementTimingText } from "./activity-text.js";
+import {
+  actionCompletedText,
+  movementTimingText,
+  participantNames,
+  sharedMealCompanionIds,
+} from "./activity-text.js";
 import { isDramaticPendingDecision } from "./decision-reasons.js";
 import {
   ACTION_COMPLETED_PAYLOAD_VERSION,
@@ -769,8 +774,20 @@ function routineLogText(
           character.status === "active" &&
           character.location_id === actor.location_id)
         .sort((left, right) => left.character_id.localeCompare(right.character_id))[0];
-  const activity = profileName(draft, actorId) + "開始" + selected.activityLabel +
-    "，目標是" + selected.targetLabel + "。";
+  const sharedMealCompanions = selected.output.action_type === "interact_with" &&
+      selected.output.affordance_id === "aff_share_table"
+    ? sharedMealCompanionIds(draft, actorId, selected.output)
+    : null;
+  const activity = sharedMealCompanions === null
+    ? profileName(draft, actorId) + "開始" + selected.activityLabel +
+      "，目標是" + selected.targetLabel + "。"
+    : (sharedMealCompanions.length === 0
+        ? profileName(draft, actorId)
+        : participantNames(draft, actorId, sharedMealCompanions)) +
+      "開始" +
+      (selected.path.length <= 1 ? "" : "前往") +
+      (sharedMealCompanions.length === 0 ? "吃東西" : "一起吃東西") +
+      "，目標是" + selected.targetLabel + "。";
   return nodTarget === undefined
     ? activity
     : activity + "途中向" + profileName(draft, nodTarget.character_id) + "點了點頭。";
