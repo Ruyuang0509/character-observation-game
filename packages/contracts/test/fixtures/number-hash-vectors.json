@@ -1,0 +1,70 @@
+{
+  "usd_to_nanos": [
+    { "literal": "0", "nanos": "0" },
+    { "literal": "0.0000000004", "nanos": "0" },
+    { "literal": "0.0000000005", "nanos": "1" },
+    { "literal": "0.0000000014", "nanos": "1" },
+    { "literal": "0.0000000015", "nanos": "2" },
+    { "literal": "0.4000000004", "nanos": "400000000" },
+    { "literal": "0.4000000005", "nanos": "400000001" },
+    { "literal": "1000000", "nanos": "1000000000000000" }
+  ],
+  "canonical_numbers": [
+    { "literal": "1.0", "value": 1.0, "canonical": "1" },
+    { "literal": "1e-7", "value": 1e-7, "canonical": "1e-7" },
+    { "literal": "1e-6", "value": 1e-6, "canonical": "0.000001" },
+    { "literal": "1e20", "value": 1e20, "canonical": "100000000000000000000" },
+    { "literal": "1e21", "value": 1e21, "canonical": "1e+21" },
+    { "literal": "-0.0", "value": -0.0, "canonical": "0" }
+  ],
+  "canonical_documents": [
+    {
+      "value": { "a": 1, "tiny": 1e-7, "😀": "astral", "": "bmp" },
+      "canonical": "{\"a\":1,\"tiny\":1e-7,\"😀\":\"astral\",\"\":\"bmp\"}",
+      "sha256": "sha256:e30c113cb7a029093f1f6baaad3247d6067b90dd983e1f9700ba686345d9eb10"
+    },
+    {
+      "value": { "𐀀": 1, "😀": 2, "": 3 },
+      "canonical": "{\"𐀀\":1,\"😀\":2,\"\":3}",
+      "sha256": "sha256:da7371e814a506d3033e86aeaf595ce34a6170d04d4e0348206b1534812dfb72"
+    }
+  ],
+  "price_table": {
+    "input_nanos_per_token": 500000,
+    "output_nanos_per_token": 500000,
+    "cache_read_nanos_per_token": 500000,
+    "cache_write_nanos_per_token": 500000
+  },
+  "integer_boundaries": {
+    "max_safe": "9007199254740991",
+    "first_unsafe": "9007199254740992",
+    "safe_factor": "9007199254",
+    "overflowing_rate": "1000001"
+  },
+  "arithmetic": [
+    {
+      "name": "permit-upper-bound",
+      "input_tokens": 100,
+      "output_tokens": 100,
+      "cache_read_input_tokens": 0,
+      "cache_write_input_tokens": 0,
+      "expected_nanos": "100000000"
+    },
+    {
+      "name": "settled-release",
+      "input_tokens": 40,
+      "output_tokens": 20,
+      "cache_read_input_tokens": 10,
+      "cache_write_input_tokens": 0,
+      "expected_nanos": "35000000"
+    },
+    {
+      "name": "settled-overrun",
+      "input_tokens": 100,
+      "output_tokens": 100,
+      "cache_read_input_tokens": 10,
+      "cache_write_input_tokens": 0,
+      "expected_nanos": "105000000"
+    }
+  ]
+}

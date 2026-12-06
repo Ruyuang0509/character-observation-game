@@ -1,0 +1,52 @@
+{
+  "schema_version": "cog.v1",
+  "status": "dispatch_claimed",
+  "dispatch_authorized": false,
+  "request_id": "req_permit_0001",
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "reserved_calls": 1,
+  "reserved_usd": 0.1,
+  "reserved_tokens": 200,
+  "authorization": {
+    "dispatch": {
+      "cause_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "semantic_attempt": 1,
+      "transport_order": 1,
+      "body_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "model": "claude-test",
+    "price_table_version": "price.1",
+    "request_variant": "initial",
+    "retry_of_request_id": null,
+    "input_tokens_upper_bound": 100,
+    "max_output_tokens": 100
+  },
+  "remaining_calls": 4,
+  "remaining_usd": 0.4,
+  "budget": {
+    "limits": {
+      "calls": 5,
+      "usd": 0.5,
+      "tokens": 1000
+    },
+    "used": {
+      "calls": 1,
+      "settled_usd": 0,
+      "reserved_usd": 0.1,
+      "settled_tokens": 0,
+      "reserved_tokens": 200
+    },
+    "available": {
+      "calls": 4,
+      "usd": 0.4,
+      "tokens": 800
+    },
+    "thresholds": {
+      "warning_limits": [],
+      "exhausted_limits": [],
+      "hard_stopped": false,
+      "awaiting_resume": false,
+      "waiting_for_settlement": false
+    }
+  }
+}

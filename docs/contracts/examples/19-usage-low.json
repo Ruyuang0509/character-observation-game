@@ -1,0 +1,9 @@
+{
+  "request": {
+    "schema_version": "cog.v1",
+    "calls": 4,
+    "input_tokens": 90,
+    "output_tokens": 40
+  },
+  "status": 204
+}

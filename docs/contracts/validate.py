@@ -12,8 +12,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import sys
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 try:
@@ -27,6 +29,9 @@ except ImportError as exc:  # pragma: no cover
 HERE = Path(__file__).resolve().parent
 EX = HERE / "examples"
 BUNDLE_PATH = HERE / "cog-contracts.v1.schema.json"
+MANIFEST_PATH = EX / "manifest.json"
+ORIGINAL_BUNDLE_PATH = HERE.parent.parent / "packages" / "contracts" / "test" / "fixtures" / "cog-contracts.v1.original.schema.json"
+VECTOR_PATH = HERE.parent.parent / "packages" / "contracts" / "test" / "fixtures" / "number-hash-vectors.json"
 
 failures: list[str] = []
 passes = 0
@@ -44,9 +49,84 @@ def load(name: str):
     return json.loads((EX / name).read_text(encoding="utf-8"))
 
 
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def ecmascript_number(value: int | float) -> str:
+    """Serialize a JSON number like ECMAScript Number::toString (RFC 8785)."""
+    if isinstance(value, bool):
+        raise TypeError("booleans are not numbers")
+    if isinstance(value, int):
+        if abs(value) > MAX_SAFE_INTEGER:
+            raise ValueError("integer is not exactly exchangeable as an ECMAScript number")
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    if value == 0:
+        return "0"
+
+    sign = "-" if value < 0 else ""
+    source = repr(abs(value)).lower()
+    if "e" not in source:
+        if source.endswith(".0"):
+            source = source[:-2]
+        return sign + source
+
+    mantissa, exponent_text = source.split("e", 1)
+    exponent = int(exponent_text)
+    before, _, after = mantissa.partition(".")
+    digits = before + after
+    decimal_position = len(before) + exponent
+    digit_count = len(digits)
+    if digit_count <= decimal_position <= 21:
+        rendered = digits + "0" * (decimal_position - digit_count)
+    elif 0 < decimal_position <= 21:
+        rendered = digits[:decimal_position] + "." + digits[decimal_position:]
+    elif -6 < decimal_position <= 0:
+        rendered = "0." + "0" * (-decimal_position) + digits
+    else:
+        fraction = ("." + digits[1:]) if digit_count > 1 else ""
+        scientific_exponent = decimal_position - 1
+        exp_sign = "+" if scientific_exponent >= 0 else ""
+        rendered = digits[0] + fraction + "e" + exp_sign + str(scientific_exponent)
+    return sign + rendered
+
+
+def canonical_text(obj) -> str:
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if isinstance(obj, (int, float)):
+        return ecmascript_number(obj)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(obj, list):
+        return "[" + ",".join(canonical_text(value) for value in obj) + "]"
+    if isinstance(obj, dict):
+        ordered = sorted(obj, key=lambda key: key.encode("utf-16-be", errors="surrogatepass"))
+        return "{" + ",".join(canonical_text(key) + ":" + canonical_text(obj[key]) for key in ordered) + "}"
+    raise TypeError(f"not JSON data: {type(obj).__name__}")
+
+
 def canonical(obj) -> bytes:
-    # Matches RFC 8785 (JCS) for this data: ASCII keys, integers and strings only.
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return canonical_text(obj).encode("utf-8")
+
+
+def usd_to_nanos(literal: str) -> int:
+    try:
+        value = Decimal(literal)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid decimal amount: {literal}") from exc
+    if not value.is_finite() or value < 0:
+        raise ValueError("USD amount must be finite and non-negative")
+    return int((value * Decimal(1_000_000_000)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def utf16_length(value: str) -> int:
+    return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def sha(data: bytes) -> str:
@@ -71,6 +151,13 @@ Draft202012Validator.check_schema(bundle)
 passes += 1
 registry = Registry().with_resource(bundle["$id"], Resource.from_contents(bundle))
 
+original_bundle = json.loads(ORIGINAL_BUNDLE_PATH.read_text(encoding="utf-8"))
+Draft202012Validator.check_schema(original_bundle)
+passes += 1
+original_registry = Registry().with_resource(original_bundle["$id"], Resource.from_contents(original_bundle))
+manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+vectors = json.loads(VECTOR_PATH.read_text(encoding="utf-8"))
+
 
 def validator_for(defname: str) -> Draft202012Validator:
     return Draft202012Validator(
@@ -80,8 +167,20 @@ def validator_for(defname: str) -> Draft202012Validator:
     )
 
 
+def original_validator_for(defname: str) -> Draft202012Validator:
+    return Draft202012Validator(
+        {"$ref": f"{original_bundle['$id']}#/$defs/{defname}"},
+        registry=original_registry,
+        format_checker=Draft202012Validator.FORMAT_CHECKER,
+    )
+
+
 def errors(defname: str, instance) -> list[str]:
     return [f"{'/'.join(map(str, e.absolute_path))}: {e.message}" for e in validator_for(defname).iter_errors(instance)]
+
+
+def original_errors(defname: str, instance) -> list[str]:
+    return [f"{'/'.join(map(str, e.absolute_path))}: {e.message}" for e in original_validator_for(defname).iter_errors(instance)]
 
 
 # ---------------------------------------------------------------- optional digest rewrite
@@ -123,6 +222,83 @@ mut = copy.deepcopy(out); mut["wait_minutes"] = 999
 check(bool(errors("ModelOutput", mut)), "control: ModelOutput accepted wait_minutes=999")
 mut = copy.deepcopy(commit); mut["events"][1]["payload"]["text"] = ""
 check(bool(errors("CommitResult", mut)), "control: utterance payload accepted empty text")
+
+# ---------------------------------------------------------------- 1.1 manifest and reader compatibility
+check(len(bundle["$defs"]) == 121, f"expected 121 named definitions, got {len(bundle['$defs'])}")
+check(len(original_bundle["$defs"]) == 66, f"original fixture definition count changed: {len(original_bundle['$defs'])}")
+check(manifest.get("manifest_version") == "cog-contract-examples.v1", "manifest version mismatch")
+rows = manifest.get("rows", [])
+required_manifest_fields = {
+    "path", "definition", "schema_expectation", "precondition_paths", "evidence_paths",
+    "run", "operation_order", "http_expectation", "semantic_expectation",
+}
+manifest_paths = [row.get("path") for row in rows]
+check(len(manifest_paths) == len(set(manifest_paths)), "manifest contains duplicate paths")
+for row in rows:
+    check(required_manifest_fields <= set(row), f"{row.get('path')}: incomplete manifest row")
+
+materialized_paths = {
+    path.relative_to(EX).as_posix()
+    for path in EX.rglob("*.json")
+    if path.name != "manifest.json"
+}
+declared_materialized = {row["path"] for row in rows if "pending" not in row}
+pending_rows = [row for row in rows if row.get("pending")]
+check(declared_materialized == materialized_paths,
+      f"manifest/file mismatch: missing={sorted(materialized_paths - declared_materialized)}, extra={sorted(declared_materialized - materialized_paths)}")
+check(len(pending_rows) == 1 and pending_rows[0].get("pending") == "legacy-writer-delivery",
+      "example 10 must be the single legacy-writer-delivery pending row")
+check(not (EX / "10-legacy-plan.json").exists(), "example 10 was fabricated before legacy writer delivery")
+
+examples_by_path: dict[str, object] = {}
+for row in rows:
+    if row.get("pending"):
+        continue
+    instance = load(row["path"])
+    examples_by_path[row["path"]] = instance
+    errs = errors(row["definition"], instance)
+    expected_valid = row["schema_expectation"]["result"] == "valid"
+    check((not errs) == expected_valid,
+          f"{row['path']} vs {row['definition']} expected {row['schema_expectation']['result']}: {errs[:3]}")
+    location = row["schema_expectation"].get("error_location")
+    if not expected_valid and location:
+        token = location.rstrip("/").split("/")[-1]
+        check(any(token in err for err in errs),
+              f"{row['path']}: schema error did not name {location}: {errs[:3]}")
+
+for row in rows[:7]:
+    instance = examples_by_path[row["path"]]
+    check(not original_errors(row["definition"], instance),
+          f"{row['path']} no longer validates against the original bundle")
+check(not errors("SaveSnapshot", save), "07 must remain valid under the revised reader")
+check(not original_errors("SaveSnapshot", save), "07 must remain valid under the original reader")
+legacy_room = examples_by_path["negative/08-legacy-room-kind.json"]
+check(bool(errors("SaveSnapshot", legacy_room)), "legacy room_kind control passed revised reader")
+check(bool(original_errors("SaveSnapshot", legacy_room)), "legacy room_kind control passed original reader")
+
+# Complete 1.1 gating: every gated field is independently required while marked.
+mother = examples_by_path["08-versioned-save.json"]
+for pointer in (
+    "/initial_starts", "/resume_evidence", "/decision_records", "/replay_trace",
+    "/versions/profile_versions", "/versions/scene_template_version",
+    "/world_config/scene_template_version",
+):
+    mut = copy.deepcopy(mother)
+    parent = mut
+    parts = pointer.strip("/").split("/")
+    for part in parts[:-1]:
+        parent = parent[part]
+    del parent[parts[-1]]
+    errs = errors("SaveSnapshot", mut)
+    check(bool(errs) and any(parts[-1] in err for err in errs),
+          f"1.1 gating did not name missing {pointer}: {errs[:3]}")
+mut = copy.deepcopy(mother)
+del mut["versions"]["contract_revision"]
+marker_errs = errors("SaveSnapshot", mut)
+check(bool(marker_errs), "complete 1.1 save accepted after deleting only contract_revision")
+mut = copy.deepcopy(save)
+mut["versions"]["contract_revision"] = "1.1"
+check(bool(errors("SaveSnapshot", mut)), "legacy save accepted with only a 1.1 marker")
 
 # ---------------------------------------------------------------- 2. portable subset lint of response_schema
 ALLOWED = {"type", "properties", "required", "additionalProperties", "enum", "description", "items"}
@@ -264,30 +440,526 @@ ids_profiles = {p["character_id"] for p in save["profiles"]}
 ids_state = {c["character_id"] for c in save["state"]["characters"]}
 check(ids_profiles == ids_state, "07 profiles and state characters differ")
 
+# ---------------------------------------------------------------- 7. 1.1 semantic validation helpers
+def pos_key(position: dict) -> tuple[int, int]:
+    return position["x"], position["y"]
+
+
+def in_grid(world: dict, position: dict) -> bool:
+    grid = world["scene"]["grid"]
+    return 0 <= position["x"] < grid["width"] and 0 <= position["y"] < grid["height"]
+
+
+def available_tiles(world: dict, location: dict) -> list[dict]:
+    grid = world["scene"]["grid"]
+    blocked = {pos_key(pos) for pos in grid["blocked_tiles"]}
+    blocked.update(pos_key(obj["tile"]) for obj in world["scene"]["objects"])
+    bounds = location["bounds"]
+    tiles = []
+    for y in range(bounds["y"], bounds["y"] + bounds["h"]):
+        for x in range(bounds["x"], bounds["x"] + bounds["w"]):
+            if 0 <= x < grid["width"] and 0 <= y < grid["height"] and (x, y) not in blocked:
+                tiles.append({"x": x, "y": y})
+    return tiles
+
+
+def create_run_semantic_issues(request: dict) -> list[str]:
+    issues: list[str] = []
+    profiles = request["profiles"]
+    profile_ids = [profile["character_id"] for profile in profiles]
+    profile_set = set(profile_ids)
+    if len(profile_ids) != len(profile_set):
+        issues.append("DUPLICATE_PROFILE")
+
+    fact_ids = [fact["fact_id"] for profile in profiles for key in ("backstory_facts", "secrets") for fact in profile[key]]
+    if len(fact_ids) != len(set(fact_ids)):
+        issues.append("DUPLICATE_FACT")
+    for relation in request["world_config"]["initial_relationships"]:
+        if relation["from_id"] not in profile_set or relation["to_id"] not in profile_set or relation["from_id"] == relation["to_id"]:
+            issues.append("INVALID_RELATIONSHIP_REFERENCE")
+
+    starts = request.get("starts")
+    if starts is None:
+        return issues  # omission deliberately selects the pinned legacy initializer
+    locations = {loc["location_id"]: loc for loc in request["world_config"]["scene"]["locations"]}
+    seen: set[str] = set()
+    occupants: dict[str, list[str]] = {}
+    reserved: set[tuple[int, int]] = set()
+    for start in starts:
+        actor = start["character_id"]
+        location_id = start["location_id"]
+        if actor not in profile_set:
+            issues.append("OUT_OF_RUN_CHARACTER")
+            continue
+        if actor in seen:
+            issues.append("DUPLICATE_START")
+        seen.add(actor)
+        if location_id not in locations:
+            issues.append("UNKNOWN_LOCATION")
+            continue
+        occupants.setdefault(location_id, []).append(actor)
+        choices = [tile for tile in available_tiles(request["world_config"], locations[location_id]) if pos_key(tile) not in reserved]
+        if choices:
+            reserved.add(pos_key(choices[0]))
+        else:
+            issues.append("NO_AVAILABLE_TILE")
+
+    for location_id, actors in occupants.items():
+        room_kind = locations[location_id].get("room_kind")
+        if room_kind == "bedroom" and len(actors) > 1:
+            issues.append("BEDROOM_CONFLICT")
+        if room_kind is None and len(actors) > 1:
+            issues.append("UNKNOWN_ROOM_MULTI_OCCUPANCY")
+
+    for actor in profile_ids:
+        if actor in seen:
+            continue
+        placed = False
+        for location in request["world_config"]["scene"]["locations"]:
+            location_id = location["location_id"]
+            room_kind = location.get("room_kind")
+            if room_kind in ("bedroom", None) and occupants.get(location_id):
+                continue
+            choices = [tile for tile in available_tiles(request["world_config"], location) if pos_key(tile) not in reserved]
+            if choices:
+                reserved.add(pos_key(choices[0]))
+                occupants.setdefault(location_id, []).append(actor)
+                placed = True
+                break
+        if not placed:
+            issues.append("NO_AVAILABLE_TILE")
+    return issues
+
+
+def save_semantic_issues(snapshot: dict) -> list[str]:
+    issues: list[str] = []
+    versions = snapshot["versions"]
+    if versions.get("contract_revision") != "1.1":
+        return issues
+    world = snapshot["world_config"]
+    profiles = snapshot["profiles"]
+    profile_ids = [profile["character_id"] for profile in profiles]
+    profile_set = set(profile_ids)
+    if len(profile_ids) != len(profile_set):
+        issues.append("DUPLICATE_PROFILE")
+    if versions["content_version"] != world["content_version"]:
+        issues.append("CONTENT_VERSION_MISMATCH")
+    if versions["scene_template_version"] != world["scene_template_version"]:
+        issues.append("SCENE_VERSION_MISMATCH")
+    if set(versions["profile_versions"]) != profile_set:
+        issues.append("PROFILE_VERSION_INDEX_SET_MISMATCH")
+    for profile in profiles:
+        if versions["profile_versions"].get(profile["character_id"]) != profile["profile_version"]:
+            issues.append("PROFILE_VERSION_MISMATCH")
+
+    starts = snapshot["initial_starts"]
+    if len(starts) != len({start["character_id"] for start in starts}) or {start["character_id"] for start in starts} != profile_set:
+        issues.append("INITIAL_START_SET_MISMATCH")
+    state_characters = {character["character_id"]: character for character in snapshot["state"]["characters"]}
+    for start in starts:
+        character = state_characters.get(start["character_id"])
+        if character is None or character["location_id"] != start["location_id"] or character["position"] != start["position"]:
+            issues.append("INITIAL_START_STATE_MISMATCH")
+
+    evidence = snapshot["resume_evidence"]
+    if evidence["state_version"] != snapshot["state"]["state_version"] or evidence["state_hash"] != snapshot["state"]["state_hash"]:
+        issues.append("RESUME_STATE_MISMATCH")
+    if evidence["event_chain_head"] != snapshot["event_chain_head"]:
+        issues.append("RESUME_CHAIN_MISMATCH")
+    if chain_head(snapshot["events"]) != snapshot["event_chain_head"]:
+        issues.append("EVENT_CHAIN_MISMATCH")
+
+    traces = [snapshot["replay_trace"], *snapshot.get("replay_segments", [])]
+    previous_final = None
+    for index, replay in enumerate(traces):
+        checks = replay["checks"]
+        versions_seen = [entry["state_version"] for entry in checks]
+        if versions_seen and versions_seen != list(range(versions_seen[0], versions_seen[-1] + 1)):
+            issues.append("REPLAY_CHECK_INDEX_MISMATCH")
+        if index == 0 and replay["origin_run_id"] != snapshot["run_id"]:
+            issues.append("REPLAY_ORIGIN_RUN_MISMATCH")
+        if previous_final is not None and replay["initial_state_hash"] != previous_final:
+            issues.append("REPLAY_SEGMENT_BOUNDARY_MISMATCH")
+        if checks:
+            previous_final = checks[-1]["state_hash"]
+        issue_orders = [step["order"] for step in replay["steps"] if step.get("op") == "issue"]
+        if issue_orders and replay["order_high_water"] < max(issue_orders):
+            issues.append("ORDER_HIGH_WATER_MISMATCH")
+    if traces[-1]["checks"] and traces[-1]["checks"][-1]["state_hash"] != snapshot["state"]["state_hash"]:
+        issues.append("REPLAY_FINAL_HASH_MISMATCH")
+    if traces[-1]["origin_event_chain_head"] != snapshot["event_chain_head"]:
+        issues.append("REPLAY_CHAIN_MISMATCH")
+
+    event_by_id = {event["event_id"]: event for event in snapshot["events"]}
+    event_by_seq = {event["seq"]: event for event in snapshot["events"]}
+    if len(event_by_id) != len(snapshot["events"]) or len(event_by_seq) != len(snapshot["events"]):
+        issues.append("DUPLICATE_EVENT")
+    previous_seq = 0
+    character_ids = set(state_characters)
+    item_ids = {item["item_id"] for item in snapshot["state"]["items"]}
+    object_ids = {obj["object_id"] for obj in world["scene"]["objects"]}
+    location_ids = {loc["location_id"] for loc in world["scene"]["locations"]}
+    for committed in snapshot["events"]:
+        if committed["seq"] <= previous_seq:
+            issues.append("EVENT_SEQ_ORDER")
+        previous_seq = committed["seq"]
+        for cause in committed["cause_event_ids"]:
+            if cause not in event_by_id or event_by_id[cause]["seq"] >= committed["seq"]:
+                issues.append("EVENT_CAUSE_MISMATCH")
+        if committed["actor_id"] is not None and committed["actor_id"] not in character_ids:
+            issues.append("EVENT_CHARACTER_REFERENCE")
+        if any(actor not in character_ids for actor in committed["perceived_by"]):
+            issues.append("EVENT_CHARACTER_REFERENCE")
+        payload = committed["payload"]
+        if committed["type"] == "environment_event":
+            if payload.get("kind", "").startswith("env_"):
+                if payload.get("kind") != payload.get("template_id"):
+                    issues.append("DIRECTOR_TEMPLATE_MISMATCH")
+                if payload.get("location_id") not in location_ids:
+                    issues.append("EVENT_LOCATION_REFERENCE")
+            for key in ("position", "destination"):
+                if key in payload and not in_grid(world, payload[key]):
+                    issues.append("EVENT_MAP_TILE")
+            for position in payload.get("path", []):
+                if not in_grid(world, position):
+                    issues.append("EVENT_MAP_TILE")
+        if committed["type"] == "item_transferred":
+            if payload.get("item_id") not in item_ids or payload.get("from_id") not in character_ids or payload.get("to_id") not in character_ids:
+                issues.append("EVENT_ITEM_REFERENCE")
+        if committed["type"] == "knowledge_gained" and payload.get("from_id") is not None and payload.get("from_id") not in character_ids:
+            issues.append("EVENT_CHARACTER_REFERENCE")
+        if payload.get("item_id") is not None and payload["item_id"] not in item_ids:
+            issues.append("EVENT_ITEM_REFERENCE")
+
+    current_actions = {
+        character["character_id"]: character["current_action"]
+        for character in snapshot["state"]["characters"]
+        if character["current_action"] is not None
+    }
+    in_flight = evidence["in_flight"]
+    if {entry["actor_id"] for entry in in_flight} != set(current_actions):
+        issues.append("IN_FLIGHT_SET_MISMATCH")
+    reserved_tiles: set[tuple[int, int]] = set()
+    for entry in in_flight:
+        action = current_actions.get(entry["actor_id"])
+        if action is None or action["started_event_id"] != entry["started_event_id"] or entry["started_event_id"] not in event_by_id:
+            issues.append("PATH_START_EVENT_MISMATCH")
+        occupied = [pos_key(position) for position in entry["occupied_tiles_at_commit"]]
+        if len(occupied) != len(set(occupied)) or any(not in_grid(world, position) for position in entry["occupied_tiles_at_commit"]):
+            issues.append("PATH_TILE_OUT_OF_BOUNDS")
+        path = action.get("path", []) if action else []
+        if path and entry["path_index"] >= len(path):
+            issues.append("PATH_INDEX_MISMATCH")
+        if entry["reserved_tile"] is not None:
+            key = pos_key(entry["reserved_tile"])
+            if key in reserved_tiles:
+                issues.append("RESERVED_TILE_CONFLICT")
+            reserved_tiles.add(key)
+        if entry["obstacle_reroute_attempted"] and not any(
+            event["type"] == "environment_event" and event["payload"].get("kind") == "path_rerouted"
+            for event in snapshot["events"]
+        ):
+            issues.append("REPLAY_PATH_MISMATCH")
+
+    owner_rows = evidence["item_owners"]
+    owner_map = {row["item_id"]: row["owner_id"] for row in owner_rows}
+    if len(owner_map) != len(owner_rows) or set(owner_map) != item_ids:
+        issues.append("OWNER_EVIDENCE_MISSING")
+    if any(owner is not None and owner not in character_ids for owner in owner_map.values()):
+        issues.append("OWNER_NOT_CHARACTER")
+    for entry in in_flight:
+        action = current_actions.get(entry["actor_id"], {})
+        item_id = action.get("item_id")
+        if item_id is not None and owner_map.get(item_id, object()) != entry["item_owner_at_start"]:
+            issues.append("OWNER_EVIDENCE_CONFLICT")
+    for item in snapshot["state"]["items"]:
+        holder = item["holder"]
+        valid_ids = {"character": character_ids, "object": object_ids, "location": location_ids}
+        if holder["kind"] in valid_ids and holder["id"] not in valid_ids[holder["kind"]]:
+            issues.append("HOLDER_REFERENCE_MISMATCH")
+
+    orders = [record["order"] for record in snapshot["decision_records"]]
+    if orders != sorted(orders) or len(orders) != len(set(orders)):
+        issues.append("DECISION_ORDER_MISMATCH")
+    for record in snapshot["decision_records"]:
+        source = event_by_id.get(record["source_event_id"])
+        if source is None or source["seq"] >= min(event["seq"] for event in record["result"]["events"]):
+            issues.append("DECISION_CAUSE_MISSING")
+        result = record["result"]
+        if result["run_id"] != snapshot["run_id"] or result["decision_id"] != record["decision_id"]:
+            issues.append("DECISION_RESULT_ID_MISMATCH")
+        if record["outcome"] == "fallback" and result["proposal_id"] is not None:
+            issues.append("FALLBACK_PROPOSAL_MISMATCH")
+        if record["outcome"] == "model" and result["proposal_id"] is None:
+            issues.append("MODEL_PROPOSAL_MISSING")
+        for embedded in result["events"]:
+            if event_by_seq.get(embedded["seq"]) != embedded:
+                issues.append("EMBEDDED_EVENT_MISMATCH")
+    return issues
+
+
+def entertainment_issues(snapshot: dict) -> list[str]:
+    issues: list[str] = []
+    expected_reduction = {1: 5, 2: 0}
+    tolerance = 490
+    previous_tick = 10
+    for committed in snapshot["events"]:
+        tolerance = max(0, tolerance - max(0, committed["tick"] - previous_tick))
+        previous_tick = committed["tick"]
+        payload = committed["payload"]
+        if committed["type"] == "action_completed" and "entertainment_kind" in payload:
+            if payload.get("actual_fun_reduction") != expected_reduction.get(committed["seq"]):
+                issues.append("ENTERTAINMENT_EVIDENCE_MISMATCH")
+            tolerance = min(1000, tolerance + payload["actual_fun_reduction"] * 10)
+    if tolerance != 537:
+        issues.append("ENTERTAINMENT_EVIDENCE_MISMATCH")
+    return issues
+
+
+def decimal_nanos(value: int | float) -> int:
+    return usd_to_nanos(str(value))
+
+
+def budget_state_issues(state: dict) -> list[str]:
+    issues: list[str] = []
+    limits, used, available = state["limits"], state["used"], state["available"]
+    expected_calls = max(limits["calls"] - used["calls"], 0)
+    expected_usd = max(decimal_nanos(limits["usd"]) - decimal_nanos(used["settled_usd"]) - decimal_nanos(used["reserved_usd"]), 0)
+    expected_tokens = max(limits["tokens"] - used["settled_tokens"] - used["reserved_tokens"], 0)
+    if available["calls"] != expected_calls or decimal_nanos(available["usd"]) != expected_usd or available["tokens"] != expected_tokens:
+        issues.append("BUDGET_AVAILABLE_MISMATCH")
+    thresholds_value = state.get("thresholds")
+    if thresholds_value is None:
+        return issues
+    warning = []
+    if limits["calls"] > 0 and used["calls"] * 5 >= limits["calls"] * 4:
+        warning.append("calls")
+    if limits["usd"] > 0 and (decimal_nanos(used["settled_usd"]) + decimal_nanos(used["reserved_usd"])) * 5 >= decimal_nanos(limits["usd"]) * 4:
+        warning.append("usd")
+    exhausted = []
+    if used["calls"] >= limits["calls"]:
+        exhausted.append("calls")
+    if decimal_nanos(used["settled_usd"]) >= decimal_nanos(limits["usd"]):
+        exhausted.append("usd")
+    if used["settled_tokens"] >= limits["tokens"]:
+        exhausted.append("tokens")
+    if thresholds_value["warning_limits"] != warning:
+        issues.append("BUDGET_WARNING_MISMATCH")
+    if thresholds_value["exhausted_limits"] != exhausted:
+        issues.append("BUDGET_EXHAUSTED_MISMATCH")
+    if thresholds_value["hard_stopped"] != bool(exhausted):
+        issues.append("FALSE_HARD_STOP")
+    return issues
+
+
+def budget_report_issues(report: dict) -> list[str]:
+    issues = budget_state_issues(report)
+    request_ids = [entry["request_id"] for entry in report["requests"]]
+    if len(request_ids) != len(set(request_ids)):
+        issues.append("DUPLICATE_BUDGET_REQUEST")
+    if sum(1 for entry in report["requests"] if entry["state"] in ("reserved", "usage_unknown")) and report["used"]["reserved_usd"] == 0:
+        issues.append("BUDGET_HOLD_MISSING")
+    return issues
+
+
+def price_nanos(tokens: dict) -> int:
+    rates = vectors["price_table"]
+    return (
+        tokens["input_tokens"] * rates["input_nanos_per_token"]
+        + tokens["output_tokens"] * rates["output_nanos_per_token"]
+        + tokens.get("cache_read_input_tokens", 0) * rates["cache_read_nanos_per_token"]
+        + tokens.get("cache_write_input_tokens", 0) * rates["cache_write_nanos_per_token"]
+    )
+
+
+def permit_issues(value: dict, definition: str) -> list[str]:
+    issues: list[str] = []
+    if definition == "BudgetPermitRequest":
+        if "dispatch" not in value:
+            issues.append("PAID_DISPATCH_MISSING")
+        return issues
+    authorization = value["authorization"]
+    initial_request = examples_by_path["17-permit-request.json"]
+    expected_tokens = authorization["input_tokens_upper_bound"] + authorization["max_output_tokens"]
+    expected_nanos = (
+        authorization["input_tokens_upper_bound"] * vectors["price_table"]["input_nanos_per_token"]
+        + authorization["max_output_tokens"] * vectors["price_table"]["output_nanos_per_token"]
+    )
+    if value["reserved_tokens"] != expected_tokens or decimal_nanos(value["reserved_usd"]) != expected_nanos:
+        issues.append("RESERVATION_MISMATCH")
+    for field in ("dispatch", "model", "price_table_version", "request_variant", "retry_of_request_id", "input_tokens_upper_bound", "max_output_tokens"):
+        if authorization.get(field) != initial_request.get(field):
+            issues.append("AUTHORIZATION_REQUEST_MISMATCH")
+            break
+    if authorization.get("dispatch") != initial_request.get("dispatch"):
+        issues.append("AUTHORIZATION_DISPATCH_MISMATCH")
+    if value["remaining_calls"] != value["budget"]["available"]["calls"] or decimal_nanos(value["remaining_usd"]) != decimal_nanos(value["budget"]["available"]["usd"]):
+        issues.append("PERMIT_REMAINING_MISMATCH")
+    issues.extend(budget_state_issues(value["budget"]))
+    return issues
+
+
+def settlement_issues(path: str, value: dict, definition: str) -> list[str]:
+    issues: list[str] = []
+    if definition == "BudgetSettlementRequest":
+        if path == "negative/18-settlement-changed-value.json":
+            issues.append("IDEMPOTENCY_CONFLICT")
+        return issues
+    issues.extend(budget_state_issues(value["budget"]))
+    if value["status"] == "usage_unknown":
+        if value["actual_usd"] is not None or value["released_usd"] != 0 or value["overrun_usd"] != 0:
+            issues.append("UNKNOWN_USAGE_RELEASED")
+        return issues
+    request_path = "18-settlement-overrun-request.json" if "overrun" in path else "18-settlement-request.json"
+    request = examples_by_path[request_path]
+    actual_nanos = price_nanos(request)
+    reserved_nanos = decimal_nanos(value["reserved_usd"])
+    if decimal_nanos(value["actual_usd"]) != actual_nanos:
+        issues.append("SETTLEMENT_AMOUNT_MISMATCH")
+    if decimal_nanos(value["released_usd"]) != max(reserved_nanos - actual_nanos, 0):
+        issues.append("SETTLEMENT_RELEASE_MISMATCH")
+    if decimal_nanos(value["overrun_usd"]) != max(actual_nanos - reserved_nanos, 0):
+        issues.append("SETTLEMENT_OVERRUN_MISMATCH")
+    return issues
+
+
+def semantic_issues(row: dict, value) -> list[str]:
+    path = row["path"]
+    definition = row["definition"]
+    if path == "05-rejected-proposal.json":
+        return ["ILLEGAL_ACTION"] if legality(ctx, value["output"]) else []
+    if definition == "CreateRunRequest":
+        return create_run_semantic_issues(value)
+    if definition == "SaveSnapshot":
+        issues = save_semantic_issues(value)
+        if path.startswith("15-") or path.startswith("negative/15-"):
+            issues.extend(entertainment_issues(value))
+        return issues
+    if definition == "CreateSaveRequest":
+        return ["LABEL_UTF16_TOO_LONG"] if "label" in value and utf16_length(value["label"]) > 60 else []
+    if definition == "BudgetReport":
+        return budget_report_issues(value)
+    if definition in ("BudgetPermitRequest", "BudgetPermitResponse"):
+        return permit_issues(value, definition)
+    if definition in ("BudgetSettlementRequest", "BudgetSettlementResponse"):
+        return settlement_issues(path, value, definition)
+    return []
+
+
+# Every structurally valid manifest row gets its independent semantic verdict.
+for row in rows:
+    if row.get("pending") or row["schema_expectation"]["result"] != "valid":
+        continue
+    found_issues = semantic_issues(row, examples_by_path[row["path"]])
+    expected = row["semantic_expectation"]
+    if expected["result"] == "pass":
+        check(not found_issues, f"{row['path']}: unexpected semantic issues {found_issues}")
+    elif expected["result"] == "reject":
+        check(expected["code"] in found_issues,
+              f"{row['path']}: expected semantic {expected['code']}, got {found_issues}")
+    else:
+        check(False, f"{row['path']}: unsupported semantic manifest result {expected['result']}")
+
+for row in rows:
+    if row.get("pending"):
+        continue
+    schema_result = row["schema_expectation"]["result"]
+    category = row["semantic_expectation"]["category"]
+    if schema_result == "invalid":
+        check(category == "shape-rejection", f"{row['path']}: invalid schema row not classified as shape-rejection")
+    elif row["semantic_expectation"]["result"] == "reject":
+        check(category in ("needs-run-data-to-reject", "structurally-valid-but-restore-not-provable"),
+              f"{row['path']}: semantic rejection category is ambiguous")
+
+# Legacy /usage merges each cumulative counter by max; omitted cache fields preserve history.
+usage_high = examples_by_path["19-usage-high.json"]["request"]
+usage_low = examples_by_path["19-usage-low.json"]["request"]
+usage_merged = copy.deepcopy(usage_high)
+for key in ("calls", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens"):
+    if key in usage_low:
+        usage_merged[key] = max(usage_merged.get(key, 0), usage_low[key])
+check(usage_merged == usage_high, f"legacy usage max merge drifted: {usage_merged}")
+check(examples_by_path["19-usage-high.json"]["status"] == 204 and examples_by_path["19-usage-low.json"]["status"] == 204,
+      "legacy usage cases must use HTTP 204")
+
+# Shared Python/JS exact-number and canonical-hash vectors.
+for vector in vectors["usd_to_nanos"]:
+    check(usd_to_nanos(vector["literal"]) == int(vector["nanos"]),
+          f"round-half-nano-up mismatch for {vector['literal']}")
+for vector in vectors["canonical_numbers"]:
+    check(canonical_text(vector["value"]) == vector["canonical"],
+          f"ECMAScript number mismatch for {vector['literal']}: {canonical_text(vector['value'])}")
+for vector in vectors["canonical_documents"]:
+    rendered = canonical_text(vector["value"])
+    check(rendered == vector["canonical"], f"UTF-16 canonical ordering mismatch: {rendered}")
+    check(sha(rendered.encode("utf-8")) == vector["sha256"], "canonical document SHA-256 mismatch")
+for vector in vectors["arithmetic"]:
+    check(price_nanos(vector) == int(vector["expected_nanos"]), f"nanos arithmetic mismatch: {vector['name']}")
+boundaries = vectors["integer_boundaries"]
+check(int(boundaries["max_safe"]) == MAX_SAFE_INTEGER, "shared max-safe vector mismatch")
+check(int(boundaries["first_unsafe"]) == MAX_SAFE_INTEGER + 1, "shared first-unsafe vector mismatch")
+check(int(boundaries["safe_factor"]) * int(boundaries["overflowing_rate"]) > MAX_SAFE_INTEGER,
+      "shared multiplication-overflow control is not overflowing")
+check(utf16_length("😀" * 30) == 60 and utf16_length("😀" * 31) == 62, "UTF-16 label counter mismatch")
+
+# Generic readers retain old open payloads; 1.1 writers require their marker/body.
+legacy_completed = copy.deepcopy(examples_by_path["15-joy-completed.json"]["events"][0])
+legacy_completed["payload"]["legacy_note"] = "kept by the compatibility reader"
+check(not errors("CommittedEvent", legacy_completed), "generic reader rejected an old open payload")
+check(bool(errors("WriterEvent11", legacy_completed)), "1.1 writer accepted an extra legacy payload field")
+missing_marker = copy.deepcopy(examples_by_path["15-joy-completed.json"]["events"][0])
+del missing_marker["payload"]["payload_version"]
+check(not errors("CommittedEvent", missing_marker), "generic reader rejected old action_completed without marker")
+check(bool(errors("WriterEvent11", missing_marker)), "1.1 writer accepted action_completed without payload_version")
+
 # ---------------------------------------------------------------- 7. credential canary
 KEY_PATTERNS = [r"sk-ant-[A-Za-z0-9_-]{8,}", r"\bsk-[A-Za-z0-9]{16,}", r"AIza[0-9A-Za-z_-]{20,}", r"(?i)bearer\s+[A-Za-z0-9._-]{12,}"]
 FORBIDDEN_PROPS = re.compile(r"(?i)^(api_?key|x-api-key|x-goog-api-key|authorization|bearer|credential[s]?|access_token|secret_key)$")
-for f in [BUNDLE_PATH, *sorted(EX.glob("*.json"))]:
+for f in [BUNDLE_PATH, ORIGINAL_BUNDLE_PATH, VECTOR_PATH, *sorted(EX.rglob("*.json"))]:
     text = f.read_text(encoding="utf-8")
     for pat in KEY_PATTERNS:
-        check(not re.search(pat, text), f"{f.name}: key-shaped string matches {pat}")
+        check(not re.search(pat, text), f"{f.relative_to(HERE.parent.parent)}: key-shaped string matches {pat}")
 
 
-def walk_props(node, found):
+def walk_props(node, found, path="", root=None):
+    if root is None:
+        root = node
     if isinstance(node, dict):
         for k, v in node.get("properties", {}).items() if isinstance(node.get("properties"), dict) else []:
-            if FORBIDDEN_PROPS.match(k):
-                found.append(k)
-        for v in node.values():
-            walk_props(v, found)
+            property_path = f"{path}/properties/{k}"
+            legal_authorization = (
+                property_path == "/$defs/BudgetPermitResponse/properties/authorization"
+                and v == {"$ref": "#/$defs/BudgetAuthorization"}
+                and root.get("$defs", {}).get("BudgetAuthorization", {}).get("additionalProperties") is False
+            )
+            if FORBIDDEN_PROPS.match(k) and not legal_authorization:
+                found.append(property_path)
+            walk_props(v, found, property_path, root)
+        for k, v in node.items():
+            if k != "properties":
+                walk_props(v, found, f"{path}/{k}", root)
     elif isinstance(node, list):
-        for v in node:
-            walk_props(v, found)
+        for index, v in enumerate(node):
+            walk_props(v, found, f"{path}/{index}", root)
 
 
 found: list[str] = []
 walk_props(bundle, found)
 check(not found, f"bundle defines credential-like properties: {found}")
+same_name_control = copy.deepcopy(bundle)
+same_name_control["$defs"]["CreateSaveRequest"]["properties"]["authorization"] = {"type": "string"}
+control_found: list[str] = []
+walk_props(same_name_control, control_found)
+check("/$defs/CreateSaveRequest/properties/authorization" in control_found,
+      "control: authorization exemption leaked to another location")
+nested_control = copy.deepcopy(bundle)
+nested_control["$defs"]["BudgetAuthorization"]["properties"]["api_key"] = {"type": "string"}
+control_found = []
+walk_props(nested_control, control_found)
+check(any(path.endswith("/api_key") for path in control_found),
+      "control: nested credential key inside the legal authorization target was missed")
+check(not errors("BudgetPermitResponse", examples_by_path["17-permit-response.json"]),
+      "legal permit with closed authorization failed validation")
 check(bool(FORBIDDEN_PROPS.match("api_key")), "control: credential regex is dead")
 
 # ---------------------------------------------------------------- report

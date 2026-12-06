@@ -1,0 +1,490 @@
+{
+  "schema_version": "cog.v1",
+  "save_id": "sav_01jf3m2x8y9z0a",
+  "run_id": "run_01jf3m0a1b2c3d",
+  "created_at": "2026-12-06T10:00:00Z",
+  "label": "決策紀錄",
+  "versions": {
+    "engine_version": "0.2.0",
+    "ruleset_version": "rs_m6.1",
+    "content_version": "story.2",
+    "prompt_template_version": "pt_char_action.1",
+    "log_template_version": "lt_zh_tw.1",
+    "contract_revision": "1.1",
+    "scene_template_version": "apt4.0",
+    "profile_versions": {
+      "chr_alice": 1,
+      "chr_bob": 2
+    }
+  },
+  "seed": "5f2c9a7e13b40d68",
+  "world_config": {
+    "schema_version": "cog.v1",
+    "world_id": "wld_contract_lab",
+    "content_version": "story.2",
+    "scene_template_version": "apt4.0",
+    "title": "契約測試屋",
+    "setting_summary": "供 cog.v1 1.1 契約測試使用。",
+    "world_rules": [],
+    "scene": {
+      "scene_id": "scn_contract_lab",
+      "grid": {
+        "width": 8,
+        "height": 6,
+        "blocked_tiles": []
+      },
+      "locations": [
+        {
+          "location_id": "loc_bed_a",
+          "name": "甲的房間",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_shared"
+          ],
+          "room_kind": "bedroom"
+        },
+        {
+          "location_id": "loc_shared",
+          "name": "客廳",
+          "bounds": {
+            "x": 3,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_bed_a"
+          ],
+          "room_kind": "shared"
+        }
+      ],
+      "objects": [
+        {
+          "object_id": "obj_table",
+          "name": "桌子",
+          "location_id": "loc_shared",
+          "tile": {
+            "x": 5,
+            "y": 1
+          },
+          "affordances": []
+        }
+      ]
+    },
+    "items": [
+      {
+        "item_id": "itm_pudding",
+        "name": "布丁",
+        "tags": [
+          "food"
+        ],
+        "consumable": true,
+        "consume_effects": {
+          "hunger": -10,
+          "fun": -5
+        }
+      }
+    ],
+    "time": {
+      "start_tick": 10,
+      "ticks_per_tile": 1
+    },
+    "opening_situation": "兩人在屋裡。",
+    "initial_relationships": [],
+    "event_deck": []
+  },
+  "profiles": [
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_alice",
+      "profile_version": 1,
+      "name": "愛麗絲",
+      "summary": "愛麗絲的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "alice",
+      "locked": true
+    },
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_bob",
+      "profile_version": 2,
+      "name": "柏勃",
+      "summary": "柏勃的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "bob",
+      "locked": true
+    }
+  ],
+  "state": {
+    "schema_version": "cog.v1",
+    "run_id": "run_01jf3m0a1b2c3d",
+    "state_version": 3,
+    "sim_tick": 13,
+    "last_event_seq": 3,
+    "rng_state": "0123456789abcdef0123456789abcdef",
+    "characters": [
+      {
+        "character_id": "chr_alice",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_bed_a",
+        "position": {
+          "x": 1,
+          "y": 1
+        },
+        "current_action": null,
+        "needs": {
+          "hunger": 20,
+          "energy": 20,
+          "social": 20,
+          "fun": 20
+        },
+        "mood": {
+          "valence": 0,
+          "arousal": 20,
+        "label": "calm"
+        },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      },
+      {
+        "character_id": "chr_bob",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_shared",
+        "position": {
+          "x": 3,
+          "y": 1
+        },
+        "current_action": null,
+        "needs": {
+          "hunger": 20,
+          "energy": 20,
+          "social": 20,
+          "fun": 20
+        },
+        "mood": {
+          "valence": 0,
+          "arousal": 20,
+        "label": "calm"
+        },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      }
+    ],
+    "relationships": [],
+    "objects": [
+      {
+        "object_id": "obj_table",
+        "entity_version": 1,
+        "occupied_by": [],
+        "flags": {}
+      }
+    ],
+    "items": [
+      {
+        "item_id": "itm_pudding",
+        "entity_version": 1,
+        "holder": {
+          "kind": "object",
+          "id": "obj_table"
+        }
+      }
+    ],
+    "conversations": [],
+    "threads": [],
+    "knowledge": [],
+    "environment": {
+      "weather": "clear",
+      "flags": {},
+      "next_director_tick": 100
+    },
+    "state_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "memories": [],
+  "events": [
+    {
+      "event_id": "evt_000001",
+      "run_id": "run_01jf3m0a1b2c3d",
+      "seq": 1,
+      "state_version": 1,
+      "tick": 11,
+      "type": "environment_event",
+      "actor_id": null,
+      "payload": {
+        "kind": "env_knock",
+        "template_id": "env_knock",
+        "location_id": "loc_shared",
+        "phase": "noticed"
+      },
+      "source": "director",
+      "decision_id": null,
+      "proposal_id": null,
+      "cause_event_ids": [],
+      "perceived_by": [
+        "chr_alice",
+        "chr_bob"
+      ],
+      "log_text": "事件 1"
+    },
+    {
+      "event_id": "evt_000002",
+      "run_id": "run_01jf3m0a1b2c3d",
+      "seq": 2,
+      "state_version": 2,
+      "tick": 12,
+      "type": "action_started",
+      "actor_id": "chr_alice",
+      "payload": {
+        "action_type": "wait",
+        "target_id": "self",
+        "wait_minutes": 1,
+        "end_tick": 13,
+        "path": [],
+        "reserved_object_ids": []
+      },
+      "source": "model",
+      "decision_id": "dec_01jf3kb2a9c8e8",
+      "proposal_id": "prp_01jf3kb5x1y2z4",
+      "cause_event_ids": [
+        "evt_000001"
+      ],
+      "perceived_by": [
+        "chr_alice"
+      ],
+      "log_text": "事件 2"
+    },
+    {
+      "event_id": "evt_000003",
+      "run_id": "run_01jf3m0a1b2c3d",
+      "seq": 3,
+      "state_version": 3,
+      "tick": 13,
+      "type": "decision_fallback",
+      "actor_id": "chr_bob",
+      "payload": {
+        "reason": "routine_protected",
+        "trigger_reason": "addressed",
+        "trigger_not_before_tick": 11
+      },
+      "source": "fallback",
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "proposal_id": null,
+      "cause_event_ids": [
+        "evt_000001"
+      ],
+      "perceived_by": [
+        "chr_bob"
+      ],
+      "log_text": "事件 3"
+    }
+  ],
+  "event_chain_head": "sha256:16f4ab69ff8a6387cb7c0e2f749d2adc585374f733fbd25c0ac0ddb784f1886f",
+  "initial_starts": [
+    {
+      "character_id": "chr_alice",
+      "location_id": "loc_bed_a",
+      "position": {
+        "x": 1,
+        "y": 1
+      }
+    },
+    {
+      "character_id": "chr_bob",
+      "location_id": "loc_shared",
+      "position": {
+        "x": 3,
+        "y": 1
+      }
+    }
+  ],
+  "resume_evidence": {
+    "state_version": 3,
+    "state_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "event_chain_head": "sha256:16f4ab69ff8a6387cb7c0e2f749d2adc585374f733fbd25c0ac0ddb784f1886f",
+    "pending_decisions": [],
+    "awaiting_reply": [],
+    "in_flight": [],
+    "item_owners": [
+      {
+        "item_id": "itm_pudding",
+        "owner_id": "chr_alice"
+      }
+    ],
+    "fact_texts": {}
+  },
+  "decision_records": [
+    {
+      "decision_id": "dec_01jf3kb2a9c8d7",
+      "actor_id": "chr_bob",
+      "reason": "addressed",
+      "source_event_id": "evt_999999",
+      "issued_tick": 11,
+      "order": 1,
+      "outcome": "fallback",
+      "abandon_reason": "timeout",
+      "attempts_used": 1,
+      "dispatch_kind": "paid",
+      "dispatch_ids": [
+        "req_paid_0001"
+      ],
+      "result": {
+        "schema_version": "cog.v1",
+        "status": "committed",
+        "replayed": false,
+        "run_id": "run_01jf3m0a1b2c3d",
+        "decision_id": "dec_01jf3kb2a9c8d7",
+        "proposal_id": null,
+        "state_version": 3,
+        "sim_tick": 13,
+        "events": [
+          {
+            "event_id": "evt_000003",
+            "run_id": "run_01jf3m0a1b2c3d",
+            "seq": 3,
+            "state_version": 3,
+            "tick": 13,
+            "type": "decision_fallback",
+            "actor_id": "chr_bob",
+            "payload": {
+              "reason": "routine_protected",
+              "trigger_reason": "addressed",
+              "trigger_not_before_tick": 11
+            },
+            "source": "fallback",
+            "decision_id": "dec_01jf3kb2a9c8d7",
+            "proposal_id": null,
+            "cause_event_ids": [
+              "evt_000001"
+            ],
+            "perceived_by": [
+              "chr_bob"
+            ],
+            "log_text": "事件 3"
+          }
+        ],
+        "changed": {
+          "characters": [],
+          "relationships": [],
+          "objects": [],
+          "items": [],
+          "threads": []
+        },
+        "memories_written": [],
+        "pending_decisions": [],
+        "state_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    },
+    {
+      "decision_id": "dec_01jf3kb2a9c8e8",
+      "actor_id": "chr_alice",
+      "reason": "addressed",
+      "source_event_id": "evt_000001",
+      "issued_tick": 11,
+      "order": 2,
+      "outcome": "model",
+      "dispatch_kind": "mock",
+      "dispatch_ids": [],
+      "result": {
+        "schema_version": "cog.v1",
+        "status": "committed",
+        "replayed": false,
+        "run_id": "run_01jf3m0a1b2c3d",
+        "decision_id": "dec_01jf3kb2a9c8e8",
+        "proposal_id": "prp_01jf3kb5x1y2z4",
+        "state_version": 2,
+        "sim_tick": 12,
+        "events": [
+          {
+            "event_id": "evt_000002",
+            "run_id": "run_01jf3m0a1b2c3d",
+            "seq": 2,
+            "state_version": 2,
+            "tick": 12,
+            "type": "action_started",
+            "actor_id": "chr_alice",
+            "payload": {
+              "action_type": "wait",
+              "target_id": "self",
+              "wait_minutes": 1,
+              "end_tick": 13,
+              "path": [],
+              "reserved_object_ids": []
+            },
+            "source": "model",
+            "decision_id": "dec_01jf3kb2a9c8e8",
+            "proposal_id": "prp_01jf3kb5x1y2z4",
+            "cause_event_ids": [
+              "evt_000001"
+            ],
+            "perceived_by": [
+              "chr_alice"
+            ],
+            "log_text": "事件 2"
+          }
+        ],
+        "changed": {
+          "characters": [],
+          "relationships": [],
+          "objects": [],
+          "items": [],
+          "threads": []
+        },
+        "memories_written": [],
+        "pending_decisions": [],
+        "state_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    }
+  ],
+  "replay_trace": {
+    "origin_run_id": "run_01jf3m0a1b2c3d",
+    "initial_state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "origin_event_chain_head": "sha256:16f4ab69ff8a6387cb7c0e2f749d2adc585374f733fbd25c0ac0ddb784f1886f",
+    "order_high_water": 0,
+    "steps": [
+      {
+        "op": "advance",
+        "ticks": 3
+      }
+    ],
+    "checks": [
+      {
+        "state_version": 0,
+        "state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "state_version": 1,
+        "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      {
+        "state_version": 2,
+        "state_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      {
+        "state_version": 3,
+        "state_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ]
+  }
+}
