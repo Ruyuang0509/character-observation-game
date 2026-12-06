@@ -1,18 +1,22 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   ActionProposal,
   CommittedEvent,
   CommitResult,
+  CreateRunRequest,
+  CreateRunResponse,
   DecisionContext,
   ErrorCode,
   ErrorResponse,
   ModelOutput,
   PendingDecision,
+  ResolvedStart,
   SaveSnapshot,
   WorldConfig,
 } from "@cog/contracts";
@@ -24,6 +28,7 @@ import {
   advance,
   apply,
   canonicalJson,
+  createBuiltInSample,
   enqueuePendingDecision,
   issueDecision,
   nextEventChainHash,
@@ -221,6 +226,70 @@ function storedState(app: CogServer, runId: string): EngineState {
     .get(runId) as { state_json: string } | undefined;
   if (row === undefined) throw new Error("Missing stored run.");
   return JSON.parse(row.state_json) as EngineState;
+}
+
+function startExampleBody(): Record<string, unknown> {
+  const profiles = structuredClone(BUILT_IN_PROFILES.slice(0, 2));
+  const first = profiles[0];
+  const second = profiles[1];
+  if (first === undefined || second === undefined) throw new Error("Expected two profiles.");
+  first.character_id = "chr_a";
+  first.name = "A";
+  first.backstory_facts = [];
+  first.secrets = [];
+  second.character_id = "chr_b";
+  second.name = "B";
+  second.backstory_facts = [];
+  second.secrets = [];
+  const world = structuredClone(BUILT_IN_WORLD_CONFIG);
+  world.world_id = "wld_start_example";
+  world.content_version = "custom.1";
+  world.scene_template_version = "scene.2";
+  world.scene = {
+    scene_id: "scn_start_example",
+    grid: { width: 6, height: 4, blocked_tiles: [] },
+    locations: [
+      {
+        location_id: "loc_bedroom",
+        name: "Bedroom",
+        bounds: { x: 1, y: 1, w: 1, h: 1 },
+        connects_to: ["loc_shared"],
+        room_kind: "bedroom",
+      },
+      {
+        location_id: "loc_shared",
+        name: "Shared",
+        bounds: { x: 3, y: 1, w: 2, h: 1 },
+        connects_to: ["loc_bedroom"],
+        room_kind: "shared",
+      },
+    ],
+    objects: [],
+  };
+  world.items = [];
+  world.initial_relationships = [];
+  world.event_deck = [];
+  return {
+    world_config: world,
+    profiles,
+    seed: "1111222233334444",
+  };
+}
+
+function characterStarts(response: CreateRunResponse): ResolvedStart[] {
+  return response.state.characters.map((character) => ({
+    character_id: character.character_id,
+    location_id: character.location_id,
+    position: character.position,
+  }));
+}
+
+function runCount(app: CogServer): number {
+  return (app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs").get() as { count: number }).count;
+}
+
+async function jsonFixture<T>(relativePath: string): Promise<T> {
+  return JSON.parse(await readFile(resolve(relativePath), "utf8")) as T;
 }
 
 const TRUNCATION_REPAIR =
@@ -536,6 +605,745 @@ function downgradeBudgetSchemaTo6465577(app: CogServer): void {
 }
 
 describe("Milestone 3 HTTP API", () => {
+  it("allocates specified and partial starts in profile order and persists scheduler/version metadata", async () => {
+    const { app, client } = await startServer();
+    const partial = startExampleBody();
+    partial["starts"] = [{ character_id: "chr_b", location_id: "loc_bedroom" }];
+    partial["scheduler_mode"] = "mock";
+    const first = await client.post<CreateRunResponse>("/v1/runs", partial);
+    expect(first.response.status).toBe(201);
+    const expectedPartial = [
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 3, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+    ];
+    expect(characterStarts(first.body)).toEqual(expectedPartial);
+    expect(app.gameDatabase.initialStarts(first.body.run_id)).toEqual(expectedPartial);
+    expect(app.gameDatabase.runVersions(first.body.run_id)).toEqual({
+      engine_version: "0.1.0",
+      ruleset_version: "rs_m6.3",
+      content_version: "custom.1",
+      scene_template_version: "scene.2",
+      profile_versions: { chr_a: 2, chr_b: 1 },
+      prompt_template_version: "pt_char_action.1",
+      log_template_version: "lt_zh_tw.1",
+    });
+    const summary = await client.json<{ scheduler_mode?: string }>("/v1/runs/" + first.body.run_id);
+    expect(summary.body.scheduler_mode).toBe("mock");
+
+    const shared = startExampleBody();
+    shared["starts"] = [
+      { character_id: "chr_b", location_id: "loc_shared" },
+      { character_id: "chr_a", location_id: "loc_shared" },
+    ];
+    const second = await client.post<CreateRunResponse>("/v1/runs", shared);
+    expect(second.response.status).toBe(201);
+    expect(characterStarts(second.body)).toEqual([
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 3, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_shared", position: { x: 4, y: 1 } },
+    ]);
+  });
+
+  it("defaults an omitted scheduler mode to paid before and after restart", async () => {
+    const first = await startServer();
+    const created = await first.client.post<{ run_id: string }>("/v1/runs", createBody("wld_scheduler_default"));
+    expect(created.response.status).toBe(201);
+    const beforeRestart = await first.client.json<{ scheduler_mode: string }>(
+      "/v1/runs/" + created.body.run_id,
+    );
+    expect(beforeRestart.body.scheduler_mode).toBe("paid");
+    expect(first.app.gameDatabase.raw.prepare(
+      "SELECT scheduler_mode FROM runs WHERE run_id = ?",
+    ).get(created.body.run_id)).toEqual({ scheduler_mode: "paid" });
+
+    const cookie = first.client.sessionCookie();
+    if (cookie === undefined) throw new Error("Expected the owning session cookie.");
+    await first.app.close();
+    const reopened = await startServer({}, first.databasePath);
+    reopened.client.useSessionCookie(cookie);
+    const afterRestart = await reopened.client.json<{ scheduler_mode: string }>(
+      "/v1/runs/" + created.body.run_id,
+    );
+    expect(afterRestart.response.status).toBe(200);
+    expect(afterRestart.body.scheduler_mode).toBe("paid");
+  });
+
+  it("rejects paid permits for mock runs without creating a ledger row", async () => {
+    const { app, client } = await startServer({ leaseSeconds: 3_600 });
+    const body = createBody("wld_mock_permit");
+    body["scheduler_mode"] = "mock";
+    const created = await client.post<{ run_id: string }>("/v1/runs", body);
+    expect(created.response.status).toBe(201);
+    const claimed = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    const context = await decision(
+      client,
+      created.body.run_id,
+      claimed.body.run_lock_epoch,
+      "chr_xiaoqing",
+    );
+    const permit = await client.put<ErrorResponse>(
+      "/v1/runs/" + created.body.run_id + "/budget/requests/req-mock-no-paid",
+      {
+        schema_version: "cog.v1",
+        decision_id: context.decision_id,
+        model: "claude-haiku-5-5",
+        price_table_version: "anthropic-2026-12-05",
+        input_tokens_upper_bound: 1,
+        max_output_tokens: 1,
+      },
+      claimed.body.run_lock_epoch,
+    );
+    expectError(permit, "IDEMPOTENCY_CONFLICT", 409);
+    expect((app.gameDatabase.raw.prepare(
+      "SELECT COUNT(*) AS count FROM budget_requests WHERE run_id = ?",
+    ).get(created.body.run_id) as { count: number }).count).toBe(0);
+  });
+
+  it("keeps the legacy initializer bit-for-bit when starts is omitted", async () => {
+    const { app, client } = await startServer();
+    const body = startExampleBody();
+    const world = body["world_config"] as WorldConfig;
+    const firstRoom = world.scene.locations[0];
+    if (firstRoom === undefined) throw new Error("Expected first room.");
+    firstRoom.bounds = { x: 1, y: 1, w: 2, h: 1 };
+
+    const first = await client.post<CreateRunResponse>("/v1/runs", body);
+    const second = await client.post<CreateRunResponse>("/v1/runs", body);
+    expect(first.response.status).toBe(201);
+    expect(second.response.status).toBe(201);
+    const expected = [
+      { character_id: "chr_a", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_bedroom", position: { x: 2, y: 1 } },
+    ];
+    expect(characterStarts(first.body)).toEqual(expected);
+    expect(characterStarts(second.body)).toEqual(expected);
+    expect(first.body.state.state_hash).toBe(second.body.state.state_hash);
+    expect(app.gameDatabase.initialStarts(first.body.run_id)).toEqual(expected);
+  });
+
+  it("rejects every start-allocation failure with its input-row pointer and no run write", async () => {
+    const { app, client } = await startServer();
+    const attempts: Array<{
+      readonly pointer: string;
+      readonly change: (body: Record<string, unknown>) => void;
+    }> = [
+      {
+        pointer: "/starts/0",
+        change: (body) => { body["starts"] = [{ character_id: "chr_a", location_id: "loc_missing" }]; },
+      },
+      {
+        pointer: "/starts/0",
+        change: (body) => { body["starts"] = [{ character_id: "chr_missing", location_id: "loc_shared" }]; },
+      },
+      {
+        pointer: "/starts/1",
+        change: (body) => {
+          body["starts"] = [
+            { character_id: "chr_a", location_id: "loc_bedroom" },
+            { character_id: "chr_a", location_id: "loc_shared" },
+          ];
+        },
+      },
+      {
+        pointer: "/starts/1",
+        change: (body) => {
+          body["starts"] = [
+            { character_id: "chr_a", location_id: "loc_bedroom" },
+            { character_id: "chr_b", location_id: "loc_bedroom" },
+          ];
+        },
+      },
+      {
+        pointer: "/profiles/1",
+        change: (body) => {
+          const world = body["world_config"] as WorldConfig;
+          world.scene.locations = [{
+            location_id: "loc_only",
+            name: "Only room",
+            bounds: { x: 1, y: 1, w: 1, h: 1 },
+            connects_to: [],
+          }];
+          body["starts"] = [{ character_id: "chr_a", location_id: "loc_only" }];
+        },
+      },
+    ];
+
+    for (const attempt of attempts) {
+      const body = startExampleBody();
+      attempt.change(body);
+      const before = runCount(app);
+      const result = await client.post<ErrorResponse>("/v1/runs", body);
+      expectError(result, "SCHEMA_INVALID", 422);
+      expect(result.body.error.request_issue).toEqual({
+        code: "FIELD_COMBINATION",
+        request_pointer: attempt.pointer,
+      });
+      expect(runCount(app)).toBe(before);
+    }
+
+    const unknownField = startExampleBody();
+    unknownField["starts"] = [{
+      character_id: "chr_a",
+      location_id: "loc_shared",
+      unexpected: true,
+    }];
+    const beforeUnknown = runCount(app);
+    const rejected = await client.post<ErrorResponse>("/v1/runs", unknownField);
+    expectError(rejected, "UNKNOWN_FIELD", 422);
+    expect(runCount(app)).toBe(beforeUnknown);
+  });
+
+  it("excludes furniture anchors and rejects a room whose bounds leave the grid", async () => {
+    const { app, client } = await startServer();
+    const furnitureBody = startExampleBody();
+    const furnitureWorld = furnitureBody["world_config"] as WorldConfig;
+    furnitureWorld.scene.locations = [{
+      location_id: "loc_shared",
+      name: "Shared",
+      bounds: { x: 1, y: 1, w: 3, h: 1 },
+      connects_to: [],
+      room_kind: "shared",
+    }];
+    const furniture = structuredClone(BUILT_IN_WORLD_CONFIG.scene.objects[0]);
+    if (furniture === undefined) throw new Error("Expected furniture.");
+    furniture.object_id = "obj_furniture";
+    furniture.location_id = "loc_shared";
+    furniture.tile = { x: 1, y: 1 };
+    furnitureWorld.scene.objects = [furniture];
+    furnitureBody["starts"] = [
+      { character_id: "chr_a", location_id: "loc_shared" },
+      { character_id: "chr_b", location_id: "loc_shared" },
+    ];
+    const created = await client.post<CreateRunResponse>("/v1/runs", furnitureBody);
+    expect(created.response.status).toBe(201);
+    expect(characterStarts(created.body)).toEqual([
+      { character_id: "chr_a", location_id: "loc_shared", position: { x: 2, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_shared", position: { x: 3, y: 1 } },
+    ]);
+
+    const outside = startExampleBody();
+    const outsideWorld = outside["world_config"] as WorldConfig;
+    const sharedRoom = outsideWorld.scene.locations[1];
+    if (sharedRoom === undefined) throw new Error("Expected shared room.");
+    sharedRoom.bounds = { x: 5, y: 1, w: 2, h: 1 };
+    outside["starts"] = [{ character_id: "chr_a", location_id: "loc_shared" }];
+    const before = runCount(app);
+    const rejected = await client.post<ErrorResponse>("/v1/runs", outside);
+    expectError(rejected, "SCHEMA_INVALID", 422);
+    expect(rejected.body.error.request_issue?.request_pointer).toBe("/world_config/scene/locations/1");
+    expect(runCount(app)).toBe(before);
+  });
+
+  it("keeps original initial starts through a moved save, load, and exact local import", async () => {
+    const { app, client } = await startServer();
+    const body = startExampleBody();
+    body["starts"] = [
+      { character_id: "chr_a", location_id: "loc_shared" },
+      { character_id: "chr_b", location_id: "loc_shared" },
+    ];
+    const created = await client.post<CreateRunResponse>("/v1/runs", body);
+    expect(created.response.status).toBe(201);
+    const claimed = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    const originalStarts = app.gameDatabase.initialStarts(created.body.run_id);
+    expect(originalStarts).toEqual(characterStarts(created.body));
+
+    const base = storedState(app, created.body.run_id);
+    const moved = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((character) =>
+          character.character_id === "chr_a"
+            ? { ...character, location_id: "loc_bedroom", position: { x: 1, y: 1 } }
+            : character) as WorldState["characters"],
+      },
+    });
+    app.gameDatabase.commitState(
+      created.body.run_id,
+      moved,
+      base.events.length,
+      base.memories.length,
+    );
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + created.body.run_id + "/saves",
+      { label: "moved" },
+      claimed.body.run_lock_epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(exported.body.initial_starts).toBeUndefined();
+    expect(exported.body.versions.contract_revision).toBeUndefined();
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(app.gameDatabase.initialStarts(created.body.run_id)).toEqual(originalStarts);
+    expect(storedState(app, created.body.run_id).worldConfig.scene_template_version).toBe("scene.2");
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    expect(app.gameDatabase.initialStarts(imported.body.run_id)).toEqual(originalStarts);
+    expect(storedState(app, imported.body.run_id).worldConfig.scene_template_version).toBe("scene.2");
+  });
+
+  it("documents the slice-C limitation: a cold unmarked import uses content_version and loses initial_starts", async () => {
+    const source = await startServer();
+    const body = startExampleBody();
+    body["starts"] = [
+      { character_id: "chr_a", location_id: "loc_shared" },
+      { character_id: "chr_b", location_id: "loc_shared" },
+    ];
+    const created = await source.client.post<CreateRunResponse>("/v1/runs", body);
+    const claimed = await source.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + created.body.run_id + "/saves",
+      { label: "cold-unmarked" },
+      claimed.body.run_lock_epoch,
+    );
+    const exported = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    expect(exported.body.versions.contract_revision).toBeUndefined();
+    expect(exported.body.initial_starts).toBeUndefined();
+    expect(exported.body.world_config.scene_template_version).toBeUndefined();
+
+    const cold = await startServer();
+    const imported = await cold.client.post<{ run_id: string }>("/v1/saves/import", exported.body);
+    expect(imported.response.status).toBe(201);
+    expect(cold.app.gameDatabase.initialStarts(imported.body.run_id)).toBeUndefined();
+    expect(cold.app.gameDatabase.runVersions(imported.body.run_id)?.scene_template_version).toBe("custom.1");
+    expect(storedState(cold.app, imported.body.run_id).worldConfig.scene_template_version).toBe("custom.1");
+    const summary = await cold.client.json<{ scheduler_mode: string }>(
+      "/v1/runs/" + imported.body.run_id,
+    );
+    expect(summary.body.scheduler_mode).toBe("paid");
+
+    const coldClaim = await cold.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    const continued = await cold.client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "still-unmarked" },
+      coldClaim.body.run_lock_epoch,
+    );
+    const continuedExport = await cold.client.json<SaveSnapshot>(
+      "/v1/saves/" + continued.body.save_id + "/export",
+    );
+    expect(continuedExport.body.versions.contract_revision).toBeUndefined();
+    expect(continuedExport.body.initial_starts).toBeUndefined();
+    expect(continuedExport.body.world_config.scene_template_version).toBeUndefined();
+  });
+
+  it("pins supported save versions across import, load, continued save, and another import", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_version_pin_source");
+    const sourceSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "version source" },
+      epoch,
+    );
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + sourceSave.body.save_id + "/export");
+    const legacy = structuredClone(exported.body);
+    legacy.versions = {
+      ...legacy.versions,
+      engine_version: "0.0.7",
+      ruleset_version: "rs_core.1",
+      prompt_template_version: "pt_legacy.7",
+      log_template_version: "lt_legacy.7",
+    };
+    const expectedVersions = structuredClone(legacy.versions);
+
+    const imported = await client.post<{ run_id: string }>("/v1/saves/import", legacy);
+    expect(imported.response.status).toBe(201);
+    expect(app.gameDatabase.runVersions(imported.body.run_id)).toMatchObject(expectedVersions);
+    const claimed = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    const firstSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "continued" },
+      claimed.body.run_lock_epoch,
+    );
+    const firstExport = await client.json<SaveSnapshot>("/v1/saves/" + firstSave.body.save_id + "/export");
+    expect(firstExport.body.versions).toEqual(expectedVersions);
+
+    const loaded = await client.post(
+      "/v1/saves/" + firstSave.body.save_id + "/load",
+      {},
+      claimed.body.run_lock_epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const secondSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.body.run_id + "/saves",
+      { label: "loaded" },
+      claimed.body.run_lock_epoch,
+    );
+    const secondExport = await client.json<SaveSnapshot>("/v1/saves/" + secondSave.body.save_id + "/export");
+    expect(secondExport.body.versions).toEqual(expectedVersions);
+
+    const importedAgain = await client.post<{ run_id: string }>("/v1/saves/import", secondExport.body);
+    expect(importedAgain.response.status).toBe(201);
+    const claimedAgain = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + importedAgain.body.run_id + "/claim",
+      {},
+    );
+    const finalSave = await client.post<{ save_id: string }>(
+      "/v1/runs/" + importedAgain.body.run_id + "/saves",
+      { label: "imported again" },
+      claimedAgain.body.run_lock_epoch,
+    );
+    const finalExport = await client.json<SaveSnapshot>("/v1/saves/" + finalSave.body.save_id + "/export");
+    expect(finalExport.body.versions).toEqual(expectedVersions);
+  });
+
+  it("rejects unsupported rulesets and contradictory version pairs without changing runs or the source save", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_version_rejections");
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "version rejection source" },
+      epoch,
+    );
+    const original = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    const before = runCount(app);
+
+    const unsupported = structuredClone(original.body);
+    unsupported.versions.ruleset_version = "rs_future.1";
+    const unsupportedResult = await client.post<ErrorResponse>("/v1/saves/import", unsupported);
+    expectError(unsupportedResult, "VERSION_UNSUPPORTED", 400);
+    expect(runCount(app)).toBe(before);
+
+    const contradictory = structuredClone(original.body);
+    contradictory.versions.content_version = "other.1";
+    const contradictionResult = await client.post<ErrorResponse>("/v1/saves/import", contradictory);
+    expectError(contradictionResult, "SCHEMA_INVALID", 422);
+    expect(contradictionResult.body.error.violations).toContainEqual(expect.objectContaining({
+      code: "FIELD_COMBINATION",
+      path: "/versions/content_version",
+    }));
+    expect(runCount(app)).toBe(before);
+    const stillOriginal = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(stillOriginal.body).toEqual(original.body);
+  });
+
+  it("drives the contract's semantic version fixtures through import before rejecting unsupported 1.1 evidence", async () => {
+    const { app, client } = await startServer();
+    const versionCases = [
+      ["08-profile-mismatch.json", "/versions/profile_versions"],
+      ["08-scene-version-mismatch.json", "/versions/scene_template_version"],
+      ["08-content-version-mismatch.json", "/versions/content_version"],
+    ] as const;
+    for (const [name, expectedPath] of versionCases) {
+      const snapshot = await jsonFixture<SaveSnapshot>(
+        "docs/contracts/examples/negative/" + name,
+      );
+      const before = runCount(app);
+      const rejected = await client.post<ErrorResponse>("/v1/saves/import", snapshot);
+      expectError(rejected, "SCHEMA_INVALID", 422);
+      expect(rejected.body.error.violations).toContainEqual(expect.objectContaining({
+        code: "FIELD_COMBINATION",
+        path: expectedPath,
+      }));
+      expect(runCount(app)).toBe(before);
+    }
+
+    for (const path of [
+      "docs/contracts/examples/08-versioned-save.json",
+      "docs/contracts/examples/08-two-segment-save.json",
+    ]) {
+      const snapshot = await jsonFixture<SaveSnapshot>(path);
+      const before = runCount(app);
+      const unsupported = await client.post<ErrorResponse>("/v1/saves/import", snapshot);
+      expectError(unsupported, "SCHEMA_INVALID", 422);
+      expect(unsupported.body.error.retryable).toBe(false);
+      expect(unsupported.body.error.retry_hint.kind).toBe("stop");
+      expect(unsupported.body.error.restore_issues).toEqual([{
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: "1.1 restore evidence not supported yet",
+      }]);
+      expect(runCount(app)).toBe(before);
+    }
+  });
+
+  it("drives the contract's semantic start fixtures through import with no partial run writes", async () => {
+    const { app, client } = await startServer();
+    const base = await jsonFixture<SaveSnapshot>("docs/contracts/examples/08-versioned-save.json");
+    const cases = [
+      {
+        name: "09-out-of-grid-bounds.json",
+        pointer: "/world_config/scene/locations/0",
+        starts: [
+          { character_id: "chr_alice", location_id: "loc_shared", position: { x: 3, y: 0 } },
+          { character_id: "chr_bob", location_id: "loc_bed_a", position: { x: 7, y: 0 } },
+        ],
+      },
+      {
+        name: "09-unknown-room.json",
+        pointer: "/initial_starts/0",
+        starts: [
+          { character_id: "chr_bob", location_id: "loc_missing", position: { x: 0, y: 0 } },
+          { character_id: "chr_alice", location_id: "loc_shared", position: { x: 3, y: 0 } },
+        ],
+      },
+      {
+        name: "09-outsider.json",
+        pointer: "/initial_starts/0",
+        starts: [
+          { character_id: "chr_outsider", location_id: "loc_bed_a", position: { x: 0, y: 0 } },
+          { character_id: "chr_alice", location_id: "loc_shared", position: { x: 3, y: 0 } },
+          { character_id: "chr_bob", location_id: "loc_shared", position: { x: 4, y: 0 } },
+        ],
+      },
+      {
+        name: "09-duplicate-character.json",
+        pointer: "/initial_starts/1",
+        starts: [
+          { character_id: "chr_bob", location_id: "loc_bed_a", position: { x: 0, y: 0 } },
+          { character_id: "chr_bob", location_id: "loc_bed_a", position: { x: 1, y: 0 } },
+        ],
+      },
+      {
+        name: "09-bedroom-conflict.json",
+        pointer: "/initial_starts/1",
+        starts: [
+          { character_id: "chr_bob", location_id: "loc_bed_a", position: { x: 0, y: 0 } },
+          { character_id: "chr_alice", location_id: "loc_bed_a", position: { x: 1, y: 0 } },
+        ],
+      },
+      {
+        name: "09-no-space.json",
+        pointer: "/initial_starts/1",
+        starts: [
+          { character_id: "chr_bob", location_id: "loc_bed_a", position: { x: 0, y: 0 } },
+          { character_id: "chr_alice", location_id: "loc_shared", position: { x: 3, y: 0 } },
+        ],
+      },
+    ] as const;
+
+    for (const fixtureCase of cases) {
+      const requestFixture = await jsonFixture<CreateRunRequest>(
+        "docs/contracts/examples/negative/" + fixtureCase.name,
+      );
+      const snapshot = structuredClone(base);
+      snapshot.world_config = requestFixture.world_config;
+      snapshot.profiles = requestFixture.profiles;
+      snapshot.initial_starts = structuredClone(
+        fixtureCase.starts,
+      ) as NonNullable<SaveSnapshot["initial_starts"]>;
+      snapshot.versions.content_version = requestFixture.world_config.content_version;
+      snapshot.versions.scene_template_version =
+        requestFixture.world_config.scene_template_version ??
+        requestFixture.world_config.content_version;
+      snapshot.versions.profile_versions = Object.fromEntries(requestFixture.profiles.map((profile) => [
+        profile.character_id,
+        profile.profile_version,
+      ]));
+
+      const before = runCount(app);
+      const rejected = await client.post<ErrorResponse>("/v1/saves/import", snapshot);
+      expectError(rejected, "SCHEMA_INVALID", 422);
+      expect(rejected.body.error.request_issue).toEqual({
+        code: "FIELD_COMBINATION",
+        request_pointer: fixtureCase.pointer,
+      });
+      expect(runCount(app)).toBe(before);
+    }
+  });
+
+  it("migrates pre-upgrade run versions from writer evidence and preserves unknown keys", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "cog-server-legacy-versions-"));
+    const databasePath = join(directory, "game.sqlite");
+    const old = new Database(databasePath);
+    old.exec(
+      "CREATE TABLE sessions (" +
+      "session_token TEXT PRIMARY KEY, player_id TEXT NOT NULL, created_at TEXT NOT NULL);" +
+      "CREATE TABLE runs (" +
+      "run_id TEXT PRIMARY KEY, player_id TEXT NOT NULL, seed TEXT NOT NULL, " +
+      "lock_epoch INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL, " +
+      "usage_json TEXT NOT NULL, created_at TEXT NOT NULL, timeline_id TEXT NOT NULL, " +
+      "timeline_generation INTEGER NOT NULL DEFAULT 0);",
+    );
+    const playerId = "ply_legacyversions01";
+    const sessionToken = "ses_legacyversions01";
+    old.prepare(
+      "INSERT INTO sessions(session_token, player_id, created_at) VALUES (?, ?, ?)",
+    ).run(sessionToken, playerId, "2026-12-06T00:00:00.000Z");
+
+    type LegacyMarker = "rs_core.1" | "rs_m6.1" | "absent" | "rs_future.1" | null;
+    const stateFor = (runId: string, marker: LegacyMarker): EngineState => {
+      const writerRuleset = marker === "rs_core.1" || marker === "rs_m6.1"
+        ? marker
+        : "rs_m6.2";
+      const base = createBuiltInSample("5f2c9a7e13b40d68", writerRuleset);
+      const withRunId = withStateHash({
+        ...base,
+        world: { ...base.world, run_id: runId },
+      });
+      const {
+        scene_template_version: _sceneTemplateVersion,
+        ...legacyWorldConfig
+      } = withRunId.worldConfig;
+      const {
+        rulesetVersion: _rulesetVersion,
+        ...legacyRuntime
+      } = withRunId.runtime;
+      return {
+        ...withRunId,
+        worldConfig: {
+          ...legacyWorldConfig,
+          content_version: marker === "rs_core.1" ? "apt3.1" : "apt4.0",
+        },
+        runtime: marker === "absent"
+          ? legacyRuntime
+          : { ...legacyRuntime, rulesetVersion: marker },
+      } as EngineState;
+    };
+    const rows = [
+      ["run_legacycore0001", "rs_core.1"],
+      ["run_legacym610001", "rs_m6.1"],
+      ["run_legacym620001", "absent"],
+      ["run_legacyfuture01", "rs_future.1"],
+      ["run_legacymissing1", null],
+    ] as const satisfies readonly (readonly [string, LegacyMarker])[];
+    const insert = old.prepare(
+      "INSERT INTO runs(" +
+      "run_id, player_id, seed, state_json, usage_json, created_at, " +
+      "timeline_id, timeline_generation" +
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+    );
+    for (const [runId, marker] of rows) {
+      insert.run(
+        runId,
+        playerId,
+        "5f2c9a7e13b40d68",
+        JSON.stringify(stateFor(runId, marker)),
+        JSON.stringify({ schema_version: "cog.v1", calls: 0, input_tokens: 0, output_tokens: 0 }),
+        "2026-12-06T00:00:00.000Z",
+        "timeline_" + runId,
+      );
+    }
+    old.close();
+
+    const fixture = await startServer({}, databasePath);
+    fixture.client.useSessionCookie("cog_session=" + sessionToken);
+    const profileVersions = Object.fromEntries(BUILT_IN_PROFILES.map((profile) => [
+      profile.character_id,
+      profile.profile_version,
+    ]));
+    expect(fixture.app.gameDatabase.runVersions("run_legacycore0001")).toEqual({
+      engine_version: "0.1.0",
+      ruleset_version: "rs_core.1",
+      content_version: "apt3.1",
+      scene_template_version: "apt3.1",
+      profile_versions: profileVersions,
+      prompt_template_version: "pt_char_action.1",
+      log_template_version: "lt_zh_tw.1",
+    });
+    expect(fixture.app.gameDatabase.runVersions("run_legacym610001")).toMatchObject({
+      engine_version: "0.1.0",
+      ruleset_version: "rs_m6.1",
+      content_version: "apt4.0",
+      scene_template_version: "apt4.0",
+      prompt_template_version: "pt_char_action.1",
+      log_template_version: "lt_zh_tw.1",
+    });
+    expect(fixture.app.gameDatabase.runVersions("run_legacym620001")).toMatchObject({
+      engine_version: "0.1.0",
+      ruleset_version: "rs_m6.2",
+      content_version: "apt4.0",
+      scene_template_version: "apt4.0",
+      prompt_template_version: "pt_char_action.1",
+      log_template_version: "lt_zh_tw.1",
+    });
+    expect(fixture.app.gameDatabase.runVersions("run_legacyfuture01")).toMatchObject({
+      engine_version: null,
+      ruleset_version: "rs_future.1",
+      prompt_template_version: null,
+      log_template_version: null,
+    });
+    expect(fixture.app.gameDatabase.runVersions("run_legacymissing1")).toMatchObject({
+      engine_version: null,
+      ruleset_version: null,
+      prompt_template_version: null,
+      log_template_version: null,
+    });
+    expect(fixture.app.gameDatabase.raw.prepare(
+      "SELECT COUNT(*) AS count FROM runs WHERE scheduler_mode = 'paid'",
+    ).get()).toEqual({ count: rows.length });
+    const persistedUnknown = fixture.app.gameDatabase.raw.prepare(
+      "SELECT versions_json FROM runs WHERE run_id = ?",
+    ).get("run_legacymissing1") as { versions_json: string };
+    expect(JSON.parse(persistedUnknown.versions_json)).toMatchObject({
+      engine_version: null,
+      ruleset_version: null,
+      prompt_template_version: null,
+      log_template_version: null,
+    });
+
+    const knownClaim = await fixture.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/run_legacym610001/claim",
+      {},
+    );
+    const recoveredSave = await fixture.client.post<{ save_id: string }>(
+      "/v1/runs/run_legacym610001/saves",
+      { label: "recovered" },
+      knownClaim.body.run_lock_epoch,
+    );
+    expect(recoveredSave.response.status).toBe(201);
+
+    const futureClaim = await fixture.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/run_legacyfuture01/claim",
+      {},
+    );
+    const unsupported = await fixture.client.post<ErrorResponse>(
+      "/v1/runs/run_legacyfuture01/saves",
+      { label: "unsupported" },
+      futureClaim.body.run_lock_epoch,
+    );
+    expectError(unsupported, "VERSION_UNSUPPORTED", 400);
+
+    const missingClaim = await fixture.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/run_legacymissing1/claim",
+      {},
+    );
+    const beforeStateVersion = storedState(fixture.app, "run_legacymissing1").world.state_version;
+    const missingContinuation = await fixture.client.post<ErrorResponse>(
+      "/v1/runs/run_legacymissing1/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      missingClaim.body.run_lock_epoch,
+    );
+    expectError(missingContinuation, "SCHEMA_INVALID", 422);
+    expect(missingContinuation.body.error.retryable).toBe(false);
+    expect(missingContinuation.body.error.restore_issues).toEqual(expect.arrayContaining([
+      { code: "VERSION_EVIDENCE_MISSING", detail: "missing version evidence: engine_version" },
+      { code: "VERSION_EVIDENCE_MISSING", detail: "missing version evidence: ruleset_version" },
+    ]));
+    expect(storedState(fixture.app, "run_legacymissing1").world.state_version).toBe(beforeStateVersion);
+    const missingExport = await fixture.client.post<ErrorResponse>(
+      "/v1/runs/run_legacymissing1/saves",
+      { label: "missing-evidence" },
+      missingClaim.body.run_lock_epoch,
+    );
+    expectError(missingExport, "SCHEMA_INVALID", 422);
+    expect(missingExport.body.error.restore_issues).toEqual(expect.arrayContaining([
+      { code: "VERSION_EVIDENCE_MISSING", detail: "missing version evidence: ruleset_version" },
+    ]));
+    expect(runCount(fixture.app)).toBe(rows.length);
+  });
+
   it("prints chain-end diagnostics once per advance only when enabled", async () => {
     const previousDebugValue = process.env["COG_DEBUG_CHAIN"];
     const output = vi.spyOn(console, "log").mockImplementation(() => undefined);

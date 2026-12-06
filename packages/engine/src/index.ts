@@ -55,6 +55,7 @@ export {
   positionKey,
   samePosition,
   staticGridFor,
+  staticGridForWorldConfig,
   tileReservationOwner,
   type DestinationChoice,
 } from "./movement.js";
@@ -115,10 +116,20 @@ export {
 } from "./routine-selector.js";
 export { pathIndexAtTick } from "./timing.js";
 export {
+  BUILT_IN_ROOM_KINDS,
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
   createBuiltInSample,
+  type RoomKind,
 } from "./sample.js";
+export {
+  RunStartError,
+  resolveInitialStarts,
+  resolvedStartsFromState,
+  validateResolvedStarts,
+  validateRunProfileReferences,
+  type RunStartIssue,
+} from "./starts.js";
 export {
   characterById,
   canActorDecideNow,

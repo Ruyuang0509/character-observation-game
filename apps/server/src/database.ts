@@ -4,6 +4,7 @@ import type {
   CommitResult,
   DecisionContext,
   Memory,
+  ResolvedStart,
   SaveSnapshot,
   UsageReport,
 } from "@cog/contracts";
@@ -24,6 +25,9 @@ interface RunRow {
   created_at: string;
   timeline_id: string;
   timeline_generation: number;
+  scheduler_mode: SchedulerMode | null;
+  versions_json: string;
+  initial_starts_json: string | null;
 }
 
 interface DecisionRow {
@@ -61,7 +65,30 @@ interface SaveRow {
   player_id: string;
   snapshot_json: string;
   engine_state_json: string | null;
+  versions_json: string | null;
+  initial_starts_json: string | null;
 }
+
+export type SchedulerMode = "paid" | "mock";
+
+/** The immutable version selection pinned to a run, including 1.1 indexes kept internally in slice A. */
+export interface KnownRunVersions {
+  readonly engine_version: string;
+  readonly ruleset_version: string;
+  readonly content_version: string;
+  readonly scene_template_version: string;
+  readonly profile_versions: Readonly<Record<string, number>>;
+  readonly prompt_template_version: string;
+  readonly log_template_version: string;
+}
+
+/**
+ * Null is persisted evidence that a legacy key could not be identified. It is
+ * deliberately different from an empty or current version string.
+ */
+export type RunVersions = {
+  readonly [Key in keyof KnownRunVersions]: KnownRunVersions[Key] | null;
+};
 
 interface BudgetRow {
   max_calls: number;
@@ -117,6 +144,9 @@ export interface StoredRun {
   readonly createdAt: string;
   readonly timelineId: string;
   readonly timelineGeneration: number;
+  readonly schedulerMode: SchedulerMode;
+  readonly versions: RunVersions;
+  readonly initialStarts: readonly ResolvedStart[] | undefined;
 }
 
 export interface StoredDecision {
@@ -296,6 +326,99 @@ function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageRepo
   };
 }
 
+interface LegacyWriterVersions {
+  readonly writer_commit: string;
+  readonly engine_version: string;
+  readonly prompt_template_version: string;
+  readonly log_template_version: string;
+}
+
+/**
+ * Authoritative legacy writer evidence. The serialized constants come from
+ * tests/fixtures/legacy/87c5eda-snapshot-a.json and
+ * tests/fixtures/legacy/42d04b5-snapshot-a.json. rs_m6.2 is the same writer
+ * version set at commit 3927395, immediately before its ruleset changed.
+ */
+const LEGACY_WRITER_VERSIONS: Readonly<Record<string, LegacyWriterVersions>> = Object.freeze({
+  "rs_core.1": Object.freeze({
+    writer_commit: "87c5eda",
+    engine_version: "0.1.0",
+    prompt_template_version: "pt_char_action.1",
+    log_template_version: "lt_zh_tw.1",
+  }),
+  "rs_m6.1": Object.freeze({
+    writer_commit: "42d04b5",
+    engine_version: "0.1.0",
+    prompt_template_version: "pt_char_action.1",
+    log_template_version: "lt_zh_tw.1",
+  }),
+  "rs_m6.2": Object.freeze({
+    writer_commit: "3927395",
+    engine_version: "0.1.0",
+    prompt_template_version: "pt_char_action.1",
+    log_template_version: "lt_zh_tw.1",
+  }),
+});
+
+function profileVersionsFor(
+  profiles: readonly { readonly character_id: string; readonly profile_version: number }[],
+): Readonly<Record<string, number>> | null {
+  const versions: Record<string, number> = {};
+  for (const profile of profiles) {
+    if (typeof profile.character_id !== "string" ||
+        !Number.isInteger(profile.profile_version) ||
+        profile.profile_version < 1 ||
+        Object.hasOwn(versions, profile.character_id)) {
+      return null;
+    }
+    versions[profile.character_id] = profile.profile_version;
+  }
+  return versions;
+}
+
+function legacyVersionsFromState(state: EngineState): RunVersions {
+  const rawRuleset = (state.runtime as { readonly rulesetVersion?: unknown }).rulesetVersion;
+  // Rows written immediately before this slice did not persist the private
+  // marker; commit 3927395 is their authoritative rs_m6.2 writer.
+  const rulesetVersion = rawRuleset === undefined
+    ? "rs_m6.2"
+    : typeof rawRuleset === "string" && rawRuleset.length > 0
+      ? rawRuleset
+      : null;
+  const writer = rulesetVersion === null ? undefined : LEGACY_WRITER_VERSIONS[rulesetVersion];
+  const contentVersion = typeof state.worldConfig.content_version === "string"
+    ? state.worldConfig.content_version
+    : null;
+  const rawSceneVersion = (state.worldConfig as { readonly scene_template_version?: unknown })
+    .scene_template_version;
+  const sceneTemplateVersion = rawSceneVersion === undefined
+    ? contentVersion
+    : typeof rawSceneVersion === "string"
+      ? rawSceneVersion
+      : null;
+  return {
+    engine_version: writer?.engine_version ?? null,
+    ruleset_version: rulesetVersion,
+    content_version: contentVersion,
+    scene_template_version: sceneTemplateVersion,
+    profile_versions: profileVersionsFor(state.profiles),
+    prompt_template_version: writer?.prompt_template_version ?? null,
+    log_template_version: writer?.log_template_version ?? null,
+  };
+}
+
+function parsedVersions(value: string | null | undefined, state: EngineState): RunVersions {
+  return value === undefined || value === null || value === ""
+    ? legacyVersionsFromState(state)
+    : JSON.parse(value) as RunVersions;
+}
+
+function parsedInitialStarts(value: string | null | undefined): readonly ResolvedStart[] | undefined {
+  return value === undefined || value === null || value === ""
+    ? undefined
+    : JSON.parse(value) as ResolvedStart[];
+}
+
 function parseRun(row: RunRow): StoredRun {
   const parsedState = JSON.parse(row.state_json) as EngineState;
   // A persisted state without a private ruleset marker predates rs_m6.3.
@@ -315,6 +438,9 @@ function parseRun(row: RunRow): StoredRun {
     createdAt: row.created_at,
     timelineId: row.timeline_id,
     timelineGeneration: row.timeline_generation,
+    schedulerMode: row.scheduler_mode ?? "paid",
+    versions: parsedVersions(row.versions_json, state),
+    initialStarts: parsedInitialStarts(row.initial_starts_json),
   };
 }
 
@@ -433,7 +559,10 @@ export class GameDatabase {
         usage_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         timeline_id TEXT NOT NULL,
-        timeline_generation INTEGER NOT NULL DEFAULT 0
+        timeline_generation INTEGER NOT NULL DEFAULT 0,
+        scheduler_mode TEXT NOT NULL DEFAULT 'paid' CHECK (scheduler_mode IN ('paid', 'mock')),
+        versions_json TEXT NOT NULL DEFAULT '',
+        initial_starts_json TEXT
       );
       CREATE TABLE IF NOT EXISTS events (
         run_id TEXT NOT NULL,
@@ -491,6 +620,8 @@ export class GameDatabase {
         run_id TEXT NOT NULL,
         snapshot_json TEXT NOT NULL,
         engine_state_json TEXT,
+        versions_json TEXT,
+        initial_starts_json TEXT,
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS run_budgets (
@@ -552,8 +683,14 @@ export class GameDatabase {
     this.ensureColumn("decisions", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("decisions", "source_event_json", "TEXT");
     this.ensureColumn("saves", "engine_state_json", "TEXT");
+    this.ensureColumn("saves", "versions_json", "TEXT");
+    this.ensureColumn("saves", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "timeline_generation", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "scheduler_mode", "TEXT NOT NULL DEFAULT 'paid'");
+    this.ensureColumn("runs", "versions_json", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("runs", "initial_starts_json", "TEXT");
+    this.raw.prepare("UPDATE runs SET scheduler_mode = 'paid' WHERE scheduler_mode IS NULL").run();
     const maxTokensAdded = this.ensureColumn(
       "run_budgets",
       "max_tokens",
@@ -597,6 +734,16 @@ export class GameDatabase {
     }>;
     const setTimeline = this.raw.prepare("UPDATE runs SET timeline_id = ? WHERE run_id = ? AND timeline_id = ''");
     for (const run of existingRuns) setTimeline.run(timelineId(run.run_id, run.timeline_generation), run.run_id);
+    const unversionedRuns = this.raw.prepare(
+      "SELECT run_id, state_json FROM runs WHERE versions_json = ''",
+    ).all() as Array<{ run_id: string; state_json: string }>;
+    const setVersions = this.raw.prepare("UPDATE runs SET versions_json = ? WHERE run_id = ?");
+    for (const run of unversionedRuns) {
+      setVersions.run(
+        JSON.stringify(legacyVersionsFromState(JSON.parse(run.state_json) as EngineState)),
+        run.run_id,
+      );
+    }
     this.raw.prepare(`
       UPDATE decisions SET timeline_id = (
         SELECT timeline_id FROM runs WHERE runs.run_id = decisions.run_id
@@ -759,13 +906,22 @@ export class GameDatabase {
       .run(token, playerId, createdAt);
   }
 
-  createRun(runId: string, playerId: string, seed: string, state: EngineState, createdAt: string): void {
+  createRun(
+    runId: string,
+    playerId: string,
+    seed: string,
+    state: EngineState,
+    createdAt: string,
+    versions: RunVersions,
+    initialStarts?: readonly ResolvedStart[],
+    schedulerMode: SchedulerMode = "paid",
+  ): void {
     const transaction = this.raw.transaction(() => {
       this.raw.prepare(`
         INSERT INTO runs(
           run_id, player_id, seed, state_json, usage_json, created_at,
-          timeline_id, timeline_generation
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+          timeline_id, timeline_generation, scheduler_mode, versions_json, initial_starts_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `).run(
         runId,
         playerId,
@@ -774,6 +930,9 @@ export class GameDatabase {
         JSON.stringify(EMPTY_USAGE),
         createdAt,
         timelineId(runId, 0),
+        schedulerMode,
+        JSON.stringify(versions),
+        initialStarts === undefined ? null : JSON.stringify(initialStarts),
       );
       this.raw.prepare(`
         INSERT INTO run_budgets(
@@ -793,6 +952,21 @@ export class GameDatabase {
     const row = this.raw.prepare("SELECT * FROM runs WHERE run_id = ? AND player_id = ?")
       .get(runId, playerId) as RunRow | undefined;
     return row === undefined ? undefined : parseRun(row);
+  }
+
+  /** Internal restore evidence used until slice C enables the complete 1.1 writer. */
+  initialStarts(runId: string): readonly ResolvedStart[] | undefined {
+    const row = this.raw.prepare("SELECT initial_starts_json FROM runs WHERE run_id = ?")
+      .get(runId) as { initial_starts_json: string | null } | undefined;
+    return parsedInitialStarts(row?.initial_starts_json);
+  }
+
+  runVersions(runId: string): RunVersions | undefined {
+    const row = this.raw.prepare("SELECT versions_json, state_json FROM runs WHERE run_id = ?")
+      .get(runId) as { versions_json: string; state_json: string } | undefined;
+    return row === undefined
+      ? undefined
+      : parsedVersions(row.versions_json, JSON.parse(row.state_json) as EngineState);
   }
 
   claimRun(runId: string, playerId: string): number | undefined {
@@ -1322,23 +1496,33 @@ export class GameDatabase {
     return rows.map((row) => JSON.parse(row.memory_json) as Memory);
   }
 
-  createSave(snapshot: SaveSnapshot, playerId: string, state: EngineState): void {
+  createSave(
+    snapshot: SaveSnapshot,
+    playerId: string,
+    state: EngineState,
+    versions: RunVersions,
+    initialStarts?: readonly ResolvedStart[],
+  ): void {
     this.raw.prepare(`
-      INSERT INTO saves(save_id, player_id, run_id, snapshot_json, engine_state_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO saves(
+        save_id, player_id, run_id, snapshot_json, engine_state_json,
+        versions_json, initial_starts_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       snapshot.save_id,
       playerId,
       snapshot.run_id,
       JSON.stringify(snapshot),
       JSON.stringify(state),
+      JSON.stringify(versions),
+      initialStarts === undefined ? null : JSON.stringify(initialStarts),
       snapshot.created_at,
     );
   }
 
   getSave(saveId: string, playerId: string): SaveSnapshot | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json
+      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
       FROM saves WHERE save_id = ? AND player_id = ?
     `)
       .get(saveId, playerId) as SaveRow | undefined;
@@ -1347,7 +1531,7 @@ export class GameDatabase {
 
   getSaveState(saveId: string, playerId: string): EngineState | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json
+      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
       FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     return row?.engine_state_json === null || row?.engine_state_json === undefined
@@ -1355,7 +1539,44 @@ export class GameDatabase {
       : JSON.parse(row.engine_state_json) as EngineState;
   }
 
-  loadSave(runId: string, state: EngineState, snapshot: SaveSnapshot): void {
+  getSaveVersions(saveId: string, playerId: string): RunVersions | undefined {
+    const row = this.raw.prepare(`
+      SELECT snapshot_json, engine_state_json, versions_json, initial_starts_json, player_id
+      FROM saves WHERE save_id = ? AND player_id = ?
+    `).get(saveId, playerId) as SaveRow | undefined;
+    if (row === undefined) return undefined;
+    if (row.versions_json !== null && row.versions_json !== "") {
+      return JSON.parse(row.versions_json) as RunVersions;
+    }
+    const snapshot = JSON.parse(row.snapshot_json) as SaveSnapshot;
+    return {
+      engine_version: snapshot.versions.engine_version,
+      ruleset_version: snapshot.versions.ruleset_version,
+      content_version: snapshot.versions.content_version,
+      scene_template_version: snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
+      profile_versions: snapshot.versions.profile_versions ?? profileVersionsFor(snapshot.profiles),
+      prompt_template_version: snapshot.versions.prompt_template_version,
+      log_template_version: snapshot.versions.log_template_version,
+    };
+  }
+
+  getSaveInitialStarts(saveId: string, playerId: string): readonly ResolvedStart[] | undefined {
+    const row = this.raw.prepare(`
+      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
+      FROM saves WHERE save_id = ? AND player_id = ?
+    `).get(saveId, playerId) as SaveRow | undefined;
+    if (row === undefined) return undefined;
+    return parsedInitialStarts(row.initial_starts_json) ??
+      (JSON.parse(row.snapshot_json) as SaveSnapshot).initial_starts;
+  }
+
+  loadSave(
+    runId: string,
+    state: EngineState,
+    snapshot: SaveSnapshot,
+    versions: RunVersions,
+    initialStarts?: readonly ResolvedStart[],
+  ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
       const current = this.raw.prepare(`
@@ -1365,13 +1586,16 @@ export class GameDatabase {
       const nextGeneration = current.timeline_generation + 1;
       this.raw.prepare(`
         UPDATE runs
-        SET seed = ?, state_json = ?, timeline_id = ?, timeline_generation = ?
+        SET seed = ?, state_json = ?, timeline_id = ?, timeline_generation = ?,
+            versions_json = ?, initial_starts_json = ?
         WHERE run_id = ?
       `).run(
         snapshot.seed,
         JSON.stringify(state),
         timelineId(runId, nextGeneration),
         nextGeneration,
+        JSON.stringify(versions),
+        initialStarts === undefined ? null : JSON.stringify(initialStarts),
         runId,
       );
 
@@ -1418,10 +1642,12 @@ export class GameDatabase {
     state: EngineState,
     snapshot: SaveSnapshot,
     createdAt: string,
+    versions: RunVersions,
+    initialStarts?: readonly ResolvedStart[],
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
-      this.createRun(runId, playerId, seed, state, createdAt);
+      this.createRun(runId, playerId, seed, state, createdAt, versions, initialStarts);
       const eventInsert = this.raw.prepare(`
         INSERT INTO events(run_id, seq, event_json, chain_hash) VALUES (?, ?, ?, ?)
       `);
@@ -1434,7 +1660,7 @@ export class GameDatabase {
       for (const memory of state.memories) {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
-      this.createSave(snapshot, playerId, state);
+      this.createSave(snapshot, playerId, state, versions, initialStarts);
     });
     transaction();
   }
