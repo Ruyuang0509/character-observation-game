@@ -87,8 +87,13 @@ export function attachEventLogFollower(
     jumpControl.hidden = following;
   };
   const handleScroll = (): void => {
-    following = isEventLogNearBottom(log);
-    if (following) log.scrollTop = log.scrollHeight;
+    const nearBottom = isEventLogNearBottom(log);
+    if (!following && nearBottom) {
+      following = true;
+      log.scrollTop = log.scrollHeight;
+    } else if (following && !nearBottom) {
+      following = false;
+    }
     syncJumpControl();
   };
   const resumeFollowing = (): void => {

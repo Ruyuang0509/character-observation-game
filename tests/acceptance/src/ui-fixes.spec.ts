@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 async function bottomDistance(log: Locator): Promise<number> {
   return await log.evaluate((element) =>
@@ -11,8 +11,15 @@ async function waitForNewRow(log: Locator, previousCount: number): Promise<void>
   }).toBeGreaterThan(previousCount);
 }
 
+async function wheelLog(page: Page, log: Locator, deltaY: number, steps: number): Promise<void> {
+  await log.hover();
+  for (let step = 0; step < steps; step += 1) {
+    await page.mouse.wheel(0, deltaY);
+  }
+}
+
 test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async ({ page }) => {
-  test.setTimeout(210_000);
+  test.setTimeout(360_000);
 
   await page.goto("/");
   await page.getByRole("button", { name: "載入範例" }).click();
@@ -27,18 +34,20 @@ test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async 
 
   const log = page.locator(".event-log");
   const jumpToLatest = page.getByRole("button", { name: "跳到最新" });
+  const rowsBeforeInitialFollow = await log.locator("li").count();
+  await waitForNewRow(log, rowsBeforeInitialFollow);
+  await expect.poll(async () => await bottomDistance(log)).toBeLessThanOrEqual(1);
+  await expect(jumpToLatest).toBeHidden();
+
   await expect.poll(async () => await log.evaluate((element) =>
     element.scrollHeight - element.clientHeight), {
     timeout: 30_000,
   }).toBeGreaterThan(96);
 
-  const heldScrollTop = await log.evaluate((element) => {
-    const maximum = element.scrollHeight - element.clientHeight;
-    element.scrollTop = Math.max(0, maximum - 96);
-    element.dispatchEvent(new Event("scroll"));
-    return element.scrollTop;
-  });
+  await wheelLog(page, log, -20, 4);
+  await expect.poll(async () => await bottomDistance(log)).toBeGreaterThan(48);
   await expect(jumpToLatest).toBeVisible();
+  const heldScrollTop = await log.evaluate((element) => element.scrollTop);
   const rowsBeforeHold = await log.locator("li").count();
 
   await waitForNewRow(log, rowsBeforeHold);
@@ -58,18 +67,11 @@ test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async 
 
   await page.getByRole("button", { name: "暫停" }).click();
   await expect(page.locator(".status")).toHaveText("已暫停。");
-  await log.evaluate((element) => {
-    const maximum = element.scrollHeight - element.clientHeight;
-    element.scrollTop = Math.max(0, maximum - 96);
-    element.dispatchEvent(new Event("scroll"));
-  });
+  await wheelLog(page, log, -20, 4);
+  await expect.poll(async () => await bottomDistance(log)).toBeGreaterThan(48);
   await expect(jumpToLatest).toBeVisible();
 
-  await log.evaluate((element) => {
-    const maximum = element.scrollHeight - element.clientHeight;
-    element.scrollTop = Math.max(0, maximum - 30);
-    element.dispatchEvent(new Event("scroll"));
-  });
+  await wheelLog(page, log, 20, 3);
 
   await expect.poll(async () => await bottomDistance(log)).toBeLessThanOrEqual(1);
   await expect(jumpToLatest).toBeHidden();

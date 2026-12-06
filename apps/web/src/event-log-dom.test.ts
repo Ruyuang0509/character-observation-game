@@ -89,4 +89,31 @@ describe("event log DOM following", () => {
       follower.dispose();
     }
   });
+
+  it("lets a paused reader leave the follow zone in small upward steps", () => {
+    const log = new EventLogElement();
+    const jump = new JumpButtonElement();
+    const follower = attachEventLogFollower(
+      log as unknown as HTMLElement,
+      jump as unknown as HTMLButtonElement,
+    );
+    try {
+      follower.followNewEvents();
+      expect(log.scrollTop).toBe(140);
+
+      for (const expectedScrollTop of [120, 100, 80, 60]) {
+        log.userScrollsTo(log.scrollTop - 20);
+        expect(log.scrollTop).toBe(expectedScrollTop);
+      }
+      expect(jump.hidden).toBe(false);
+      expect(follower.isFollowing()).toBe(false);
+
+      log.userScrollsTo(100);
+      expect(log.scrollTop).toBe(140);
+      expect(jump.hidden).toBe(true);
+      expect(follower.isFollowing()).toBe(true);
+    } finally {
+      follower.dispose();
+    }
+  });
 });

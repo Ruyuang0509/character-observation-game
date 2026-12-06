@@ -68,10 +68,13 @@ interface StaleLeaseRecoveryEvidence {
   readonly staleTrigger: PendingDecision;
   readonly selectedTrigger: PendingDecision | undefined;
   readonly replacementDecisionId: string | null;
-  readonly repairRequestedDecisionId: string | null;
+  readonly providerRequests: readonly ProviderRequestRecord[];
 }
 
-type InvalidatedSourceSnapshots = Map<string, string>;
+interface ProviderRequestRecord {
+  readonly decisionId: string;
+  readonly repairKind: RepairInstruction["kind"] | null;
+}
 
 const PENDING_PRIORITY: Readonly<Record<PendingDecision["reason"], number>> = {
   addressed: 7,
@@ -95,25 +98,6 @@ function hasCommittedSource(state: EngineState, pending: PendingDecision): boole
     event.event_id === pending.source_event_id
     && event.run_id === state.world.run_id
     && event.seq <= state.world.last_event_seq);
-}
-
-function loadInvalidatedSourcesOnCurrentTimeline(
-  state: EngineState,
-  snapshots: InvalidatedSourceSnapshots,
-): ReadonlySet<string> {
-  const currentEvents = new Map(state.events.map((event) => [event.event_id, JSON.stringify(event)]));
-  return new Set([...snapshots].flatMap(([sourceEventId, snapshot]) =>
-    currentEvents.get(sourceEventId) === snapshot ? [sourceEventId] : []));
-}
-
-function rememberInvalidatedSource(
-  state: EngineState,
-  trigger: PendingDecision,
-  snapshots: InvalidatedSourceSnapshots,
-): void {
-  if (!hasCommittedSource(state, trigger) || trigger.source_event_id === null) return;
-  const source = state.events.find((event) => event.event_id === trigger.source_event_id);
-  if (source !== undefined) snapshots.set(trigger.source_event_id, JSON.stringify(source));
 }
 
 function normalizedDramaticPending(
@@ -251,7 +235,9 @@ function staleLeaseOutcome(evidence: StaleLeaseRecoveryEvidence): StaleLeaseAudi
     && openedTrigger !== undefined
     && sameTrigger(openedTrigger, selected);
   const repairRequested = replacementOpened
-    && evidence.repairRequestedDecisionId === evidence.replacementDecisionId;
+    && evidence.providerRequests.some((request) =>
+      request.decisionId === evidence.replacementDecisionId
+      && request.repairKind === "stale");
 
   // A chosen trigger is not a retry until the lease exists and its repair call
   // has actually crossed the provider boundary.
@@ -312,10 +298,10 @@ function proposal(
 async function resolveDecision(
   initialState: EngineState,
   opened: OpenDecision,
-  provider: MockProvider,
+  provider: ProposalProvider,
+  providerRequests: readonly ProviderRequestRecord[],
   rejections: Rejection[],
   staleLeaseAudits: StaleLeaseAudit[],
-  invalidatedSourceSnapshots: InvalidatedSourceSnapshots,
   nextSequence: () => number,
 ): Promise<EngineState> {
   let state = initialState;
@@ -349,38 +335,26 @@ async function resolveDecision(
       readonly replacementDecisionId: string;
     } | null = null;
     if (result.error.code === "STALE_CONTEXT") {
-      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(
-        state,
-        invalidatedSourceSnapshots,
-      );
-      state = sanitizeDecisionState(
-        deferBusyPendingDecisions(state),
-        previouslyLeasedSources,
-      );
+      state = sanitizeDecisionState(deferBusyPendingDecisions(state));
       const staleTrigger = openedTrigger(state, activeDecision);
       state = hasCommittedSource(state, staleTrigger)
         ? invalidateDecisionLease(state, activeDecision)
         : discardDecisionLease(state, activeDecision);
-      state = sanitizeDecisionState(
-        deferBusyPendingDecisions(state),
-        previouslyLeasedSources,
-      );
+      state = sanitizeDecisionState(deferBusyPendingDecisions(state));
       const trigger = nextDramaticTrigger(state, context.actor_id);
       const staleDecisionId = context.decision_id;
       if (trigger === undefined) {
-        rememberInvalidatedSource(state, staleTrigger, invalidatedSourceSnapshots);
         staleLeaseAudits.push(staleLeaseAudit(rejectionIndex, staleDecisionId, {
           state,
           staleTrigger,
           selectedTrigger: undefined,
           replacementDecisionId: null,
-          repairRequestedDecisionId: null,
+          providerRequests,
         }));
         return state;
       }
       const refreshed = openDecision(state, trigger, nextSequence());
       state = refreshed.state;
-      rememberInvalidatedSource(state, staleTrigger, invalidatedSourceSnapshots);
       context = refreshed.context;
       activeDecision = {
         context: refreshed.context,
@@ -412,7 +386,7 @@ async function resolveDecision(
           staleTrigger: pendingStaleAudit.staleTrigger,
           selectedTrigger: pendingStaleAudit.selectedTrigger,
           replacementDecisionId: pendingStaleAudit.replacementDecisionId,
-          repairRequestedDecisionId: context.decision_id,
+          providerRequests,
         },
       ));
     }
@@ -505,7 +479,21 @@ describe("stale lease recovery audit", () => {
       staleTrigger: selected,
       selectedTrigger: selected,
       replacementDecisionId: null,
-      repairRequestedDecisionId: null,
+      providerRequests: [],
+    })).toBe("dropped");
+  });
+
+  it("reports an opened replacement without an observed stale repair request as dropped", () => {
+    const { state, triggers } = auditStateWithDistinctSources();
+    const selected = triggers[0];
+    const replacement = openDecision(state, selected, 1);
+
+    expect(staleLeaseOutcome({
+      state: replacement.state,
+      staleTrigger: selected,
+      selectedTrigger: selected,
+      replacementDecisionId: replacement.context.decision_id,
+      providerRequests: [],
     })).toBe("dropped");
   });
 
@@ -522,10 +510,23 @@ describe("stale lease recovery audit", () => {
 
 describe("apt4.0 mock provider liveness", () => {
   it("advances a fixed-seed run without repeated NO_PATH or ILLEGAL_ACTION decisions", async () => {
-    const provider = new MockProvider("normal");
+    const rawProvider = new MockProvider("normal");
+    const providerRequests: ProviderRequestRecord[] = [];
+    const provider: ProposalProvider & { readonly requestCount: number } = {
+      id: rawProvider.id,
+      get requestCount() {
+        return rawProvider.requestCount;
+      },
+      async request(context, repair) {
+        providerRequests.push({
+          decisionId: context.decision_id,
+          repairKind: repair?.kind ?? null,
+        });
+        return await rawProvider.request(context, repair);
+      },
+    };
     const rejections: Rejection[] = [];
     const staleLeaseAudits: StaleLeaseAudit[] = [];
-    const invalidatedSourceSnapshots: InvalidatedSourceSnapshots = new Map();
     let state = createBuiltInSample("5f2c9a7e13b40d68");
     const initialTick = state.world.sim_tick;
     const resumeTicks = [1086, 1092, 1487, 1610];
@@ -562,9 +563,9 @@ describe("apt4.0 mock provider liveness", () => {
           state,
           decision,
           provider,
+          providerRequests,
           rejections,
           staleLeaseAudits,
-          invalidatedSourceSnapshots,
           nextSequence,
         );
       }
