@@ -525,16 +525,15 @@ describe("apt4.0 mock provider liveness", () => {
         runId: "run_builtinsample",
         expectedStaleLeaseCounts: null,
       },
-      // Seed afd9d6906cdb1637040f89d14d363d08 under rs_m6.2 reaches a
-      // real shared-object conflict at tick 1316: Xiaoqing's fridge action
-      // commits before Wenwen's concurrently opened lease, which then retries.
-      // The map has no RNG tie in this window, while MockProvider hashes run_id
-      // through context_digest, so the run identity is pinned with the seed too.
+      // Seed 8f1b1ade783036de (16 hex digits, as the save contract requires)
+      // under rs_m6.2 reaches three real stale-lease conflicts within 600
+      // ticks, each recovered by a retry. MockProvider hashes run_id through
+      // context_digest, so the run identity is pinned with the seed too.
       {
-        fixedSeed: "afd9d6906cdb1637040f89d14d363d08",
+        fixedSeed: "8f1b1ade783036de",
         rulesetVersion: "rs_m6.2",
-        runId: "run_afd9d6906cdb",
-        expectedStaleLeaseCounts: { retried: 1, superseded: 0, dropped: 0 },
+        runId: "run_8f1b1ade7830",
+        expectedStaleLeaseCounts: { retried: 3, superseded: 0, dropped: 0 },
       },
     ] as const;
     for (const trajectory of trajectories) {
