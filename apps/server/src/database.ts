@@ -40,6 +40,10 @@ interface RunRow {
   writer_evidence_json: string | null;
   writer_started: number;
   decision_order_high_water: number;
+  paid_dispatch_state: PaidDispatchState | null;
+  paid_dispatch_cutover_usage_json: string | null;
+  paid_dispatch_cutover_decision_order: number | null;
+  paid_dispatch_upgraded_at: string | null;
 }
 
 interface DecisionRow {
@@ -103,6 +107,7 @@ export type WriterEvidence =
     };
 
 export type SchedulerMode = "paid" | "mock";
+export type PaidDispatchState = "legacy" | "enabled" | "blocked";
 
 /** The immutable version selection pinned to a run, including 1.1 indexes kept internally in slice A. */
 export interface KnownRunVersions {
@@ -138,6 +143,8 @@ interface BudgetRow {
   awaiting_resume: number;
   latched_exhausted_limits_json: string;
   legacy_overlap_unresolved: number;
+  legacy_coverage_json: string;
+  dispatch_bound_disabled: number;
 }
 
 interface BudgetRequestRow {
@@ -173,6 +180,7 @@ interface BudgetRequestRow {
   receipt_outcome: DispatchReceipt["outcome"] | null;
   pricing_rate_source: PricingEvidence["rate_source"];
   pricing_token_source: PricingEvidence["token_source"];
+  writer_version: string;
   reservation_response_json: string;
   settlement_hash: string | null;
   settlement_request_json: string | null;
@@ -197,6 +205,10 @@ export interface StoredRun {
   readonly writerEvidence: WriterEvidence | undefined;
   readonly writerStarted: boolean;
   readonly decisionOrderHighWater: number;
+  readonly paidDispatchState: PaidDispatchState;
+  readonly paidDispatchCutoverUsage: UsageReport | undefined;
+  readonly paidDispatchCutoverDecisionOrder: number | undefined;
+  readonly paidDispatchUpgradedAt: string | undefined;
 }
 
 export interface StoredDecision {
@@ -319,6 +331,13 @@ export interface NewBudgetReservation {
   readonly retryOfRequestId: string | null;
   readonly dispatch?: PaidDispatch | null;
   readonly createdAt: string;
+  readonly authority?: {
+    readonly playerId: string;
+    readonly lockEpoch: number;
+    readonly actorId: string;
+    readonly timelineId: string;
+    readonly nowMs: number;
+  };
 }
 
 export type ReserveBudgetResult =
@@ -331,9 +350,13 @@ export type ReserveBudgetResult =
         | "pending"
         | "insufficient_balance"
         | "exhausted"
-       | "rate_cap"
-       | "decision_allowance"
-       | "transport_retry";
+        | "rate_cap"
+        | "decision_allowance"
+        | "transport_retry"
+        | "bound_disabled"
+        | "run_locked"
+        | "decision_not_found"
+        | "decision_expired";
       readonly status: BudgetStatus;
       readonly blockedBy: readonly BudgetDimension[];
       readonly retryAfterMs?: number;
@@ -552,6 +575,12 @@ function parseRun(row: RunRow): StoredRun {
     writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
     writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
     decisionOrderHighWater: row.decision_order_high_water,
+    paidDispatchState: row.paid_dispatch_state ?? "legacy",
+    paidDispatchCutoverUsage: row.paid_dispatch_cutover_usage_json === null
+      ? undefined
+      : JSON.parse(row.paid_dispatch_cutover_usage_json) as UsageReport,
+    paidDispatchCutoverDecisionOrder: row.paid_dispatch_cutover_decision_order ?? undefined,
+    paidDispatchUpgradedAt: row.paid_dispatch_upgraded_at ?? undefined,
   };
 }
 
@@ -685,7 +714,11 @@ export class GameDatabase {
         initial_starts_json TEXT,
         writer_evidence_json TEXT,
         writer_started INTEGER NOT NULL DEFAULT 0,
-        decision_order_high_water INTEGER NOT NULL DEFAULT 0
+        decision_order_high_water INTEGER NOT NULL DEFAULT 0,
+        paid_dispatch_state TEXT NOT NULL DEFAULT 'legacy',
+        paid_dispatch_cutover_usage_json TEXT,
+        paid_dispatch_cutover_decision_order INTEGER,
+        paid_dispatch_upgraded_at TEXT
       );
       CREATE TABLE IF NOT EXISTS events (
         run_id TEXT NOT NULL,
@@ -773,6 +806,8 @@ export class GameDatabase {
         awaiting_resume INTEGER NOT NULL DEFAULT 0,
         latched_exhausted_limits_json TEXT NOT NULL DEFAULT '[]',
         legacy_overlap_unresolved INTEGER NOT NULL DEFAULT 0,
+        legacy_coverage_json TEXT NOT NULL DEFAULT '{"schema_version":"cog.v1","calls":0,"input_tokens":0,"output_tokens":0}',
+        dispatch_bound_disabled INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS budget_requests (
@@ -809,6 +844,7 @@ export class GameDatabase {
         receipt_outcome TEXT,
         pricing_rate_source TEXT NOT NULL DEFAULT 'pinned',
         pricing_token_source TEXT NOT NULL DEFAULT 'estimated',
+        writer_version TEXT NOT NULL DEFAULT 'cogv1-d',
         reservation_response_json TEXT NOT NULL,
         settlement_hash TEXT,
         settlement_request_json TEXT,
@@ -842,6 +878,10 @@ export class GameDatabase {
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "paid_dispatch_state", "TEXT NOT NULL DEFAULT 'legacy'");
+    this.ensureColumn("runs", "paid_dispatch_cutover_usage_json", "TEXT");
+    this.ensureColumn("runs", "paid_dispatch_cutover_decision_order", "INTEGER");
+    this.ensureColumn("runs", "paid_dispatch_upgraded_at", "TEXT");
     this.raw.prepare(
       "UPDATE runs SET writer_started = 1 WHERE writer_evidence_json IS NOT NULL",
     ).run();
@@ -870,6 +910,12 @@ export class GameDatabase {
       "legacy_overlap_unresolved",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    this.ensureColumn(
+      "run_budgets",
+      "legacy_coverage_json",
+      "TEXT NOT NULL DEFAULT '" + JSON.stringify(EMPTY_USAGE) + "'",
+    );
+    this.ensureColumn("run_budgets", "dispatch_bound_disabled", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("budget_requests", "actual_input_tokens", "INTEGER");
     this.ensureColumn("budget_requests", "actual_output_tokens", "INTEGER");
     this.ensureColumn("budget_requests", "actual_cache_read_input_tokens", "INTEGER");
@@ -904,6 +950,7 @@ export class GameDatabase {
       "pricing_token_source",
       "TEXT NOT NULL DEFAULT 'unknown'",
     );
+    this.ensureColumn("budget_requests", "writer_version", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("budget_requests", "settlement_request_json", "TEXT");
     if (maxTokensAdded) {
       this.raw.prepare("UPDATE run_budgets SET max_tokens = ?")
@@ -995,6 +1042,7 @@ export class GameDatabase {
       "transport_order INTEGER, body_digest TEXT, provider_response_id TEXT, receipt_outcome TEXT, " +
       "pricing_rate_source TEXT NOT NULL DEFAULT 'unverified', " +
       "pricing_token_source TEXT NOT NULL DEFAULT 'unknown', " +
+      "writer_version TEXT NOT NULL DEFAULT '', " +
       "reservation_response_json TEXT NOT NULL, settlement_hash TEXT, " +
       "settlement_request_json TEXT, settlement_response_json TEXT, " +
       "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, " +
@@ -1009,7 +1057,7 @@ export class GameDatabase {
       "cache_read_price_nanos, cache_write_price_nanos, dispatch_claimed_at, request_variant, " +
       "retry_of_request_id, dispatch_json, cause_id, semantic_attempt, transport_order, body_digest, " +
       "provider_response_id, receipt_outcome, pricing_rate_source, pricing_token_source, " +
-      "reservation_response_json, settlement_hash, settlement_request_json, " +
+      "writer_version, reservation_response_json, settlement_hash, settlement_request_json, " +
       "settlement_response_json, created_at, updated_at) SELECT " +
       "run_id, request_id, decision_id, request_hash, request_json, model, price_table_version, " +
       "input_tokens_upper_bound, max_output_tokens, reserved_usd_nanos, state, actual_usd_nanos, " +
@@ -1018,7 +1066,7 @@ export class GameDatabase {
       "cache_read_price_nanos, cache_write_price_nanos, dispatch_claimed_at, request_variant, " +
       "retry_of_request_id, dispatch_json, cause_id, semantic_attempt, transport_order, body_digest, " +
       "provider_response_id, receipt_outcome, pricing_rate_source, pricing_token_source, " +
-      "reservation_response_json, settlement_hash, settlement_request_json, " +
+      "writer_version, reservation_response_json, settlement_hash, settlement_request_json, " +
       "settlement_response_json, created_at, updated_at FROM budget_requests_before_dispatch_v1;" +
       "DROP TABLE budget_requests_before_dispatch_v1;" +
       "COMMIT;",
@@ -1030,7 +1078,7 @@ export class GameDatabase {
       "SELECT rowid AS request_rowid, model, price_table_version, input_tokens_upper_bound, state, " +
       "input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos, " +
       "actual_input_tokens, actual_output_tokens, actual_cache_read_input_tokens, " +
-      "actual_cache_write_input_tokens, pricing_rate_source FROM budget_requests",
+      "actual_cache_write_input_tokens, pricing_rate_source, writer_version FROM budget_requests",
     ).all() as Array<{
       request_rowid: number;
       model: string;
@@ -1046,6 +1094,7 @@ export class GameDatabase {
       actual_cache_read_input_tokens: number | null;
       actual_cache_write_input_tokens: number | null;
       pricing_rate_source: string;
+      writer_version: string;
     }>;
     const update = this.raw.prepare(
       "UPDATE budget_requests SET input_price_nanos = ?, output_price_nanos = ?, " +
@@ -1054,19 +1103,22 @@ export class GameDatabase {
     );
     const transaction = this.raw.transaction(() => {
       for (const row of rows) {
-        const hasFourPinnedRates = !ratesWereAdded &&
+        const hasFourStoredRates = !ratesWereAdded &&
           row.input_price_nanos > 0 &&
           row.output_price_nanos > 0 &&
           row.cache_read_price_nanos > 0 &&
           row.cache_write_price_nanos > 0;
-        const historical = hasFourPinnedRates
+        const hasWriterEvidence = row.writer_version === "cogv1-d" &&
+          (row.pricing_rate_source === "pinned" ||
+            row.pricing_rate_source === "historical_table");
+        const historical = hasWriterEvidence
           ? undefined
           : this.#legacyRatesForModel(
               row.model,
               row.price_table_version,
               row.input_tokens_upper_bound,
             );
-        const rates = hasFourPinnedRates
+        const rates = hasFourStoredRates && hasWriterEvidence
           ? {
               input: row.input_price_nanos,
               output: row.output_price_nanos,
@@ -1074,21 +1126,17 @@ export class GameDatabase {
               cacheWrite: row.cache_write_price_nanos,
             }
           : historical ?? {
-              input: row.input_price_nanos,
-              output: row.output_price_nanos,
-              cacheRead: row.cache_read_price_nanos,
-              cacheWrite: row.cache_write_price_nanos,
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
             };
         const rateSource: PricingEvidence["rate_source"] =
-          row.pricing_rate_source === "pinned" ||
-          row.pricing_rate_source === "historical_table" ||
-          row.pricing_rate_source === "unverified"
-            ? row.pricing_rate_source
-            : hasFourPinnedRates
-              ? "pinned"
-              : historical === undefined
-                ? "unverified"
-                : "historical_table";
+          hasFourStoredRates && hasWriterEvidence
+            ? row.pricing_rate_source as "pinned" | "historical_table"
+            : historical === undefined
+              ? "unverified"
+              : "historical_table";
         const hasReportedTokens = row.actual_input_tokens !== null &&
           row.actual_output_tokens !== null &&
           row.actual_cache_read_input_tokens !== null &&
@@ -1114,6 +1162,10 @@ export class GameDatabase {
     readonly usedCalls: number;
     readonly usdNanos: number;
     readonly tokens: number;
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly cacheReadInputTokens: number;
+    readonly cacheWriteInputTokens: number;
   } {
     const row = this.raw.prepare(
       "SELECT COUNT(*) AS used_calls, " +
@@ -1126,13 +1178,33 @@ export class GameDatabase {
       "AND actual_cache_write_input_tokens IS NOT NULL " +
       "THEN actual_input_tokens + actual_output_tokens + " +
       "actual_cache_read_input_tokens + actual_cache_write_input_tokens ELSE 0 END " +
-      "ELSE input_tokens_upper_bound + max_output_tokens END), 0) AS tokens " +
+      "ELSE input_tokens_upper_bound + max_output_tokens END), 0) AS tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_input_tokens, 0) " +
+      "ELSE input_tokens_upper_bound END), 0) AS input_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_output_tokens, 0) " +
+      "ELSE max_output_tokens END), 0) AS output_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN " +
+      "COALESCE(actual_cache_read_input_tokens, 0) ELSE 0 END), 0) AS cache_read_input_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN " +
+      "COALESCE(actual_cache_write_input_tokens, 0) ELSE 0 END), 0) AS cache_write_input_tokens " +
       "FROM budget_requests WHERE run_id = ?",
-    ).get(runId) as { used_calls: number; usd_nanos: number; tokens: number };
+    ).get(runId) as {
+      used_calls: number;
+      usd_nanos: number;
+      tokens: number;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_input_tokens: number;
+      cache_write_input_tokens: number;
+    };
     return {
       usedCalls: row.used_calls,
       usdNanos: row.usd_nanos,
       tokens: row.tokens,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      cacheReadInputTokens: row.cache_read_input_tokens,
+      cacheWriteInputTokens: row.cache_write_input_tokens,
     };
   }
 
@@ -1157,9 +1229,10 @@ export class GameDatabase {
     );
     const update = this.raw.prepare(
       "UPDATE run_budgets SET baseline_calls = ?, baseline_usd_nanos = ?, " +
-      "baseline_input_tokens = ?, baseline_output_tokens = 0, " +
-      "baseline_cache_read_input_tokens = 0, baseline_cache_write_input_tokens = 0, " +
-      "usage_baseline_migrated = 1, legacy_overlap_unresolved = ? WHERE run_id = ?",
+      "baseline_input_tokens = ?, baseline_output_tokens = ?, " +
+      "baseline_cache_read_input_tokens = ?, baseline_cache_write_input_tokens = ?, " +
+      "usage_baseline_migrated = 1, legacy_overlap_unresolved = ?, " +
+      "legacy_coverage_json = ? WHERE run_id = ?",
     );
     const transaction = this.raw.transaction(() => {
       for (const row of rows) {
@@ -1190,12 +1263,14 @@ export class GameDatabase {
           usage.calls > 0 || usageCostNanos > 0 || usageTokenTotal(usage) > 0
         );
         update.run(
-          unresolved ? usage.calls : Math.max(0, usage.calls - commitments.usedCalls),
-          unresolved ? usageCostNanos : Math.max(0, usageCostNanos - commitments.usdNanos),
-          unresolved
-            ? usageTokenTotal(usage)
-            : Math.max(0, usageTokenTotal(usage) - commitments.tokens),
+          Math.max(0, usage.calls - commitments.usedCalls),
+          Math.max(0, usageCostNanos - commitments.usdNanos),
+          Math.max(0, usage.input_tokens - commitments.inputTokens),
+          Math.max(0, usage.output_tokens - commitments.outputTokens),
+          Math.max(0, (usage.cache_read_input_tokens ?? 0) - commitments.cacheReadInputTokens),
+          Math.max(0, (usage.cache_write_input_tokens ?? 0) - commitments.cacheWriteInputTokens),
           Number(unresolved),
+          JSON.stringify(unresolved ? EMPTY_USAGE : usage),
           row.run_id,
         );
       }
@@ -1334,17 +1409,30 @@ export class GameDatabase {
     return transaction();
   }
 
-  updateUsage(runId: string, usage: UsageReport): void {
-    const transaction = this.raw.transaction(() => {
+  updateUsage(runId: string, usage: UsageReport): boolean {
+    const transaction = this.raw.transaction((): boolean => {
       const run = this.raw.prepare("SELECT usage_json FROM runs WHERE run_id = ?")
         .get(runId) as { usage_json: string } | undefined;
-      if (run === undefined) return;
+      if (run === undefined) return false;
       const merged = monotonicUsage(JSON.parse(run.usage_json) as UsageReport, usage);
+      const values = [
+        merged.calls,
+        merged.input_tokens,
+        merged.output_tokens,
+        merged.cache_read_input_tokens ?? 0,
+        merged.cache_write_input_tokens ?? 0,
+      ];
+      const tokenTotal = usageTokenTotal(merged);
+      const costNanos = this.#legacyUsageCostNanos(merged);
+      if (!values.every((value) => Number.isSafeInteger(value) && value >= 0) ||
+          !Number.isSafeInteger(tokenTotal) || !Number.isSafeInteger(costNanos)) {
+        return false;
+      }
       this.raw.prepare("UPDATE runs SET usage_json = ? WHERE run_id = ?")
         .run(JSON.stringify(merged), runId);
       const baseline = this.raw.prepare("SELECT * FROM run_budgets WHERE run_id = ?")
         .get(runId) as BudgetRow | undefined;
-      if (baseline === undefined) return;
+      if (baseline === undefined) return true;
       const commitments = this.budgetCommitmentsUnsafe(runId);
       const requestCount = this.raw.prepare(
         "SELECT COUNT(*) AS count FROM budget_requests WHERE run_id = ?",
@@ -1357,7 +1445,8 @@ export class GameDatabase {
           "baseline_output_tokens = MAX(baseline_output_tokens, ?), " +
           "baseline_cache_read_input_tokens = MAX(baseline_cache_read_input_tokens, ?), " +
           "baseline_cache_write_input_tokens = MAX(baseline_cache_write_input_tokens, ?), " +
-          "usage_baseline_migrated = 1 WHERE run_id = ?",
+          "usage_baseline_migrated = 1, legacy_overlap_unresolved = 0, " +
+          "legacy_coverage_json = ? WHERE run_id = ?",
         ).run(
           merged.calls,
           this.#legacyUsageCostNanos(merged),
@@ -1365,43 +1454,78 @@ export class GameDatabase {
           merged.output_tokens,
           merged.cache_read_input_tokens ?? 0,
           merged.cache_write_input_tokens ?? 0,
+          JSON.stringify(merged),
           runId,
         );
-        return;
+        this.budgetStatusUnsafe(runId);
+        return true;
       }
-      const currentBaselineTokens = baseline.baseline_input_tokens + baseline.baseline_output_tokens +
-        baseline.baseline_cache_read_input_tokens + baseline.baseline_cache_write_input_tokens;
-      const accountedCalls = baseline.baseline_calls + commitments.usedCalls;
-      const accountedUsdNanos = baseline.baseline_usd_nanos + commitments.usdNanos;
-      const accountedTokens = currentBaselineTokens + commitments.tokens;
-      const ambiguousOverlap = merged.calls > accountedCalls ||
-        this.#legacyUsageCostNanos(merged) > accountedUsdNanos ||
-        usageTokenTotal(merged) > accountedTokens;
-      if (ambiguousOverlap) {
-        this.raw.prepare(
-          "UPDATE run_budgets SET baseline_calls = MAX(baseline_calls, ?), " +
-          "baseline_usd_nanos = MAX(baseline_usd_nanos, ?), " +
-          "baseline_input_tokens = MAX(baseline_input_tokens, ?), " +
-          "baseline_output_tokens = MAX(baseline_output_tokens, ?), " +
-          "baseline_cache_read_input_tokens = MAX(baseline_cache_read_input_tokens, ?), " +
-          "baseline_cache_write_input_tokens = MAX(baseline_cache_write_input_tokens, ?), " +
-          "usage_baseline_migrated = 1, legacy_overlap_unresolved = 1 WHERE run_id = ?",
-        ).run(
-          merged.calls,
-          this.#legacyUsageCostNanos(merged),
-          merged.input_tokens,
-          merged.output_tokens,
-          merged.cache_read_input_tokens ?? 0,
-          merged.cache_write_input_tokens ?? 0,
-          runId,
-        );
-      } else {
-        this.raw.prepare(
-          "UPDATE run_budgets SET usage_baseline_migrated = 1 WHERE run_id = ?",
-        ).run(runId);
-      }
+      void baseline;
+      void commitments;
+      this.reconcileLegacyUsageUnsafe(runId, merged);
+      this.budgetStatusUnsafe(runId);
+      return true;
     });
-    transaction();
+    return transaction.immediate();
+  }
+
+  private reconcileLegacyUsageUnsafe(runId: string, suppliedMirror?: UsageReport): void {
+    const row = this.raw.prepare(
+      "SELECT budgets.*, runs.usage_json FROM run_budgets AS budgets " +
+      "JOIN runs ON runs.run_id = budgets.run_id WHERE budgets.run_id = ?",
+    ).get(runId) as (BudgetRow & { usage_json: string }) | undefined;
+    if (row === undefined) return;
+    const mirror = suppliedMirror ?? JSON.parse(row.usage_json) as UsageReport;
+    const requestTotals = this.raw.prepare(
+      "SELECT COUNT(*) AS calls, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN actual_usd_nanos ELSE 0 END), 0) AS usd_nanos, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_input_tokens, 0) ELSE 0 END), 0) AS input_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_output_tokens, 0) ELSE 0 END), 0) AS output_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_cache_read_input_tokens, 0) ELSE 0 END), 0) AS cache_read_input_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_cache_write_input_tokens, 0) ELSE 0 END), 0) AS cache_write_input_tokens, " +
+      "COALESCE(SUM(CASE WHEN state = 'settled' THEN 0 ELSE 1 END), 0) AS unsettled " +
+      "FROM budget_requests WHERE run_id = ?",
+    ).get(runId) as {
+      calls: number;
+      usd_nanos: number;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_input_tokens: number;
+      cache_write_input_tokens: number;
+      unsettled: number;
+    };
+    if (requestTotals.unsettled === 0) {
+      this.raw.prepare(
+        "UPDATE run_budgets SET baseline_calls = MAX(baseline_calls, ?), " +
+        "baseline_usd_nanos = MAX(baseline_usd_nanos, ?), " +
+        "baseline_input_tokens = MAX(baseline_input_tokens, ?), " +
+        "baseline_output_tokens = MAX(baseline_output_tokens, ?), " +
+        "baseline_cache_read_input_tokens = MAX(baseline_cache_read_input_tokens, ?), " +
+        "baseline_cache_write_input_tokens = MAX(baseline_cache_write_input_tokens, ?), " +
+        "usage_baseline_migrated = 1, legacy_overlap_unresolved = 0, " +
+        "legacy_coverage_json = ? WHERE run_id = ?",
+      ).run(
+        Math.max(0, mirror.calls - requestTotals.calls),
+        Math.max(0, this.#legacyUsageCostNanos(mirror) - requestTotals.usd_nanos),
+        Math.max(0, mirror.input_tokens - requestTotals.input_tokens),
+        Math.max(0, mirror.output_tokens - requestTotals.output_tokens),
+        Math.max(0, (mirror.cache_read_input_tokens ?? 0) - requestTotals.cache_read_input_tokens),
+        Math.max(0, (mirror.cache_write_input_tokens ?? 0) - requestTotals.cache_write_input_tokens),
+        JSON.stringify(mirror),
+        runId,
+      );
+      return;
+    }
+    const coverage = JSON.parse(row.legacy_coverage_json) as UsageReport;
+    const advanced = mirror.calls > coverage.calls ||
+      mirror.input_tokens > coverage.input_tokens ||
+      mirror.output_tokens > coverage.output_tokens ||
+      (mirror.cache_read_input_tokens ?? 0) > (coverage.cache_read_input_tokens ?? 0) ||
+      (mirror.cache_write_input_tokens ?? 0) > (coverage.cache_write_input_tokens ?? 0);
+    this.raw.prepare(
+      "UPDATE run_budgets SET usage_baseline_migrated = 1, " +
+      "legacy_overlap_unresolved = MAX(legacy_overlap_unresolved, ?) WHERE run_id = ?",
+    ).run(Number(advanced), runId);
   }
 
   budgetStatus(runId: string): BudgetStatus {
@@ -1418,7 +1542,65 @@ export class GameDatabase {
     return transaction();
   }
 
-  resumeBudget(runId: string): ResumeBudgetResult {
+  enablePaidDispatch(
+    runId: string,
+    playerId: string,
+    lockEpoch: number,
+    upgradedAt: string,
+  ): "enabled" | "blocked" | "missing" | "locked" {
+    const transaction = this.raw.transaction((): "enabled" | "blocked" | "missing" | "locked" => {
+      const run = this.raw.prepare(
+        "SELECT player_id, lock_epoch, usage_json, decision_order_high_water, paid_dispatch_state " +
+        "FROM runs WHERE run_id = ?",
+      ).get(runId) as {
+        player_id: string;
+        lock_epoch: number;
+        usage_json: string;
+        decision_order_high_water: number;
+        paid_dispatch_state: PaidDispatchState | null;
+      } | undefined;
+      if (run === undefined || run.player_id !== playerId) return "missing";
+      if (run.lock_epoch === 0 || run.lock_epoch !== lockEpoch) return "locked";
+      if (run.paid_dispatch_state === "enabled") return "enabled";
+      if (run.paid_dispatch_state === "blocked") return "blocked";
+      const budget = this.raw.prepare(
+        "SELECT legacy_overlap_unresolved FROM run_budgets WHERE run_id = ?",
+      ).get(runId) as { legacy_overlap_unresolved: number } | undefined;
+      const nextState: PaidDispatchState = budget?.legacy_overlap_unresolved === 1
+        ? "blocked"
+        : "enabled";
+      if (nextState === "enabled") {
+        this.raw.prepare(
+          "UPDATE budget_requests SET state = 'usage_unknown', pricing_token_source = 'unknown' " +
+          "WHERE run_id = ? AND dispatch_json IS NULL AND state = 'reserved'",
+        ).run(runId);
+      }
+      this.raw.prepare(
+        "UPDATE runs SET paid_dispatch_state = ?, paid_dispatch_cutover_usage_json = ?, " +
+        "paid_dispatch_cutover_decision_order = ?, paid_dispatch_upgraded_at = ? WHERE run_id = ?",
+      ).run(
+        nextState,
+        run.usage_json,
+        run.decision_order_high_water,
+        upgradedAt,
+        runId,
+      );
+      return nextState;
+    });
+    return transaction.immediate();
+  }
+
+  hasBudgetRequestForDecision(runId: string, decisionId: string): boolean {
+    const row = this.raw.prepare(
+      "SELECT 1 AS found FROM budget_requests WHERE run_id = ? AND decision_id = ? LIMIT 1",
+    ).get(runId, decisionId) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  resumeBudget(
+    runId: string,
+    nextReservation?: { readonly usdNanos: number; readonly tokens: number },
+  ): ResumeBudgetResult {
     const transaction = this.raw.transaction((): ResumeBudgetResult => {
       const status = this.budgetStatusUnsafe(runId);
       if (status.hardStopped || status.awaitingResume && status.exhaustedLimits.length > 0) {
@@ -1445,13 +1627,28 @@ export class GameDatabase {
           blockedBy: pending.length > 0 ? pending : ["usd"],
         };
       }
+      if (nextReservation !== undefined) {
+        const blockedBy: BudgetDimension[] = [
+          ...(status.availableCalls < 1 ? ["calls" as const] : []),
+          ...(status.availableUsdNanos < nextReservation.usdNanos ? ["usd" as const] : []),
+          ...(status.availableTokens < nextReservation.tokens ? ["tokens" as const] : []),
+        ];
+        if (blockedBy.length > 0) {
+          return {
+            kind: "unavailable",
+            reason: "exhausted",
+            status,
+            blockedBy,
+          };
+        }
+      }
       this.raw.prepare(
         "UPDATE run_budgets SET awaiting_resume = 0, hard_stopped = 0, " +
         "latched_exhausted_limits_json = '[]' WHERE run_id = ?",
       ).run(runId);
       return { kind: "resumed", status: this.budgetStatusUnsafe(runId) };
     });
-    return transaction();
+    return transaction.immediate();
   }
 
   budgetRequests(runId: string): BudgetReservationRecord[] {
@@ -1480,7 +1677,18 @@ export class GameDatabase {
     return row.attempts;
   }
 
-  private semanticAttemptCountUnsafe(runId: string, decisionId: string): number {
+  private semanticAttemptCountUnsafe(
+    runId: string,
+    decisionId: string,
+    causeId: string | null,
+  ): number {
+    if (causeId !== null) {
+      const paid = this.raw.prepare(
+        "SELECT COUNT(*) AS count FROM budget_requests WHERE run_id = ? " +
+        "AND cause_id = ? AND request_variant = 'initial'",
+      ).get(runId, causeId) as { count: number };
+      return paid.count;
+    }
     const initial = this.raw.prepare(
       "SELECT COUNT(*) AS count FROM budget_requests AS request " +
       "JOIN decisions AS candidate ON candidate.decision_id = request.decision_id " +
@@ -1529,11 +1737,57 @@ export class GameDatabase {
     responseFor: (status: BudgetStatus) => string,
   ): ReserveBudgetResult {
     const transaction = this.raw.transaction((): ReserveBudgetResult => {
+      if (reservation.authority !== undefined) {
+        const run = this.raw.prepare(
+          "SELECT player_id, lock_epoch, timeline_id FROM runs WHERE run_id = ?",
+        ).get(reservation.runId) as {
+          player_id: string;
+          lock_epoch: number;
+          timeline_id: string;
+        } | undefined;
+        if (run === undefined || run.player_id !== reservation.authority.playerId ||
+            run.lock_epoch !== reservation.authority.lockEpoch ||
+            run.timeline_id !== reservation.authority.timelineId) {
+          if (run === undefined) throw new Error("Run disappeared during budget reservation.");
+          return {
+            kind: "unavailable",
+            reason: "run_locked",
+            status: this.budgetStatusUnsafe(reservation.runId),
+            blockedBy: [],
+          };
+        }
+      }
       const existing = this.getBudgetRequest(reservation.runId, reservation.requestId);
       if (existing !== undefined) {
         return existing.requestHash === reservation.requestHash
           ? { kind: "replayed", record: existing }
           : { kind: "conflict" };
+      }
+      if (reservation.authority !== undefined) {
+        const decision = this.raw.prepare(
+          "SELECT actor_id, status, expires_at_ms, timeline_id FROM decisions " +
+          "WHERE run_id = ? AND decision_id = ?",
+        ).get(reservation.runId, reservation.decisionId) as {
+          actor_id: string;
+          status: DecisionRow["status"];
+          expires_at_ms: number;
+          timeline_id: string;
+        } | undefined;
+        const reason = decision === undefined ||
+            decision.actor_id !== reservation.authority.actorId ||
+            decision.timeline_id !== reservation.authority.timelineId
+          ? "decision_not_found" as const
+          : decision.status !== "open" || reservation.authority.nowMs > decision.expires_at_ms
+            ? "decision_expired" as const
+            : undefined;
+        if (reason !== undefined) {
+          return {
+            kind: "unavailable",
+            reason,
+            status: this.budgetStatusUnsafe(reservation.runId),
+            blockedBy: [],
+          };
+        }
       }
       const dispatch = reservation.dispatch ?? null;
       const before = this.budgetStatusUnsafe(reservation.runId);
@@ -1545,18 +1799,33 @@ export class GameDatabase {
           blockedBy: ["calls", "usd", "tokens"],
         };
       }
+      const bound = this.raw.prepare(
+        "SELECT dispatch_bound_disabled FROM run_budgets WHERE run_id = ?",
+      ).get(reservation.runId) as { dispatch_bound_disabled: number };
+      if (dispatch !== null && bound.dispatch_bound_disabled === 1) {
+        return {
+          kind: "unavailable",
+          reason: "bound_disabled",
+          status: before,
+          blockedBy: [],
+        };
+      }
       if (before.awaitingResume || before.hardStopped) {
         return {
           kind: "unavailable",
           reason: "exhausted",
           status: before,
-          blockedBy: before.latchedExhaustedLimits.length > 0
-            ? before.latchedExhaustedLimits
-            : before.exhaustedLimits,
+          blockedBy: before.exhaustedLimits.length > 0
+            ? before.exhaustedLimits
+            : before.latchedExhaustedLimits,
         };
       }
       if (reservation.requestVariant === "initial" &&
-          this.semanticAttemptCountUnsafe(reservation.runId, reservation.decisionId) >= maxDecisionCalls) {
+          this.semanticAttemptCountUnsafe(
+            reservation.runId,
+            reservation.decisionId,
+            dispatch?.cause_id ?? null,
+          ) >= maxDecisionCalls) {
         return {
           kind: "unavailable",
           reason: "decision_allowance",
@@ -1574,18 +1843,41 @@ export class GameDatabase {
               "SELECT COUNT(*) AS count FROM budget_requests " +
               "WHERE run_id = ? AND retry_of_request_id = ?",
             ).get(reservation.runId, reservation.retryOfRequestId) as { count: number };
+        const retryCount = dispatch === null
+          ? this.raw.prepare(
+              "SELECT COUNT(*) AS count FROM budget_requests WHERE run_id = ? " +
+              "AND decision_id = ? AND request_variant = ?",
+            ).get(
+              reservation.runId,
+              reservation.decisionId,
+              reservation.requestVariant,
+            ) as { count: number }
+          : this.raw.prepare(
+              "SELECT COUNT(*) AS count FROM budget_requests WHERE run_id = ? " +
+              "AND cause_id = ? AND semantic_attempt = ? AND request_variant = ?",
+            ).get(
+              reservation.runId,
+              dispatch.cause_id,
+              dispatch.semantic_attempt,
+              reservation.requestVariant,
+            ) as { count: number };
+        const retryLimitReached = reservation.requestVariant === "provider_retry"
+          ? retryCount.count >= 2
+          : retryCount.count >= 1;
+        const receiptMatches = reservation.requestVariant === "truncation_retry"
+          ? parent?.receiptOutcome === "max_tokens"
+          : parent?.receiptOutcome === "rate_limited" || parent?.receiptOutcome === "overloaded";
         if (parent === undefined ||
             parent.decisionId !== reservation.decisionId ||
             existingChild.count > 0 ||
+            retryLimitReached ||
+            !receiptMatches ||
+            (dispatch === null && parent.dispatch !== null) ||
             (dispatch !== null && (
               parent.dispatch === null ||
               parent.dispatch.cause_id !== dispatch.cause_id ||
               parent.dispatch.semantic_attempt !== dispatch.semantic_attempt ||
               parent.dispatch.transport_order + 1 !== dispatch.transport_order ||
-              (reservation.requestVariant === "truncation_retry"
-                ? parent.receiptOutcome !== "max_tokens"
-                : parent.receiptOutcome !== "rate_limited" &&
-                  parent.receiptOutcome !== "overloaded") ||
               (reservation.requestVariant === "provider_retry" && (
                 parent.dispatch.body_digest !== dispatch.body_digest ||
                 parent.model !== reservation.model ||
@@ -1600,13 +1892,36 @@ export class GameDatabase {
             blockedBy: [],
           };
         }
-      } else if (dispatch !== null && dispatch.transport_order !== 1) {
-        return {
-          kind: "unavailable",
-          reason: "transport_retry",
-          status: before,
-          blockedBy: [],
-        };
+      } else if (dispatch !== null) {
+        const previousSemantic = dispatch.semantic_attempt === 1
+          ? undefined
+          : this.raw.prepare(
+              "SELECT semantic_attempt, receipt_outcome FROM budget_requests " +
+              "WHERE run_id = ? AND cause_id = ? AND semantic_attempt = ? " +
+              "ORDER BY transport_order DESC LIMIT 1",
+            ).get(
+              reservation.runId,
+              dispatch.cause_id,
+              dispatch.semantic_attempt - 1,
+            ) as { semantic_attempt: number; receipt_outcome: string | null } | undefined;
+        const maxSemantic = this.raw.prepare(
+          "SELECT COALESCE(MAX(semantic_attempt), 0) AS attempt FROM budget_requests " +
+          "WHERE run_id = ? AND cause_id = ?",
+        ).get(reservation.runId, dispatch.cause_id) as { attempt: number };
+        const invalidSemanticStart = dispatch.semantic_attempt > 1 && (
+          maxSemantic.attempt !== dispatch.semantic_attempt - 1 ||
+          previousSemantic === undefined ||
+          previousSemantic.receipt_outcome !== "invalid_output" &&
+            previousSemantic.receipt_outcome !== "refused"
+        );
+        if (dispatch.transport_order !== 1 || invalidSemanticStart) {
+          return {
+            kind: "unavailable",
+            reason: "transport_retry",
+            status: before,
+            blockedBy: [],
+          };
+        }
       }
       if (dispatch !== null) {
         const claimed = this.raw.prepare(
@@ -1667,14 +1982,14 @@ export class GameDatabase {
         "input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos, " +
         "dispatch_claimed_at, request_variant, retry_of_request_id, dispatch_json, cause_id, " +
         "semantic_attempt, transport_order, body_digest, provider_response_id, receipt_outcome, " +
-        "pricing_rate_source, pricing_token_source, reservation_response_json, settlement_hash, " +
+        "pricing_rate_source, pricing_token_source, writer_version, reservation_response_json, settlement_hash, " +
         "settlement_request_json, settlement_response_json, created_at, updated_at) VALUES (" +
         "@runId, @requestId, @decisionId, @requestHash, @requestJson, @model, @priceTableVersion, " +
         "@inputTokensUpperBound, @maxOutputTokens, @reservedUsdNanos, 'reserved', NULL, NULL, NULL, " +
         "NULL, NULL, @inputPriceNanos, @outputPriceNanos, @cacheReadPriceNanos, " +
         "@cacheWritePriceNanos, @createdAt, @requestVariant, @retryOfRequestId, @dispatchJson, " +
         "@causeId, @semanticAttempt, @transportOrder, @bodyDigest, NULL, NULL, 'pinned', " +
-        "'estimated', '{}', NULL, NULL, NULL, @createdAt, @createdAt)",
+        "'estimated', 'cogv1-d', '{}', NULL, NULL, NULL, @createdAt, @createdAt)",
       ).run({
         ...reservation,
         dispatchJson: dispatch === null ? null : JSON.stringify(dispatch),
@@ -1691,7 +2006,7 @@ export class GameDatabase {
       ).run(responseJson, reservation.runId, reservation.requestId);
       return { kind: "created", status: after };
     });
-    return transaction();
+    return transaction.immediate();
   }
 
   settleBudget(
@@ -1705,13 +2020,6 @@ export class GameDatabase {
     const transaction = this.raw.transaction((): SettleBudgetResult => {
       const existing = this.getBudgetRequest(runId, requestId);
       if (existing === undefined) return { kind: "missing" };
-      if (existing.settlementHash === settlementHash &&
-          existing.settlementResponseJson !== null) {
-        return { kind: "replayed", record: existing };
-      }
-      if (existing.state === "settled") {
-        return { kind: "conflict" };
-      }
       const hasReportedTokens = actual.inputTokens !== null &&
         actual.outputTokens !== null &&
         actual.cacheReadInputTokens !== null &&
@@ -1720,8 +2028,26 @@ export class GameDatabase {
         existing.actualOutputTokens !== null &&
         existing.actualCacheReadInputTokens !== null &&
         existing.actualCacheWriteInputTokens !== null;
+      const reconcilesRecoveredRates = existing.state === "usage_unknown" &&
+        actual.usdNanos !== null &&
+        hasReportedTokens &&
+        existingHasReportedTokens &&
+        existing.actualInputTokens === actual.inputTokens &&
+        existing.actualOutputTokens === actual.outputTokens &&
+        existing.actualCacheReadInputTokens === actual.cacheReadInputTokens &&
+        existing.actualCacheWriteInputTokens === actual.cacheWriteInputTokens &&
+        (existing.settlementHash === settlementHash ||
+          existing.settlementRequestJson === actual.settlementRequestJson);
+      if (existing.settlementHash === settlementHash &&
+          existing.settlementResponseJson !== null &&
+          !reconcilesRecoveredRates) {
+        return { kind: "replayed", record: existing };
+      }
+      if (existing.state === "settled") {
+        return { kind: "conflict" };
+      }
       if (existing.state === "usage_unknown" &&
-          (!hasReportedTokens || existingHasReportedTokens)) {
+          (!hasReportedTokens || existingHasReportedTokens && !reconcilesRecoveredRates)) {
         return { kind: "conflict" };
       }
       if (existing.dispatch !== null &&
@@ -1777,6 +2103,21 @@ export class GameDatabase {
         runId,
         requestId,
       );
+      const actualTokens = actual.inputTokens === null || actual.outputTokens === null ||
+          actual.cacheReadInputTokens === null || actual.cacheWriteInputTokens === null
+        ? null
+        : actual.inputTokens + actual.outputTokens +
+          actual.cacheReadInputTokens + actual.cacheWriteInputTokens;
+      if (existing.dispatch !== null && actual.usdNanos !== null && (
+        actual.usdNanos > existing.reservedUsdNanos ||
+        actualTokens !== null &&
+          actualTokens > existing.inputTokensUpperBound + existing.maxOutputTokens
+      )) {
+        this.raw.prepare(
+          "UPDATE run_budgets SET dispatch_bound_disabled = 1 WHERE run_id = ?",
+        ).run(runId);
+      }
+      this.reconcileLegacyUsageUnsafe(runId);
       const status = this.budgetStatusUnsafe(runId);
       const updated = this.getBudgetRequest(runId, requestId);
       if (updated === undefined) throw new Error("Budget request disappeared during settlement.");
@@ -1824,6 +2165,8 @@ export class GameDatabase {
         awaiting_resume: 0,
         latched_exhausted_limits_json: "[]",
         legacy_overlap_unresolved: 0,
+        legacy_coverage_json: JSON.stringify(EMPTY_USAGE),
+        dispatch_bound_disabled: 0,
       };
     }
     const totals = this.raw.prepare(`
@@ -1848,11 +2191,25 @@ export class GameDatabase {
       settled_tokens: number;
       reserved_tokens: number;
     };
-    const settledUsdNanos = limits.baseline_usd_nanos + totals.settled_usd_nanos;
-    const settledTokens = limits.baseline_input_tokens + limits.baseline_output_tokens +
+    const mirrorRow = this.raw.prepare("SELECT usage_json FROM runs WHERE run_id = ?")
+      .get(runId) as { usage_json: string } | undefined;
+    const mirror = mirrorRow === undefined
+      ? EMPTY_USAGE
+      : JSON.parse(mirrorRow.usage_json) as UsageReport;
+    const mirrorUsdNanos = this.#legacyUsageCostNanos(mirror);
+    const baselineAndSettledUsdNanos = limits.baseline_usd_nanos + totals.settled_usd_nanos;
+    const settledUsdNanos = Math.max(
+      baselineAndSettledUsdNanos,
+      mirrorUsdNanos - totals.reserved_usd_nanos,
+    );
+    const baselineAndSettledTokens = limits.baseline_input_tokens + limits.baseline_output_tokens +
       limits.baseline_cache_read_input_tokens + limits.baseline_cache_write_input_tokens +
       totals.settled_tokens;
-    const usedCalls = limits.baseline_calls + totals.used_calls;
+    const settledTokens = Math.max(
+      baselineAndSettledTokens,
+      usageTokenTotal(mirror) - totals.reserved_tokens,
+    );
+    const usedCalls = Math.max(limits.baseline_calls + totals.used_calls, mirror.calls);
     const committedUsdNanos = settledUsdNanos + totals.reserved_usd_nanos;
     const committedTokens = settledTokens + totals.reserved_tokens;
     const exhaustedLimits: BudgetDimension[] = [
