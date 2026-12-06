@@ -18,7 +18,7 @@
 - 擦身點頭寫進例行活動描述，不算對話句、不開等候、不產生 `addressed`，不影響 `STALE_CONTEXT`。
 - `action_started` 文字說出活動與目標。健康日常 `source: rule`，模型失敗代決才 `source: fallback`。
 - 對話插話規則（`MAX_LINES_SINCE_SNAPSHOT = 3`、`isDecisionStale`）不動。
-- 測試：需求 85／86、爐位被占改拿點心、可達時會離開原地、耐受跨存讀（0.40 已排除仍排除）、點頭與 STALE 無關、分段等價（`advance(240)` vs 240 次單步 vs 不規則分段 vs 跨存讀，事件、鏈頭、`state_hash`、`rng_state`、耐受、待處理決策、預留全同）。
+- 測試：需求 85／86、爐位被占改拿點心、可達時會離開原地、耐受跨存讀（0.40 已排除仍排除）、點頭與 STALE 無關、分段等價依裁決 (C)，判準見 [04 的 M6 出口 (a)](../plan/04-roadmap-milestones.md) 與 [state-version-note](state-version-note.md)：四路比事件（只略過頂層 `state_version`）、`world_hash`、`rng_state`、耐受與旗標、待決清單、預留；不改契約、不改 `state_version` 編號。
 
 ### M6-S 後端（`apps/server/`），與 M6-E 共用介面，M6-E 介面定了就開工
 

@@ -19,12 +19,14 @@ import {
   type AdvanceRequest,
   type AdvanceResponse,
   type CharacterProfile,
+  type CommittedEvent,
   type CommitResult,
   type DecisionRequest,
   type ErrorCode,
   type ErrorResponse,
   type ModelOutput,
   type PendingDecision,
+  type Position,
   type SaveSnapshot,
   type UsageReport,
   type WorldConfig,
@@ -45,12 +47,15 @@ import {
   deferBusyPendingDecisions,
   entityVersion,
   isDecisionStale,
+  isDramaticPendingDecision,
   linesSinceSnapshot,
   issueDecision,
   nextEventChainHash,
   readyPendingDecisions,
+  rebuildEntertainmentTolerance,
   sha256,
   stateHash,
+  utf8Bytes,
   withStateHash,
   type CanonicalJsonValue,
   type DecisionRecord,
@@ -58,7 +63,14 @@ import {
   type InFlightAction,
 } from "@cog/engine";
 
-import { GameDatabase, type StoredDecision, type StoredRun } from "./database.js";
+import {
+  GameDatabase,
+  type BudgetRequestVariant,
+  type BudgetReservationRecord,
+  type BudgetStatus,
+  type StoredDecision,
+  type StoredRun,
+} from "./database.js";
 import { AppError, errorResponse, statusFor } from "./errors.js";
 
 export interface ServerClock {
@@ -71,6 +83,11 @@ export interface ServerOptions {
   readonly leaseSeconds?: number;
   readonly decisionGraceTicks?: number;
   readonly maxModelCalls?: number;
+  readonly budgetLimits?: {
+    readonly maxCalls?: number;
+    readonly maxUsd?: number;
+    readonly maxTokens?: number;
+  };
 }
 
 export type CogServer = FastifyInstance & { readonly gameDatabase: GameDatabase };
@@ -81,8 +98,59 @@ interface CreateRunBody {
   readonly seed?: string;
 }
 
+interface BudgetPermitRequest {
+  readonly schema_version: "cog.v1";
+  readonly decision_id: string;
+  readonly model: string;
+  readonly price_table_version: string;
+  readonly input_tokens_upper_bound: number;
+  readonly max_output_tokens: number;
+  readonly request_variant: BudgetRequestVariant;
+  readonly retry_of_request_id: string | null;
+}
+
+interface BudgetLimitsRequest {
+  readonly schema_version: "cog.v1";
+  readonly max_calls: number;
+  readonly max_usd: number;
+  readonly max_tokens: number;
+}
+
+interface BudgetSettlementRequest {
+  readonly schema_version: "cog.v1";
+  readonly status: "settled" | "usage_unknown";
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_input_tokens: number;
+  readonly cache_write_input_tokens: number;
+}
+
 const SESSION_COOKIE = "cog_session";
 const DEFAULT_SEED = "5f2c9a7e13b40d68";
+const NANOS_PER_USD = 1_000_000_000;
+const DEFAULT_BUDGET_MAX_CALLS = 600;
+const DEFAULT_BUDGET_MAX_USD = 0.5;
+const DEFAULT_BUDGET_MAX_TOKENS = 2_000_000;
+const SERVER_PRICE_TABLE_VERSION = "anthropic-2026-12-05";
+const SERVER_MODEL = "claude-haiku-5-5";
+const ROUTINE_MAX_OUTPUT_TOKENS = 400;
+const KEY_MAX_OUTPUT_TOKENS = 1_500;
+const PROVIDER_PROMPT_OVERHEAD_BYTES = 4_096;
+const TRUNCATION_REPAIR =
+  "The previous output was cut off at the token limit and could not be parsed. " +
+  "Return only one complete JSON object matching the response format, keeping every text field short.";
+
+const PRICE_TABLES: Readonly<Record<string, Readonly<Record<string, {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}>>>> = {
+  [SERVER_PRICE_TABLE_VERSION]: {
+    "claude-haiku-5-5": { input: 100, output: 500, cacheRead: 10, cacheWrite: 125 },
+    "claude-sonnet-5-5": { input: 2_000, output: 10_000, cacheRead: 100, cacheWrite: 2_500 },
+  },
+};
 
 function id(prefix: "run" | "dec" | "prp" | "sav" | "req" | "ply" | "ses"): string {
   return prefix + "_" + randomBytes(10).toString("hex");
@@ -117,6 +185,305 @@ function validateCreateRun(value: unknown): CreateRunBody {
     throw new AppError("SCHEMA_INVALID");
   }
   return { world_config: worldConfig, profiles, ...(seed === undefined ? {} : { seed }) };
+}
+
+function finiteInteger(value: unknown, maximum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
+}
+
+function validateBudgetPermit(value: unknown): BudgetPermitRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set([
+    "schema_version",
+    "decision_id",
+    "model",
+    "price_table_version",
+    "input_tokens_upper_bound",
+    "max_output_tokens",
+    "request_variant",
+    "retry_of_request_id",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  const requestVariant = value["request_variant"] ?? "initial";
+  const retryOfRequestId = value["retry_of_request_id"] ?? null;
+  if (value["schema_version"] !== "cog.v1" ||
+      typeof value["decision_id"] !== "string" || !/^dec_[0-9a-z]{10,32}$/u.test(value["decision_id"]) ||
+      typeof value["model"] !== "string" || value["model"].length < 1 || value["model"].length > 100 ||
+      typeof value["price_table_version"] !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]{0,79}$/u.test(value["price_table_version"]) ||
+      !finiteInteger(value["input_tokens_upper_bound"], 10_000_000) ||
+      !finiteInteger(value["max_output_tokens"], 100_000) ||
+      value["max_output_tokens"] === 0 ||
+      (requestVariant !== "initial" && requestVariant !== "truncation_retry") ||
+      (requestVariant === "initial" && retryOfRequestId !== null) ||
+      (requestVariant === "truncation_retry" &&
+        (typeof retryOfRequestId !== "string" ||
+          !/^[a-z0-9][a-z0-9._:-]{7,99}$/u.test(retryOfRequestId)))) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  priceForModel(value["model"]);
+  return {
+    schema_version: "cog.v1",
+    decision_id: value["decision_id"],
+    model: value["model"],
+    price_table_version: value["price_table_version"],
+    input_tokens_upper_bound: value["input_tokens_upper_bound"],
+    max_output_tokens: value["max_output_tokens"],
+    request_variant: requestVariant,
+    retry_of_request_id: retryOfRequestId,
+  } as BudgetPermitRequest;
+}
+
+function validateBudgetLimits(value: unknown): BudgetLimitsRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set(["schema_version", "max_calls", "max_usd", "max_tokens"]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  if (value["schema_version"] !== "cog.v1" ||
+      !finiteInteger(value["max_calls"], 10_000_000) ||
+      typeof value["max_usd"] !== "number" ||
+      !Number.isFinite(value["max_usd"]) ||
+      value["max_usd"] < 0 ||
+      value["max_usd"] > 1_000_000 ||
+      !finiteInteger(value["max_tokens"], 1_000_000_000)) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  return value as unknown as BudgetLimitsRequest;
+}
+
+function validateBudgetSettlement(value: unknown): BudgetSettlementRequest {
+  if (!isRecord(value)) throw new AppError("SCHEMA_INVALID");
+  const allowed = new Set([
+    "schema_version",
+    "status",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_write_input_tokens",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw new AppError("UNKNOWN_FIELD");
+  if (value["schema_version"] !== "cog.v1" ||
+      (value["status"] !== "settled" && value["status"] !== "usage_unknown")) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  if (value["status"] === "usage_unknown") {
+    if (Object.keys(value).some((key) => key.endsWith("_tokens"))) throw new AppError("SCHEMA_INVALID");
+    return {
+      schema_version: "cog.v1",
+      status: "usage_unknown",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+    };
+  }
+  const tokenFields = [
+    value["input_tokens"],
+    value["output_tokens"],
+    value["cache_read_input_tokens"],
+    value["cache_write_input_tokens"],
+  ];
+  if (!tokenFields.every((entry) => finiteInteger(entry, 10_000_000))) {
+    throw new AppError("SCHEMA_INVALID");
+  }
+  return value as unknown as BudgetSettlementRequest;
+}
+
+function priceForModel(model: string, priceTableVersion = SERVER_PRICE_TABLE_VERSION): {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+} {
+  const table = PRICE_TABLES[priceTableVersion];
+  if (table === undefined) throw new AppError("VERSION_UNSUPPORTED");
+  const prefix = Object.keys(table)
+    .sort((left, right) => right.length - left.length)
+    .find((candidate) => model.startsWith(candidate));
+  const price = prefix === undefined ? undefined : table[prefix];
+  if (price === undefined) throw new AppError("VERSION_UNSUPPORTED");
+  return price;
+}
+
+interface AuthoritativeBudgetRequest {
+  readonly model: string;
+  readonly priceTableVersion: string;
+  readonly requestVariant: BudgetRequestVariant;
+  readonly retryOfRequestId: string | null;
+  readonly inputTokensUpperBound: number;
+  readonly maxOutputTokens: number;
+  readonly reservedUsdNanos: number;
+  readonly reservedTokens: number;
+  readonly price: ReturnType<typeof priceForModel>;
+}
+
+function authoritativeBudgetRequest(
+  decision: StoredDecision,
+  requestVariant: BudgetRequestVariant,
+  retryOfRequestId: string | null,
+): AuthoritativeBudgetRequest {
+  const model = SERVER_MODEL;
+  const priceTableVersion = SERVER_PRICE_TABLE_VERSION;
+  const price = priceForModel(model, priceTableVersion);
+  const initialMaxOutputTokens = decision.reason === "thread_beat"
+    ? KEY_MAX_OUTPUT_TOKENS
+    : ROUTINE_MAX_OUTPUT_TOKENS;
+  const initialInputTokensUpperBound = utf8Bytes(canonicalJson(
+    decision.context as unknown as CanonicalJsonValue,
+  )).length + PROVIDER_PROMPT_OVERHEAD_BYTES;
+  const maxOutputTokens = requestVariant === "truncation_retry"
+    ? initialMaxOutputTokens * 2
+    : initialMaxOutputTokens;
+  const inputTokensUpperBound = initialInputTokensUpperBound +
+    (requestVariant === "truncation_retry" ? utf8Bytes(TRUNCATION_REPAIR).length : 0);
+  const maximumInputPrice = Math.max(price.input, price.cacheRead, price.cacheWrite);
+  const reservedUsdNanos = inputTokensUpperBound * maximumInputPrice +
+    maxOutputTokens * price.output;
+  return {
+    model,
+    priceTableVersion,
+    requestVariant,
+    retryOfRequestId,
+    inputTokensUpperBound,
+    maxOutputTokens,
+    reservedUsdNanos,
+    reservedTokens: inputTokensUpperBound + maxOutputTokens,
+    price,
+  };
+}
+
+function actualRequestCostNanos(request: BudgetSettlementRequest, reservation: BudgetReservationRecord): number {
+  const hasPinnedRates = reservation.inputPriceNanos > 0 &&
+    reservation.outputPriceNanos > 0 &&
+    reservation.cacheReadPriceNanos > 0 &&
+    reservation.cacheWritePriceNanos > 0;
+  const fallback = hasPinnedRates ? null : priceForModel(reservation.model);
+  return request.input_tokens * (reservation.inputPriceNanos || fallback?.input || 0) +
+    request.output_tokens * (reservation.outputPriceNanos || fallback?.output || 0) +
+    request.cache_read_input_tokens * (reservation.cacheReadPriceNanos || fallback?.cacheRead || 0) +
+    request.cache_write_input_tokens * (reservation.cacheWritePriceNanos || fallback?.cacheWrite || 0);
+}
+
+function legacyUsageCostNanos(usage: UsageReport): number {
+  const price = priceForModel(SERVER_MODEL, SERVER_PRICE_TABLE_VERSION);
+  return usage.input_tokens * price.input +
+    usage.output_tokens * price.output +
+    (usage.cache_read_input_tokens ?? 0) * price.cacheRead +
+    (usage.cache_write_input_tokens ?? 0) * price.cacheWrite;
+}
+
+function usd(nanos: number): number {
+  return nanos / NANOS_PER_USD;
+}
+
+function budgetResponse(status: BudgetStatus): {
+  readonly limits: { readonly calls: number; readonly usd: number; readonly tokens: number };
+  readonly used: {
+    readonly calls: number;
+    readonly settled_usd: number;
+    readonly reserved_usd: number;
+    readonly settled_tokens: number;
+    readonly reserved_tokens: number;
+  };
+  readonly available: { readonly calls: number; readonly usd: number; readonly tokens: number };
+} {
+  return {
+    limits: { calls: status.maxCalls, usd: usd(status.maxUsdNanos), tokens: status.maxTokens },
+    used: {
+      calls: status.usedCalls,
+      settled_usd: usd(status.settledUsdNanos),
+      reserved_usd: usd(status.reservedUsdNanos),
+      settled_tokens: status.settledTokens,
+      reserved_tokens: status.reservedTokens,
+    },
+    available: {
+      calls: status.availableCalls,
+      usd: usd(status.availableUsdNanos),
+      tokens: status.availableTokens,
+    },
+  };
+}
+
+function validateBudgetRequestId(value: string): void {
+  if (!/^[a-z0-9][a-z0-9._:-]{7,99}$/u.test(value)) throw new AppError("SCHEMA_INVALID");
+}
+
+function permitResponse(
+  requestId: string,
+  decisionId: string,
+  authorization: AuthoritativeBudgetRequest,
+  status: BudgetStatus,
+): Record<string, unknown> {
+  return {
+    schema_version: "cog.v1",
+    status: "reserved",
+    dispatch_authorized: true,
+    request_id: requestId,
+    decision_id: decisionId,
+    reserved_calls: 1,
+    reserved_usd: usd(authorization.reservedUsdNanos),
+    reserved_tokens: authorization.reservedTokens,
+    authorization: {
+      model: authorization.model,
+      price_table_version: authorization.priceTableVersion,
+      request_variant: authorization.requestVariant,
+      retry_of_request_id: authorization.retryOfRequestId,
+      input_tokens_upper_bound: authorization.inputTokensUpperBound,
+      max_output_tokens: authorization.maxOutputTokens,
+    },
+    remaining_calls: status.availableCalls,
+    remaining_usd: usd(status.availableUsdNanos),
+    budget: budgetResponse(status),
+  };
+}
+
+function replayedPermitResponse(
+  record: BudgetReservationRecord,
+  status: BudgetStatus,
+): Record<string, unknown> {
+  return {
+    schema_version: "cog.v1",
+    status: record.state === "reserved" ? "dispatch_claimed" : record.state,
+    dispatch_authorized: false,
+    request_id: record.requestId,
+    decision_id: record.decisionId,
+    reserved_calls: 1,
+    reserved_usd: usd(record.reservedUsdNanos),
+    reserved_tokens: record.inputTokensUpperBound + record.maxOutputTokens,
+    authorization: {
+      model: record.model,
+      price_table_version: record.priceTableVersion,
+      request_variant: record.requestVariant,
+      retry_of_request_id: record.retryOfRequestId,
+      input_tokens_upper_bound: record.inputTokensUpperBound,
+      max_output_tokens: record.maxOutputTokens,
+    },
+    remaining_calls: status.availableCalls,
+    remaining_usd: usd(status.availableUsdNanos),
+    budget: budgetResponse(status),
+  };
+}
+
+function settlementResponse(
+  record: BudgetReservationRecord,
+  status: BudgetStatus,
+): Record<string, unknown> {
+  return {
+    schema_version: "cog.v1",
+    status: record.state === "settled" ? "settled" : "usage_unknown",
+    request_id: record.requestId,
+    decision_id: record.decisionId,
+    reserved_usd: usd(record.reservedUsdNanos),
+    actual_usd: record.actualUsdNanos === null ? null : usd(record.actualUsdNanos),
+    released_usd: record.actualUsdNanos === null
+      ? 0
+      : usd(Math.max(0, record.reservedUsdNanos - record.actualUsdNanos)),
+    overrun_usd: record.actualUsdNanos === null
+      ? 0
+      : usd(Math.max(0, record.actualUsdNanos - record.reservedUsdNanos)),
+    remaining_calls: status.availableCalls,
+    remaining_usd: usd(status.availableUsdNanos),
+    budget: budgetResponse(status),
+  };
 }
 
 function createInitialState(body: CreateRunBody, runId: string, seed: string): EngineState {
@@ -201,6 +568,68 @@ const PENDING_PRIORITY: Record<PendingDecision["reason"], number> = {
   need_urgent: 2,
   idle: 1,
 };
+
+function hasCommittedSource(state: EngineState, pending: PendingDecision): boolean {
+  return pending.source_event_id !== null && state.events.some((event) =>
+    event.event_id === pending.source_event_id &&
+    event.run_id === state.world.run_id &&
+    event.seq <= state.world.last_event_seq);
+}
+
+function normalizedDramaticPending(
+  state: EngineState,
+  candidates: readonly PendingDecision[] = state.pendingDecisions,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+): PendingDecision[] {
+  const seen = new Set<string>();
+  const pending: PendingDecision[] = [];
+  const legal = candidates
+    .filter((candidate) => isDramaticPendingDecision(candidate) && hasCommittedSource(state, candidate))
+    .sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+      left.not_before_tick - right.not_before_tick ||
+      left.actor_id.localeCompare(right.actor_id));
+  for (const candidate of legal) {
+    const key = candidate.actor_id + "\u0000" + candidate.reason +
+      (candidate.source_event_id !== null && previouslyLeasedSources.has(candidate.source_event_id)
+        ? "\u0000" + candidate.source_event_id
+        : "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pending.push(candidate);
+  }
+  return pending;
+}
+
+function sanitizeDecisionState(
+  state: EngineState,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+): EngineState {
+  const pendingDecisions = normalizedDramaticPending(
+    state,
+    state.pendingDecisions,
+    previouslyLeasedSources,
+  );
+  return JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
+    ? state
+    : { ...state, pendingDecisions };
+}
+
+function nextDramaticTrigger(state: EngineState, actorId: string): PendingDecision | undefined {
+  if (!canActorDecideNow(state, actorId)) return undefined;
+  return normalizedDramaticPending(state).find((pending) =>
+    pending.actor_id === actorId && pending.not_before_tick <= state.world.sim_tick);
+}
+
+function storedDecisionHasCause(state: EngineState, decision: StoredDecision): boolean {
+  const trigger: PendingDecision = {
+    actor_id: decision.actorId,
+    reason: decision.context.trigger.reason,
+    source_event_id: decision.context.trigger.source_event_id,
+    not_before_tick: decision.issuedTick,
+  };
+  return isDramaticPendingDecision(trigger) && hasCommittedSource(state, trigger);
+}
 
 /** Put an invalidated lease's trigger back before removing its runtime record. */
 function invalidateDecisionLease(state: EngineState, decision: StoredDecision): EngineState {
@@ -296,7 +725,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     label,
     versions: {
       engine_version: "0.1.0",
-      ruleset_version: "rs_core.1",
+      ruleset_version: "rs_m6.1",
       content_version: run.state.worldConfig.content_version,
       prompt_template_version: "pt_char_action.1",
       log_template_version: "lt_zh_tw.1",
@@ -313,20 +742,95 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
   return snapshot;
 }
 
+interface HistoricalTileClaim {
+  readonly tile: Position | null;
+  readonly startedTick: number;
+  readonly startedEventId: string;
+}
+
+function positionValue(value: unknown): Position | undefined {
+  if (!isRecord(value) || !Number.isInteger(value["x"]) || !Number.isInteger(value["y"])) return undefined;
+  return { x: value["x"] as number, y: value["y"] as number };
+}
+
+function pathValue(value: unknown): Position[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(positionValue).filter((entry): entry is Position => entry !== undefined);
+}
+
+/** Replay exclusive final-tile claims without reviving claims already lost. */
+function historicalTileClaims(snapshot: SaveSnapshot): ReadonlyMap<string, HistoricalTileClaim> {
+  const claims = new Map<string, HistoricalTileClaim>();
+  const reconcile = (): void => {
+    const groups = new Map<string, Array<{ actorId: string; claim: HistoricalTileClaim }>>();
+    for (const [actorId, claim] of claims) {
+      if (claim.tile === null) continue;
+      const key = claim.tile.x + "," + claim.tile.y;
+      groups.set(key, [...(groups.get(key) ?? []), { actorId, claim }]);
+    }
+    for (const group of groups.values()) {
+      group.sort((left, right) => left.claim.startedTick - right.claim.startedTick ||
+        left.actorId.localeCompare(right.actorId));
+      for (const loser of group.slice(1)) claims.set(loser.actorId, { ...loser.claim, tile: null });
+    }
+  };
+
+  for (const event of [...snapshot.events].sort((left, right) => left.seq - right.seq)) {
+    if (event.actor_id === null) continue;
+    if (event.type === "action_started") {
+      const tile = pathValue(event.payload["path"]).at(-1);
+      if (tile !== undefined) {
+        claims.set(event.actor_id, {
+          tile: { ...tile },
+          startedTick: event.tick,
+          startedEventId: event.event_id,
+        });
+        reconcile();
+      }
+      continue;
+    }
+    if (event.type === "action_completed" || event.type === "action_interrupted") {
+      claims.delete(event.actor_id);
+      continue;
+    }
+    if (event.type === "environment_event" && event.payload["kind"] === "path_rerouted") {
+      const previous = claims.get(event.actor_id);
+      const destination = positionValue(event.payload["destination"]);
+      if (previous !== undefined && destination !== undefined) {
+        claims.set(event.actor_id, { ...previous, tile: destination });
+        reconcile();
+      }
+    }
+  }
+  return claims;
+}
+
 function restoredInFlight(
   snapshot: SaveSnapshot,
-  previousRuntime: EngineState["runtime"] | undefined,
+  savedRuntime: EngineState["runtime"] | undefined,
 ): Readonly<Record<string, InFlightAction>> {
   const inFlight: Record<string, InFlightAction> = {};
+  const tileClaims = historicalTileClaims(snapshot);
+  const occupiedPositions = snapshot.state.characters.map((character) => ({
+    actorId: character.character_id,
+    position: character.position,
+  }));
   for (const character of snapshot.state.characters) {
     const current = character.current_action;
     if (current === null) continue;
+    const saved = savedRuntime?.inFlight[character.character_id];
+    if (saved !== undefined) {
+      inFlight[character.character_id] = structuredClone(saved);
+      continue;
+    }
     const started = snapshot.events.find((event) => event.event_id === current.started_event_id);
     const payload = started?.payload ?? {};
     const path = current.path === undefined || current.path.length === 0
       ? [{ ...character.position }]
       : current.path;
     const destination = path.at(-1) ?? character.position;
+    const originalPath = pathValue(payload["path"]);
+    const originalDestination = originalPath.at(-1) ?? destination;
     const targetObject = snapshot.world_config.scene.objects.find((object) =>
       object.object_id === current.target_id);
     const targetLocation = snapshot.world_config.scene.locations.find((location) =>
@@ -334,9 +838,12 @@ function restoredInFlight(
       (destination.x >= location.bounds.x && destination.y >= location.bounds.y &&
         destination.x < location.bounds.x + location.bounds.w &&
         destination.y < location.bounds.y + location.bounds.h));
-    const reservedObjectIds = Array.isArray(payload["reserved_object_ids"])
-      ? payload["reserved_object_ids"].filter((value): value is string => typeof value === "string")
-      : [];
+    // Final occupancy is authoritative. The action-start payload includes
+    // provisional claims and would let a loser take capacity back on import.
+    const reservedObjectIds = snapshot.state.objects
+      .filter((object) => object.occupied_by.some((actorId) => actorId === character.character_id))
+      .map((object) => object.object_id)
+      .sort();
     const itemMode = payload["item_mode"];
     const output: ModelOutput = {
       action_type: current.action_type,
@@ -348,7 +855,9 @@ function restoredInFlight(
       tone: "none",
       share_fact_id: "none",
       wait_minutes: typeof payload["wait_minutes"] === "number" ? payload["wait_minutes"] : 0,
-      intent: "",
+      intent: character.short_term_intent?.set_by_event_id === current.started_event_id
+        ? character.short_term_intent.text
+        : "",
       appraisal: { target_id: "none", feeling: "none" },
       desired_but_unavailable: "",
     };
@@ -356,6 +865,26 @@ function restoredInFlight(
     for (let index = 0; index < path.length; index += 1) {
       if (path[index]?.x === character.position.x && path[index]?.y === character.position.y) pathIndex = index;
     }
+    const actionEvents = snapshot.events.filter((event) =>
+      event.seq > (started?.seq ?? 0) &&
+      event.actor_id === character.character_id &&
+      event.cause_event_ids.some((causeEventId) => causeEventId === current.started_event_id));
+    const lastRerouteSeq = actionEvents
+      .filter((event) => event.type === "environment_event" && event.payload["kind"] === "path_rerouted")
+      .at(-1)?.seq ?? (started?.seq ?? 0);
+    const destinationWaitTicks = actionEvents.filter((event) =>
+      event.seq > lastRerouteSeq &&
+      event.type === "environment_event" &&
+      event.payload["kind"] === "movement_waited").length;
+    const otherPositions = new Set(occupiedPositions
+      .filter((entry) => entry.actorId !== character.character_id)
+      .map((entry) => entry.position.x + "," + entry.position.y));
+    const lastExclusivePosition = [...path.slice(0, pathIndex + 1)].reverse()
+      .find((position) => !otherPositions.has(position.x + "," + position.y)) ?? character.position;
+    const itemHolder = current.item_id === undefined
+      ? undefined
+      : snapshot.state.items.find((item) => item.item_id === current.item_id)?.holder;
+    const claim = tileClaims.get(character.character_id);
     inFlight[character.character_id] = {
       output,
       proposalId: started?.proposal_id ?? null,
@@ -364,20 +893,266 @@ function restoredInFlight(
       destination,
       targetLocationId: targetObject?.location_id ?? targetLocation?.location_id ?? character.location_id,
       reservedObjectIds,
-      itemOwnerAtStart: current.item_id === undefined
-        ? null
-        : previousRuntime?.items[current.item_id]?.ownerId ?? null,
+      itemOwnerAtStart: itemHolder?.kind === "character" ? itemHolder.id : null,
       pathIndex,
+      originalDestination: { ...originalDestination },
+      reservedTile: claim?.startedEventId === current.started_event_id
+        ? (claim.tile === null ? null : { ...claim.tile })
+        : { ...destination },
+      reservationStartedTick: started?.tick ?? current.started_tick,
+      // Current occupants existed at the portable restore boundary. Calling
+      // them newly appeared would cause a second, spurious reroute next tick.
+      occupiedTilesAtCommit: [...otherPositions].sort(),
+      rerouteAttempted: actionEvents.some((event) =>
+        event.type === "environment_event" && event.payload["kind"] === "path_rerouted"),
+      destinationWaitTicks,
+      lastExclusivePosition: { ...lastExclusivePosition },
     };
   }
   return inFlight;
 }
 
+/** Legacy/non-dramatic leases lose authority without putting their cause back. */
+function discardDecisionLease(state: EngineState, decision: StoredDecision): EngineState {
+  return sanitizeDecisionState(removeActorDecisionRecords(state, decision.actorId));
+}
+
+function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: SaveSnapshot): saved is EngineState {
+  return saved !== undefined &&
+    saved.world.run_id === snapshot.run_id &&
+    saved.world.state_hash === snapshot.state.state_hash &&
+    saved.world.last_event_seq === snapshot.state.last_event_seq &&
+    saved.events.length === snapshot.events.length &&
+    saved.eventChainHead === snapshot.event_chain_head;
+}
+
+function rebuiltReplyWaits(
+  snapshot: SaveSnapshot,
+): { readonly awaitingReply: NonNullable<EngineState["runtime"]["awaitingReply"]>; readonly due: PendingDecision[] } {
+  const awaiting: Record<string, { untilTick: number; sourceEventId: string }> = {};
+  for (const event of [...snapshot.events].sort((left, right) => left.seq - right.seq)) {
+    if (event.type === "action_started" && event.actor_id !== null) delete awaiting[event.actor_id];
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) if (typeof actorId === "string") delete awaiting[actorId];
+      }
+    }
+    if (event.type === "action_completed" && event.actor_id !== null &&
+        event.payload["action_type"] === "talk_to" &&
+        event.perceived_by.some((actorId) => actorId !== event.actor_id)) {
+      awaiting[event.actor_id] = { untilTick: event.tick + 8, sourceEventId: event.event_id };
+    }
+  }
+  const due: PendingDecision[] = [];
+  for (const [actorId, wait] of Object.entries(awaiting)) {
+    if (wait.untilTick > snapshot.state.sim_tick) continue;
+    due.push({
+      actor_id: actorId,
+      reason: "plan_complete",
+      source_event_id: wait.sourceEventId,
+      not_before_tick: wait.untilTick,
+    });
+    delete awaiting[actorId];
+  }
+  return { awaitingReply: awaiting, due };
+}
+
+interface HistoricalBusyAction {
+  readonly endTick: number;
+  readonly interruptible: boolean;
+}
+
+function eventActionIsInterruptible(snapshot: SaveSnapshot, event: CommittedEvent): boolean {
+  const targetId = event.payload["target_id"];
+  const affordanceId = event.payload["affordance_id"];
+  if (typeof targetId !== "string" || typeof affordanceId !== "string") return true;
+  return snapshot.world_config.scene.objects.find((object) => object.object_id === targetId)
+    ?.affordances.find((affordance) => affordance.affordance_id === affordanceId)
+    ?.interruptible ?? true;
+}
+
+function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): PendingDecision[] {
+  const queue: PendingDecision[] = [];
+  const busy = new Map<string, HistoricalBusyAction>();
+  const events = [...state.events].sort((left, right) => left.seq - right.seq);
+  const sortQueue = (): void => {
+    queue.sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+      left.not_before_tick - right.not_before_tick ||
+      left.actor_id.localeCompare(right.actor_id));
+  };
+  const add = (pending: PendingDecision): void => {
+    const existing = queue.find((entry) =>
+      entry.actor_id === pending.actor_id && entry.reason === pending.reason);
+    const actorBusy = busy.get(pending.actor_id);
+    const deferred = actorBusy?.interruptible === false
+      ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actorBusy.endTick) }
+      : pending;
+    if (existing === undefined) queue.push(deferred);
+    else if (actorBusy?.interruptible === false && existing.not_before_tick < actorBusy.endTick) {
+      const index = queue.indexOf(existing);
+      queue[index] = { ...existing, not_before_tick: actorBusy.endTick };
+    }
+    sortQueue();
+  };
+  const consume = (event: CommittedEvent): void => {
+    if (event.actor_id === null || event.decision_id === null) return;
+    const encodedReason = event.type === "decision_fallback" ? event.payload["trigger_reason"] : undefined;
+    const candidates = queue
+      .map((pending, index) => ({ pending, index }))
+      .filter(({ pending }) =>
+        pending.actor_id === event.actor_id &&
+        pending.source_event_id !== null &&
+        event.cause_event_ids.some((causeEventId) => causeEventId === pending.source_event_id) &&
+        (typeof encodedReason !== "string" || pending.reason === encodedReason))
+      .sort((left, right) =>
+        PENDING_PRIORITY[right.pending.reason] - PENDING_PRIORITY[left.pending.reason] ||
+        left.pending.not_before_tick - right.pending.not_before_tick);
+    const consumed = candidates[0];
+    if (consumed !== undefined) queue.splice(consumed.index, 1);
+  };
+
+  events.forEach((event, index) => {
+    if (event.type === "action_started" || event.type === "decision_fallback") consume(event);
+
+    if (event.type === "action_started" && event.actor_id !== null) {
+      const endTick = event.payload["end_tick"];
+      const action = {
+        endTick: typeof endTick === "number" ? endTick : event.tick,
+        interruptible: eventActionIsInterruptible(snapshot, event),
+      };
+      busy.set(event.actor_id, action);
+      if (!action.interruptible) {
+        for (let pendingIndex = 0; pendingIndex < queue.length; pendingIndex += 1) {
+          const pending = queue[pendingIndex];
+          if (pending?.actor_id === event.actor_id && pending.not_before_tick < action.endTick) {
+            queue[pendingIndex] = { ...pending, not_before_tick: action.endTick };
+          }
+        }
+        sortQueue();
+      }
+    }
+
+    if (event.type === "action_interrupted" && event.actor_id !== null) {
+      busy.delete(event.actor_id);
+      const replacedBySameDecision = event.decision_id !== null && events.slice(index + 1).some((later) =>
+        later.state_version === event.state_version &&
+        later.type === "action_started" &&
+        later.actor_id === event.actor_id &&
+        later.decision_id === event.decision_id);
+      if (!replacedBySameDecision) {
+        add({
+          actor_id: event.actor_id,
+          reason: "interrupted",
+          source_event_id: event.event_id,
+          not_before_tick: event.tick,
+        });
+      }
+    }
+
+    if (event.type === "action_completed" && event.actor_id !== null) {
+      busy.delete(event.actor_id);
+      const spokeToSomeone = event.payload["action_type"] === "talk_to" &&
+        event.perceived_by.some((actorId) => actorId !== event.actor_id);
+      if (event.payload["plan_completed"] === true && !spokeToSomeone) {
+        add({
+          actor_id: event.actor_id,
+          reason: "plan_complete",
+          source_event_id: event.event_id,
+          not_before_tick: event.tick,
+        });
+      }
+    }
+
+    if (event.type === "environment_event" && event.actor_id !== null &&
+        event.payload["kind"] === "path_rerouted") {
+      const current = busy.get(event.actor_id);
+      const endTick = event.payload["end_tick"];
+      if (current !== undefined && typeof endTick === "number") {
+        busy.set(event.actor_id, { ...current, endTick });
+      }
+    }
+
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) {
+          if (typeof actorId === "string") {
+            add({
+              actor_id: actorId,
+              reason: "addressed",
+              source_event_id: event.event_id,
+              not_before_tick: event.tick + 1,
+            });
+          }
+        }
+      }
+    }
+
+    if (event.type === "item_transferred") {
+      for (const actorId of event.perceived_by) {
+        if (actorId !== event.actor_id) {
+          add({
+            actor_id: actorId,
+            reason: "perceived_event",
+            source_event_id: event.event_id,
+            not_before_tick: event.tick,
+          });
+        }
+      }
+    }
+
+    if (event.type === "environment_event" && event.source === "director" &&
+        event.payload["kind"] === "env_package_arrives") {
+      [...event.perceived_by]
+        .sort((left, right) => left.localeCompare(right))
+        .forEach((actorId, witnessIndex) => add({
+          actor_id: actorId,
+          reason: "perceived_event",
+          source_event_id: event.event_id,
+          not_before_tick: event.tick + witnessIndex,
+        }));
+    }
+
+    if (event.type === "thread_opened" || event.type === "thread_progressed") {
+      const threadId = event.payload["thread_id"];
+      const thread = state.world.threads.find((entry) => entry.thread_id === threadId);
+      for (const actorId of thread?.participant_ids ?? []) {
+        add({
+          actor_id: actorId,
+          reason: "thread_beat",
+          source_event_id: event.event_id,
+          not_before_tick: event.tick,
+        });
+      }
+    }
+  });
+  return normalizedDramaticPending(state, queue);
+}
+
+interface PortableRestoreRules {
+  readonly restoreInFlight: typeof restoredInFlight;
+  readonly rebuildPending: typeof rebuiltPendingFromEvents;
+}
+
+function portableRestoreRules(version: string): PortableRestoreRules {
+  switch (version) {
+    case "rs_m6.1":
+    case "rs_core.1": // Read compatibility for saves written before M6 got its own identifier.
+      return { restoreInFlight: restoredInFlight, rebuildPending: rebuiltPendingFromEvents };
+    default:
+      throw new AppError("VERSION_UNSUPPORTED");
+  }
+}
+
 function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
-  previousRuntime?: EngineState["runtime"],
+  savedState?: EngineState,
 ): EngineState {
+  const rules = portableRestoreRules(snapshot.versions.ruleset_version);
+  const privateState = savedStateMatchesSnapshot(savedState, snapshot) ? savedState : undefined;
   const profileFactTexts = Object.fromEntries(snapshot.profiles.flatMap((profile) => [
     ...profile.backstory_facts.map((fact) => [fact.fact_id, fact.text] as const),
     ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
@@ -385,7 +1160,7 @@ function stateFromSnapshot(
   const knownFactIds = new Set(snapshot.state.knowledge.map((entry) => entry.fact_id));
   const factTexts = {
     ...profileFactTexts,
-    ...Object.fromEntries(Object.entries(previousRuntime?.factTexts ?? {}).filter(([factId]) =>
+    ...Object.fromEntries(Object.entries(privateState?.runtime.factTexts ?? {}).filter(([factId]) =>
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
@@ -397,11 +1172,23 @@ function stateFromSnapshot(
       ? []
       : [[profile.character_id, Math.max(...modelTicks)]];
   }));
-  const items = Object.fromEntries(snapshot.world_config.items.map((definition) => [
-    definition.item_id,
-    { definition, ownerId: previousRuntime?.items[definition.item_id]?.ownerId ?? null },
-  ]));
-  return {
+  const items = Object.fromEntries(snapshot.world_config.items.map((definition) => {
+    const privateItem = privateState?.runtime.items[definition.item_id];
+    const holder = snapshot.state.items.find((item) => item.item_id === definition.item_id)?.holder;
+    return [
+      definition.item_id,
+      {
+        definition,
+        ownerId: privateItem === undefined
+          ? (holder?.kind === "character" ? holder.id : null)
+          : privateItem.ownerId,
+      },
+    ];
+  }));
+  const replyWaits = privateState === undefined
+    ? rebuiltReplyWaits(snapshot)
+    : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
+  const restored: EngineState = {
     worldConfig: snapshot.world_config,
     profiles: snapshot.profiles,
     world: { ...snapshot.state, run_id: runId },
@@ -411,12 +1198,29 @@ function stateFromSnapshot(
     eventChainHead: eventChainHead(events),
     runtime: {
       decisions: {},
-      inFlight: restoredInFlight(snapshot, previousRuntime),
+      inFlight: rules.restoreInFlight(snapshot, privateState?.runtime),
       items,
       factTexts,
-      lastModelDecisionTick,
+      lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
+      entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
+        rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      awaitingReply: replyWaits.awaitingReply,
     },
   };
+  const pendingCandidates = privateState === undefined
+    ? [...rules.rebuildPending(snapshot, restored), ...replyWaits.due]
+    : [
+        ...privateState.pendingDecisions,
+        ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
+      ];
+  const previouslyLeasedSources = new Set(privateState === undefined
+    ? []
+    : Object.values(privateState.runtime.decisions).flatMap((decision) =>
+        decision.trigger.source_event_id === null ? [] : [decision.trigger.source_event_id]));
+  return deferBusyPendingDecisions({
+    ...restored,
+    pendingDecisions: normalizedDramaticPending(restored, pendingCandidates, previouslyLeasedSources),
+  });
 }
 
 // A response that fails its own contract is a server bug: report INTERNAL, and with COG_DEBUG_ERRORS=1 log which
@@ -432,7 +1236,24 @@ function selfCheckFailure(contract: string, errors: unknown): AppError {
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
-  const database = new GameDatabase(options.databasePath ?? process.env["COG_DATABASE_PATH"] ?? "cog.sqlite");
+  const maxBudgetCalls = options.budgetLimits?.maxCalls ?? DEFAULT_BUDGET_MAX_CALLS;
+  const maxBudgetUsd = options.budgetLimits?.maxUsd ?? DEFAULT_BUDGET_MAX_USD;
+  const maxBudgetTokens = options.budgetLimits?.maxTokens ?? DEFAULT_BUDGET_MAX_TOKENS;
+  if (!Number.isSafeInteger(maxBudgetCalls) || maxBudgetCalls < 0 ||
+      !Number.isFinite(maxBudgetUsd) || maxBudgetUsd < 0 || maxBudgetUsd > 1_000_000 ||
+      !Number.isSafeInteger(maxBudgetTokens) || maxBudgetTokens < 0) {
+    throw new RangeError("Invalid server budget limits.");
+  }
+  const database = new GameDatabase(
+    options.databasePath ?? process.env["COG_DATABASE_PATH"] ?? "cog.sqlite",
+    {
+      maxCalls: maxBudgetCalls,
+      maxUsdNanos: Math.round(maxBudgetUsd * NANOS_PER_USD),
+      maxTokens: maxBudgetTokens,
+    },
+    legacyUsageCostNanos,
+    (model) => priceForModel(model),
+  );
   const clock = options.clock ?? { now: () => new Date() };
   const leaseSeconds = options.leaseSeconds ?? 120;
   const graceTicks = options.decisionGraceTicks ?? 5;
@@ -480,6 +1301,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return run;
   }
 
+  function loadInvalidatedSourcesOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
+    const currentEvents = new Map(run.state.events.map((event) => [event.event_id, JSON.stringify(event)]));
+    return new Set(database.loadInvalidatedDecisions(run.runId).flatMap((decision) =>
+      decision.sourceEventId !== null &&
+      decision.sourceEvent !== null &&
+      currentEvents.get(decision.sourceEventId) === JSON.stringify(decision.sourceEvent)
+        ? [decision.sourceEventId]
+        : []));
+  }
+
   function verifyDecision(run: StoredRun, decisionId: string): StoredDecision {
     const decision = database.getDecision(run.runId, decisionId);
     if (decision === undefined) {
@@ -487,7 +1318,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     }
     if (clock.now().getTime() > decision.expiresAtMs) {
       if (decision.status === "open") {
-        const invalidated = invalidateDecisionLease(deferBusyPendingDecisions(run.state), decision);
+        const prepared = deferBusyPendingDecisions(run.state);
+        const invalidated = storedDecisionHasCause(prepared, decision)
+          ? invalidateDecisionLease(prepared, decision)
+          : discardDecisionLease(prepared, decision);
         database.commitState(
           run.runId,
           invalidated,
@@ -500,6 +1334,17 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     }
     if (decision.status !== "open") {
       throw new AppError("DECISION_ALREADY_RESOLVED", { details: { run_id: run.runId, decision_id: decisionId } });
+    }
+    if (!storedDecisionHasCause(run.state, decision)) {
+      const discarded = discardDecisionLease(run.state, decision);
+      database.commitState(
+        run.runId,
+        discarded,
+        run.state.events.length,
+        run.state.memories.length,
+        { expiredDecisionIds: [decision.decisionId] },
+      );
+      throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
     }
     return decision;
   }
@@ -582,6 +1427,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         run.state.memories.filter((memory) => memory.owner_id === profile.character_id).length,
       ])),
       usage: run.usage,
+      budget: budgetResponse(database.budgetStatus(run.runId)),
     };
   });
 
@@ -600,14 +1446,21 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
       const now = clock.now().getTime();
-      let reconciledState = deferBusyPendingDecisions(run.state);
+      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      let reconciledState = sanitizeDecisionState(
+        deferBusyPendingDecisions(run.state),
+        previouslyLeasedSources,
+      );
       const open: StoredDecision[] = [];
       const expiredDecisionIds: string[] = [];
       for (const decision of database.openDecisions(run.runId)) {
-        if (now <= decision.expiresAtMs && canActorDecideNow(reconciledState, decision.actorId)) {
+        const hasCause = storedDecisionHasCause(reconciledState, decision);
+        if (hasCause && now <= decision.expiresAtMs && canActorDecideNow(reconciledState, decision.actorId)) {
           open.push(decision);
         } else {
-          reconciledState = invalidateDecisionLease(reconciledState, decision);
+          reconciledState = hasCause
+            ? invalidateDecisionLease(reconciledState, decision)
+            : discardDecisionLease(reconciledState, decision);
           expiredDecisionIds.push(decision.decisionId);
         }
       }
@@ -615,9 +1468,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         reconciledState,
         new Set(open.map((decision) => decision.decisionId)),
       );
-      const remaining = open.length === 0
-        ? body.max_ticks
-        : Math.max(0, Math.min(...open.map((decision) => decision.issuedTick + graceTicks - run.state.world.sim_tick)));
+      const leasedActorIds = new Set(open.map((decision) => decision.actorId));
+      const hasActionableDramaticWork = readyPendingDecisions(reconciledState)
+        .some((pending) =>
+          isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id));
+      const remaining = hasActionableDramaticWork
+        ? 0
+        : open.length === 0
+          ? body.max_ticks
+          : Math.max(0, Math.min(...open.map((decision) =>
+              decision.issuedTick + graceTicks - run.state.world.sim_tick)));
       const ticks = Math.min(body.max_ticks, remaining);
       if (ticks === 0) {
         const response: AdvanceResponse = {
@@ -645,14 +1505,20 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         reconciledState,
         ticks,
         new SeededRng(reconciledState.world.rng_state),
+        {
+          stopWhen: (candidate) => readyPendingDecisions(candidate)
+            .some((pending) =>
+              isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id)),
+        },
       );
+      const advancedTicks = advanced.newState.world.sim_tick - reconciledState.world.sim_tick;
       const response: AdvanceResponse = {
         schema_version: "cog.v1",
         state_version: advanced.newState.world.state_version,
         sim_tick: advanced.newState.world.sim_tick,
         events: advanced.events,
         pending_decisions: readyPendingDecisions(advanced.newState),
-        stopped_by: ticks < body.max_ticks ? "decision_grace" : "max_ticks",
+        stopped_by: advancedTicks < body.max_ticks ? "decision_grace" : "max_ticks",
         state_hash: advanced.newState.world.state_hash,
       };
       { const selfCheck = validatorFor<AdvanceResponse>("AdvanceResponse"); if (!selfCheck(response)) throw selfCheckFailure("AdvanceResponse", selfCheck.errors); }
@@ -673,12 +1539,19 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (!run.state.world.characters.some((character) => character.character_id === body.actor_id)) {
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
+      if (body.kind !== "character_action") return reply.status(204).send();
       const existing = database.getOpenDecision(run.runId, body.actor_id);
-      let decisionState = deferBusyPendingDecisions(run.state);
+      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      let decisionState = sanitizeDecisionState(
+        deferBusyPendingDecisions(run.state),
+        previouslyLeasedSources,
+      );
       const expiredDecisionIds: string[] = [];
       if (!canActorDecideNow(decisionState, body.actor_id)) {
         if (existing !== undefined) {
-          decisionState = invalidateDecisionLease(decisionState, existing);
+          decisionState = storedDecisionHasCause(decisionState, existing)
+            ? invalidateDecisionLease(decisionState, existing)
+            : discardDecisionLease(decisionState, existing);
           expiredDecisionIds.push(existing.decisionId);
         } else {
           decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
@@ -692,57 +1565,60 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         );
         return reply.status(204).send();
       }
-      if (existing !== undefined && clock.now().getTime() <= existing.expiresAtMs) {
+      if (existing !== undefined &&
+          clock.now().getTime() <= existing.expiresAtMs &&
+          storedDecisionHasCause(decisionState, existing)) {
         if (!isDecisionStale(decisionState, staleCheckRecord(decisionState, existing))) {
+          if (decisionState !== run.state) {
+            database.commitState(
+              run.runId,
+              decisionState,
+              run.state.events.length,
+              run.state.memories.length,
+            );
+          }
           reply.status(201);
           return existing.context;
         }
       }
       if (existing !== undefined) {
-        decisionState = invalidateDecisionLease(decisionState, existing);
+        decisionState = storedDecisionHasCause(decisionState, existing)
+          ? invalidateDecisionLease(decisionState, existing)
+          : discardDecisionLease(decisionState, existing);
         expiredDecisionIds.push(existing.decisionId);
       } else {
         decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
       }
+      decisionState = sanitizeDecisionState(
+        deferBusyPendingDecisions(decisionState),
+        previouslyLeasedSources,
+      );
+      const trigger = nextDramaticTrigger(decisionState, body.actor_id);
+      if (trigger === undefined) {
+        if (decisionState !== run.state || expiredDecisionIds.length > 0) {
+          database.commitState(
+            run.runId,
+            decisionState,
+            run.state.events.length,
+            run.state.memories.length,
+            { expiredDecisionIds },
+          );
+        }
+        return reply.status(204).send();
+      }
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
-      const countRow = database.raw.prepare("SELECT COUNT(*) AS count FROM decisions WHERE run_id = ?")
-        .get(run.runId) as { count: number };
-      const trigger = readyPendingDecisions(decisionState).find((pending) =>
-        pending.actor_id === body.actor_id);
+      const decisionOrder = database.nextDecisionOrder(run.runId);
       const issued = issueDecision(decisionState, {
         actorId: body.actor_id,
         decisionId,
-        turnId: countRow.count + 1,
+        turnId: decisionOrder,
         leaseExpiresAt: expiresAt.toISOString(),
-        ...(trigger === undefined ? {} : { trigger }),
+        trigger,
         maxModelCalls,
       });
       const context = issued.context;
       if (!decisionContextValidator(context)) throw selfCheckFailure("decisionContextValidator", decisionContextValidator.errors);
-      const nextState: EngineState = {
-        ...issued.newState,
-        runtime: {
-          ...issued.newState.runtime,
-          decisions: {
-            ...issued.newState.runtime.decisions,
-            [decisionId]: {
-              ...(issued.newState.runtime.decisions[decisionId] ?? {
-                actorId: context.actor_id,
-                legalActions: context.legal_actions,
-                readSet: context.read_set,
-                contextDigest: context.context_digest,
-                trigger: {
-                  actor_id: context.actor_id,
-                  reason: context.trigger.reason,
-                  source_event_id: context.trigger.source_event_id,
-                  not_before_tick: context.sim_tick,
-                },
-              }),
-            },
-          },
-        },
-      };
       const decision: StoredDecision = {
         decisionId,
         runId: run.runId,
@@ -755,8 +1631,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         readSet: context.read_set,
         context,
         status: "open",
+        reason: trigger.reason,
+        sourceEventId: trigger.source_event_id,
+        order: decisionOrder,
+        outcome: null,
+        outcomeJson: null,
+        timelineId: run.timelineId,
+        sourceEvent: decisionState.events.find((event) =>
+          event.event_id === trigger.source_event_id) ?? null,
       };
-      database.insertDecision(run.runId, nextState, decision, expiredDecisionIds);
+      database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds);
       reply.status(201);
       return context;
     }));
@@ -796,7 +1680,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
-      if (decision.attemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
+      const failureAttemptsUsed = database.decisionFailureAttempts(run.runId, decision.decisionId);
+      if (failureAttemptsUsed >= decision.maxModelCalls || proposal.attempt > decision.maxModelCalls) {
         // attemptsUsed is the server-side count of failed submissions; proposal.attempt is only a sanity bound.
         throw new AppError("ATTEMPTS_EXHAUSTED", {
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
@@ -818,7 +1703,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
       }
       const applied = apply(run.state, proposal, new SeededRng(run.state.world.rng_state));
@@ -832,13 +1717,24 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             proposal_id: proposal.proposal_id,
             current_state_version: run.state.world.state_version,
           },
-          attemptsLeft: Math.max(0, decision.maxModelCalls - (decision.attemptsUsed + 1)),
+          attemptsLeft: Math.max(0, decision.maxModelCalls - (failureAttemptsUsed + 1)),
         });
       }
       const result = commitResult(run.state, applied.newState, applied.events, decision.decisionId, proposal.proposal_id);
       database.commitState(run.runId, applied.newState, run.state.events.length, run.state.memories.length, {
         decisionId: decision.decisionId,
         proposal: { proposalId: proposal.proposal_id, proposalHash: hash, result },
+        decisionOutcome: {
+          kind: "model",
+          value: {
+            actor_id: decision.actorId,
+            reason: decision.reason,
+            source_event_id: decision.sourceEventId,
+            issued_tick: decision.issuedTick,
+            order: decision.order,
+            result,
+          },
+        },
       });
       return result;
     }),
@@ -848,7 +1744,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     "/v1/runs/:runId/decisions/:decisionId/abandon",
     async (request, reply) => withRunLock(request.params.runId, () => {
       const run = writableRun(request, request.params.runId);
-      validateBody<AbandonRequest>("AbandonRequest", request.body);
+      const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
       const decision = verifyDecision(run, request.params.decisionId);
       const decisionState = deferBusyPendingDecisions(run.state);
       if (!canActorDecideNow(decisionState, decision.actorId)) {
@@ -875,6 +1771,19 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const result = commitResult(decisionState, applied.newState, applied.events, decision.decisionId, null);
       database.commitState(run.runId, applied.newState, decisionState.events.length, decisionState.memories.length, {
         decisionId: decision.decisionId,
+        decisionOutcome: {
+          kind: "fallback",
+          value: {
+            actor_id: decision.actorId,
+            reason: decision.reason,
+            source_event_id: decision.sourceEventId,
+            issued_tick: decision.issuedTick,
+            order: decision.order,
+            abandon_reason: abandon.reason,
+            attempts_used: abandon.attempts_used,
+            result,
+          },
+        },
       });
       return result;
     }),
@@ -903,7 +1812,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (typeof label !== "string" || label.length > 60) throw new AppError("SCHEMA_INVALID");
       const saveId = id("sav");
       const snapshot = snapshotFor(run, saveId, label, clock.now().toISOString());
-      database.createSave(snapshot, playerId(request));
+      database.createSave(snapshot, playerId(request), run.state);
       reply.status(201);
       return { schema_version: "cog.v1", save_id: saveId };
     }));
@@ -923,7 +1832,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return withRunLock(snapshot.run_id, () => {
       const run = writableRun(request, snapshot.run_id);
       if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
-      const restored = stateFromSnapshot(snapshot, run.runId, run.state.runtime);
+      const savedState = database.getSaveState(request.params.saveId, playerId(request));
+      const restored = stateFromSnapshot(snapshot, run.runId, savedState);
       database.loadSave(run.runId, restored, snapshot);
       return {
         schema_version: "cog.v1",
@@ -959,6 +1869,204 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });
+
+  app.get<{ Params: { runId: string } }>("/v1/runs/:runId/budget", async (request) => {
+    const run = ownedRun(request, request.params.runId);
+    const status = database.budgetStatus(run.runId);
+    return {
+      schema_version: "cog.v1",
+      run_id: run.runId,
+      ...budgetResponse(status),
+      requests: database.budgetRequests(run.runId).map((entry) => ({
+        request_id: entry.requestId,
+        decision_id: entry.decisionId,
+        request_variant: entry.requestVariant,
+        retry_of_request_id: entry.retryOfRequestId,
+        state: entry.state,
+        reserved_usd: usd(entry.reservedUsdNanos),
+        actual_usd: entry.actualUsdNanos === null ? null : usd(entry.actualUsdNanos),
+      })),
+    };
+  });
+
+  app.put<{ Params: { runId: string } }>(
+    "/v1/runs/:runId/budget/limits",
+    async (request) => withRunLock(request.params.runId, () => {
+      const run = writableRun(request, request.params.runId);
+      const body = validateBudgetLimits(request.body);
+      const status = database.updateBudgetLimits(run.runId, {
+        maxCalls: body.max_calls,
+        maxUsdNanos: Math.round(body.max_usd * NANOS_PER_USD),
+        maxTokens: body.max_tokens,
+      });
+      if (status === undefined) throw new AppError("INTERNAL");
+      return {
+        schema_version: "cog.v1",
+        run_id: run.runId,
+        ...budgetResponse(status),
+      };
+    }),
+  );
+
+  app.put<{ Params: { runId: string; requestId: string } }>(
+    "/v1/runs/:runId/budget/requests/:requestId",
+    async (request) => withRunLock(request.params.runId, () => {
+      const run = writableRun(request, request.params.runId);
+      validateBudgetRequestId(request.params.requestId);
+      const body = validateBudgetPermit(request.body);
+      const requestHash = proposalHash(body);
+      const existingReservation = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (existingReservation !== undefined) {
+        if (existingReservation.requestHash !== requestHash) {
+          throw new AppError("IDEMPOTENCY_CONFLICT", { details: { run_id: run.runId } });
+        }
+        return replayedPermitResponse(existingReservation, database.budgetStatus(run.runId));
+      }
+      const decision = verifyDecision(run, body.decision_id);
+      if (!storedDecisionHasCause(run.state, decision)) {
+        throw new AppError("DECISION_NOT_FOUND", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      if (!canActorDecideNow(run.state, decision.actorId) ||
+          isDecisionStale(run.state, staleCheckRecord(run.state, decision))) {
+        throw new AppError("DECISION_EXPIRED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      const authorization = authoritativeBudgetRequest(
+        decision,
+        body.request_variant,
+        body.retry_of_request_id,
+      );
+      if (body.model !== authorization.model ||
+          body.price_table_version !== authorization.priceTableVersion) {
+        throw new AppError("VERSION_UNSUPPORTED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      const result = database.reserveBudget({
+        runId: run.runId,
+        requestId: request.params.requestId,
+        decisionId: decision.decisionId,
+        requestHash,
+        requestJson: JSON.stringify({
+          schema_version: "cog.v1",
+          decision_id: decision.decisionId,
+          model: authorization.model,
+          price_table_version: authorization.priceTableVersion,
+          request_variant: authorization.requestVariant,
+          retry_of_request_id: authorization.retryOfRequestId,
+          input_tokens_upper_bound: authorization.inputTokensUpperBound,
+          max_output_tokens: authorization.maxOutputTokens,
+        }),
+        model: authorization.model,
+        priceTableVersion: authorization.priceTableVersion,
+        inputTokensUpperBound: authorization.inputTokensUpperBound,
+        maxOutputTokens: authorization.maxOutputTokens,
+        reservedUsdNanos: authorization.reservedUsdNanos,
+        reservedTokens: authorization.reservedTokens,
+        inputPriceNanos: authorization.price.input,
+        outputPriceNanos: authorization.price.output,
+        cacheReadPriceNanos: authorization.price.cacheRead,
+        cacheWritePriceNanos: authorization.price.cacheWrite,
+        requestVariant: authorization.requestVariant,
+        retryOfRequestId: authorization.retryOfRequestId,
+        createdAt: clock.now().toISOString(),
+      }, decision.maxModelCalls, (status) => JSON.stringify(permitResponse(
+        request.params.requestId,
+        decision.decisionId,
+        authorization,
+        status,
+      )));
+      if (result.kind === "conflict") {
+        throw new AppError("IDEMPOTENCY_CONFLICT", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+        });
+      }
+      if (result.kind === "unavailable") {
+        if (result.reason === "decision_allowance" || result.reason === "transport_retry") {
+          throw new AppError("ATTEMPTS_EXHAUSTED", {
+            details: { run_id: run.runId, decision_id: decision.decisionId },
+          });
+        }
+        if (result.reason === "pending") {
+          throw new AppError("RATE_LIMITED", {
+            details: { run_id: run.runId, decision_id: decision.decisionId },
+          });
+        }
+        throw new AppError("RUN_BUDGET_EXHAUSTED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId },
+          violations: [{
+            code: "FIELD_COMBINATION",
+            path: "/budget/status",
+            detail: result.reason,
+          }],
+        });
+      }
+      if (result.kind === "replayed") {
+        return replayedPermitResponse(result.record, database.budgetStatus(run.runId));
+      }
+      return permitResponse(request.params.requestId, decision.decisionId, authorization, result.status);
+    }),
+  );
+
+  app.put<{ Params: { runId: string; requestId: string } }>(
+    "/v1/runs/:runId/budget/requests/:requestId/settlement",
+    async (request) => withRunLock(request.params.runId, () => {
+      // A provider response may return after another tab takes over. The
+      // owning session may still settle this existing claim, but cannot open a
+      // new one without the current epoch.
+      const run = ownedRun(request, request.params.runId);
+      validateBudgetRequestId(request.params.requestId);
+      const body = validateBudgetSettlement(request.body);
+      const reservation = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (reservation === undefined) {
+        throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
+      }
+      const actualUsdNanos = body.status === "usage_unknown"
+        ? null
+        : actualRequestCostNanos(body, reservation);
+      const settlementHash = proposalHash(body);
+      const result = database.settleBudget(
+        run.runId,
+        request.params.requestId,
+        settlementHash,
+        body.status === "usage_unknown"
+          ? {
+              usdNanos: null,
+              inputTokens: null,
+              outputTokens: null,
+              cacheReadInputTokens: null,
+              cacheWriteInputTokens: null,
+            }
+          : {
+              usdNanos: actualUsdNanos,
+              inputTokens: body.input_tokens,
+              outputTokens: body.output_tokens,
+              cacheReadInputTokens: body.cache_read_input_tokens,
+              cacheWriteInputTokens: body.cache_write_input_tokens,
+            },
+        clock.now().toISOString(),
+        (status, updated) => JSON.stringify(settlementResponse(updated, status)),
+      );
+      if (result.kind === "missing") {
+        throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
+      }
+      if (result.kind === "conflict") {
+        throw new AppError("IDEMPOTENCY_CONFLICT", {
+          details: { run_id: run.runId, decision_id: reservation.decisionId },
+        });
+      }
+      if (result.kind === "replayed") {
+        if (result.record.settlementResponseJson === null) throw new AppError("INTERNAL");
+        return JSON.parse(result.record.settlementResponseJson) as unknown;
+      }
+      const settled = database.getBudgetRequest(run.runId, request.params.requestId);
+      if (settled?.settlementResponseJson === null || settled === undefined) throw new AppError("INTERNAL");
+      return JSON.parse(settled.settlementResponseJson) as unknown;
+    }),
+  );
 
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/usage", async (request, reply) =>
     withRunLock(request.params.runId, () => {

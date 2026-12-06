@@ -1,8 +1,58 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createBuiltInSample, issueDecision } from "@cog/engine";
+import type { CommittedEvent, DecisionContext, PendingDecision } from "@cog/contracts";
+import {
+  createBuiltInSample,
+  issueDecision,
+  nextEventChainHash,
+  withStateHash,
+  type CanonicalJsonValue,
+} from "@cog/engine";
 
 import { ApiClient } from "./api.js";
+
+function decisionContextFor(trigger: PendingDecision): DecisionContext {
+  const base = createBuiltInSample();
+  const stateVersion = base.world.state_version + 1;
+  const seq = base.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: trigger.source_event_id ?? `evt_${String(seq).padStart(6, "0")}`,
+    run_id: base.world.run_id,
+    seq,
+    state_version: stateVersion,
+    tick: base.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "test_dramatic_trigger" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [trigger.actor_id],
+    log_text: "測試用的戲劇事件發生了。",
+  };
+  const state = withStateHash({
+    ...base,
+    world: {
+      ...base.world,
+      state_version: stateVersion,
+      last_event_seq: seq,
+    },
+    events: [...base.events, event],
+    pendingDecisions: [...base.pendingDecisions, trigger],
+    eventChainHead: nextEventChainHash(
+      base.eventChainHead,
+      event as unknown as CanonicalJsonValue,
+    ),
+  });
+  return issueDecision(state, {
+    actorId: trigger.actor_id,
+    decisionId: "dec_no_content_01",
+    turnId: 1,
+    leaseExpiresAt: "2030-01-01T00:00:00.000Z",
+    trigger,
+  }).context;
+}
 
 describe("ApiClient usage reporting", () => {
   afterEach(() => {
@@ -111,18 +161,13 @@ describe("ApiClient usage reporting", () => {
     const client = new ApiClient();
     client.runId = "run_no_content";
     client.lockEpoch = 5;
-    const pending = {
+    const pending: PendingDecision = {
       actor_id: "chr_xiaoqing",
-      reason: "addressed" as const,
+      reason: "addressed",
       source_event_id: "evt_000001",
       not_before_tick: 1080,
     };
-    const context = issueDecision(createBuiltInSample(), {
-      actorId: pending.actor_id,
-      decisionId: "dec_no_content_01",
-      turnId: 1,
-      leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-    }).context;
+    const context = decisionContextFor(pending);
 
     await expect(client.openDecision(pending)).resolves.toBeNull();
     await expect(client.abandon(context, "aborted", 0)).resolves.toBeNull();

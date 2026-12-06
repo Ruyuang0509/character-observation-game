@@ -150,7 +150,16 @@ describe("five successful actions", () => {
 
   it("use_item give lasts two ticks and transfers the item", () => {
     const held = giveItem(kitchenState(), "chr_xiaoqing", "itm_pudding");
-    const decision = issue(held);
+    const targetHeld = withStateHash({
+      ...held,
+      pendingDecisions: [{
+        actor_id: "chr_azhe",
+        reason: "perceived_event",
+        source_event_id: "evt_900009",
+        not_before_tick: held.world.sim_tick,
+      }],
+    });
+    const decision = issue(targetHeld);
     const output = outputFor("use_item", { item_mode: "give", target_id: "chr_azhe" });
     const result = apply(decision.state, proposal(decision.context, output), new SeededRng("give"));
     expect(result.ok).toBe(true);

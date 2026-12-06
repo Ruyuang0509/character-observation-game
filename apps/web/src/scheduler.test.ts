@@ -4,12 +4,20 @@ import type {
   ActionProposal,
   AdvanceResponse,
   CommitResult,
+  CommittedEvent,
   DecisionContext,
   ErrorCode,
   ErrorResponse,
   PendingDecision,
 } from "@cog/contracts";
-import { createBuiltInSample, issueDecision } from "@cog/engine";
+import {
+  createBuiltInSample,
+  issueDecision,
+  nextEventChainHash,
+  withStateHash,
+  type CanonicalJsonValue,
+  type EngineState,
+} from "@cog/engine";
 
 import { HttpError, type SchedulerBackend } from "./api.js";
 import { ActiveProvider } from "./active-provider.js";
@@ -27,18 +35,78 @@ import { SimulationScheduler } from "./scheduler.js";
 
 const pending: PendingDecision = {
   actor_id: "chr_xiaoqing",
+  reason: "perceived_event",
+  source_event_id: "evt_000001",
+  not_before_tick: 1080,
+};
+
+const idlePending: PendingDecision = {
+  actor_id: "chr_xiaoqing",
   reason: "idle",
   source_event_id: null,
   not_before_tick: 1080,
 };
 
+function withDramaticTrigger(state: EngineState, actorId: string): {
+  readonly state: EngineState;
+  readonly trigger: PendingDecision;
+} {
+  const stateVersion = state.world.state_version + 1;
+  const seq = state.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: `evt_${String(seq).padStart(6, "0")}`,
+    run_id: state.world.run_id,
+    seq,
+    state_version: stateVersion,
+    tick: state.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "test_dramatic_trigger" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [actorId],
+    log_text: "測試用的戲劇事件發生了。",
+  };
+  const trigger: PendingDecision = {
+    actor_id: actorId,
+    reason: "perceived_event",
+    source_event_id: event.event_id,
+    not_before_tick: state.world.sim_tick,
+  };
+  return {
+    state: withStateHash({
+      ...state,
+      world: {
+        ...state.world,
+        state_version: stateVersion,
+        last_event_seq: seq,
+      },
+      events: [...state.events, event],
+      pendingDecisions: [
+        ...state.pendingDecisions.filter((entry) =>
+          entry.actor_id !== actorId || entry.reason !== trigger.reason),
+        trigger,
+      ],
+      eventChainHead: nextEventChainHash(
+        state.eventChainHead,
+        event as unknown as CanonicalJsonValue,
+      ),
+    }),
+    trigger,
+  };
+}
+
 function decisionContext(turn = 1, actorId = "chr_xiaoqing"): DecisionContext {
-  return issueDecision(createBuiltInSample(), {
+  const prepared = withDramaticTrigger(createBuiltInSample(), actorId);
+  return issueDecision(prepared.state, {
     actorId,
     decisionId: `dec_01scheduler${turn}${actorId.slice(4)}`,
     turnId: turn,
     leaseExpiresAt: "2030-01-01T00:00:00.000Z",
     maxModelCalls: 3,
+    trigger: prepared.trigger,
   }).context;
 }
 
@@ -240,7 +308,23 @@ async function runOnce(
 }
 
 describe("SimulationScheduler 錯誤處理", () => {
-  it("只處理權威端已發布的 pending，直接開啟一次 decision", async () => {
+  it("idle 不建立 lease 或呼叫供應商，dramatic pending 才直接開啟一次 decision", async () => {
+    const idleBackend = new FakeBackend([null]);
+    const idleProvider = new MockProvider("normal");
+    const idleScheduler = new SimulationScheduler(
+      idleBackend,
+      idleProvider,
+      {},
+      { intervalMs: 60_000 },
+    );
+
+    await runOnce(idleScheduler, idlePending);
+    idleScheduler.stop();
+    expect(idleBackend.openCount).toBe(1);
+    expect(idleProvider.requestCount).toBe(0);
+    expect(idleBackend.proposals).toEqual([]);
+    expect(idleBackend.abandons).toEqual([]);
+
     const backend = new FakeBackend();
     const provider = new MockProvider("normal");
     const scheduler = new SimulationScheduler(backend, provider, {}, { intervalMs: 60_000 });

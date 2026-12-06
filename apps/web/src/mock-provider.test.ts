@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import type { DecisionContext, ModelOutput } from "@cog/contracts";
-import { createBuiltInSample, issueDecision } from "@cog/engine";
+import type {
+  CommittedEvent,
+  DecisionContext,
+  ModelOutput,
+  PendingDecision,
+} from "@cog/contracts";
+import {
+  createBuiltInSample,
+  issueDecision,
+  nextEventChainHash,
+  withStateHash,
+  type CanonicalJsonValue,
+  type EngineState,
+} from "@cog/engine";
 
 import { MockProvider } from "./mock-provider.js";
 import { whitelistModelOutput, type ProviderResult } from "./provider.js";
@@ -13,14 +25,75 @@ function successfulOutput(result: ProviderResult): ModelOutput {
   return output;
 }
 
-function context() {
-  return issueDecision(createBuiltInSample(), {
-    actorId: "chr_xiaoqing",
-    decisionId: "dec_01testcontext",
+function withDramaticTrigger(state: EngineState, actorId: string): {
+  readonly state: EngineState;
+  readonly trigger: PendingDecision;
+} {
+  const stateVersion = state.world.state_version + 1;
+  const seq = state.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: `evt_${String(seq).padStart(6, "0")}`,
+    run_id: state.world.run_id,
+    seq,
+    state_version: stateVersion,
+    tick: state.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "test_dramatic_trigger" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [actorId],
+    log_text: "測試用的戲劇事件發生了。",
+  };
+  const trigger: PendingDecision = {
+    actor_id: actorId,
+    reason: "perceived_event",
+    source_event_id: event.event_id,
+    not_before_tick: state.world.sim_tick,
+  };
+  return {
+    state: withStateHash({
+      ...state,
+      world: {
+        ...state.world,
+        state_version: stateVersion,
+        last_event_seq: seq,
+      },
+      events: [...state.events, event],
+      pendingDecisions: [
+        ...state.pendingDecisions.filter((entry) =>
+          entry.actor_id !== actorId || entry.reason !== trigger.reason),
+        trigger,
+      ],
+      eventChainHead: nextEventChainHash(
+        state.eventChainHead,
+        event as unknown as CanonicalJsonValue,
+      ),
+    }),
+    trigger,
+  };
+}
+
+function contextFor(
+  state: EngineState,
+  actorId: string,
+  decisionId: string,
+): DecisionContext {
+  const prepared = withDramaticTrigger(state, actorId);
+  return issueDecision(prepared.state, {
+    actorId,
+    decisionId,
     turnId: 1,
     leaseExpiresAt: "2030-01-01T00:00:00.000Z",
     maxModelCalls: 3,
+    trigger: prepared.trigger,
   }).context;
+}
+
+function context(): DecisionContext {
+  return contextFor(createBuiltInSample(), "chr_xiaoqing", "dec_01testcontext");
 }
 
 describe("MockProvider", () => {
@@ -67,7 +140,7 @@ describe("MockProvider", () => {
 
   it("信任權威端的 legal_actions，不在 mock 內排除 room", async () => {
     const sample = createBuiltInSample();
-    const original = issueDecision({
+    const original = contextFor({
       ...sample,
       world: {
         ...sample.world,
@@ -75,13 +148,7 @@ describe("MockProvider", () => {
           ? { ...character, location_id: "loc_room_xiaoqing", position: { x: 2, y: 3 } }
           : character) as typeof sample.world.characters,
       },
-    }, {
-      actorId: "chr_xiaoqing",
-      decisionId: "dec_01mockfarroom",
-      turnId: 1,
-      leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-      maxModelCalls: 3,
-    }).context;
+    }, "chr_xiaoqing", "dec_01mockfarroom");
     const talk = original.legal_actions.find((action) => action.action_type === "talk_to");
     const room = talk?.options.find((option) => option.target_id === "room");
     if (talk === undefined || room === undefined) throw new Error("測試情境缺少 room talk_to");
@@ -106,13 +173,11 @@ describe("MockProvider", () => {
   });
 
   it("持有物不能食用時選擇合法的 place 模式", async () => {
-    const original = issueDecision(createBuiltInSample(), {
-      actorId: "chr_azhe",
-      decisionId: "dec_01mockitemmode",
-      turnId: 1,
-      leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-      maxModelCalls: 3,
-    }).context;
+    const original = contextFor(
+      createBuiltInSample(),
+      "chr_azhe",
+      "dec_01mockitemmode",
+    );
     const useItem = original.legal_actions.find((action) => action.action_type === "use_item");
     if (useItem === undefined) throw new Error("測試情境缺少 use_item");
     const useOnly = { ...original, legal_actions: [useItem] } as DecisionContext;

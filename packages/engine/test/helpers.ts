@@ -1,14 +1,18 @@
 import type {
   ActionProposal,
   CharacterState,
+  CommittedEvent,
   DecisionContext,
   ModelOutput,
+  PendingDecision,
   WorldState,
 } from "../src/index.js";
 import {
   createBuiltInSample,
   issueDecision,
+  nextEventChainHash,
   withStateHash,
+  type CanonicalJsonValue,
   type EngineState,
 } from "../src/index.js";
 
@@ -62,16 +66,72 @@ export function giveItem(
   });
 }
 
+export function withCommittedDramaticTrigger(
+  state: EngineState,
+  actorId: string,
+  reason: PendingDecision["reason"] = "perceived_event",
+): {
+  state: EngineState;
+  trigger: PendingDecision;
+  event: CommittedEvent;
+} {
+  const stateVersion = state.world.state_version + 1;
+  const seq = state.world.last_event_seq + 1;
+  const event: CommittedEvent = {
+    event_id: "evt_" + String(seq).padStart(6, "0"),
+    run_id: state.world.run_id,
+    seq,
+    state_version: stateVersion,
+    tick: state.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "test_dramatic_trigger" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [actorId],
+    log_text: "測試用的戲劇事件發生了。",
+  };
+  const trigger: PendingDecision = {
+    actor_id: actorId,
+    reason,
+    source_event_id: event.event_id,
+    not_before_tick: state.world.sim_tick,
+  };
+  const triggered = withStateHash({
+    ...state,
+    world: {
+      ...state.world,
+      state_version: stateVersion,
+      last_event_seq: seq,
+    },
+    events: [...state.events, event],
+    pendingDecisions: [
+      ...state.pendingDecisions.filter((pending) =>
+        pending.actor_id !== actorId || pending.reason !== reason),
+      trigger,
+    ],
+    eventChainHead: nextEventChainHash(
+      state.eventChainHead,
+      event as unknown as CanonicalJsonValue,
+    ),
+  });
+  return { state: triggered, trigger, event };
+}
+
 export function issue(
   state: EngineState,
   actorId = "chr_xiaoqing",
 ): { state: EngineState; context: DecisionContext } {
   sequence += 1;
-  const issued = issueDecision(state, {
+  const prepared = withCommittedDramaticTrigger(state, actorId);
+  const issued = issueDecision(prepared.state, {
     actorId,
     decisionId: "dec_" + String(sequence).padStart(10, "0"),
     turnId: sequence,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
+    trigger: prepared.trigger,
   });
   return { state: issued.newState, context: issued.context };
 }

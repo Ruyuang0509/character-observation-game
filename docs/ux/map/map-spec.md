@@ -519,7 +519,7 @@ P2 也不必為既有 `ObjectState.flags` 改 schema，但需要引擎新增「a
 15. **燈光矩陣（visual regression）**：8 個時段×天氣 fixture 截圖；window 色／雨紋／lamp multiplier 符合表；同 event 僅一 focus。
 16. **focus 節流（fake timer）**：1000 ms 內連續三個短事件只保留第一 focus；滿 1000 ms 才切；正常 180 ms，reduced-motion 0 ms。
 17. **對比（script／取樣）**：三角色在各房地板、focus 與 62.5% 非 focus 下皆 ≥3:1；姓名關閉仍不影響可見輪廓。
-18. **4× 無姓名盲測（manual）**：至少 10 位未參與設計者，每人看 30 個隨機 1 秒片段（10 個／角色，含走路、桌前、共享物件）；問題固定為「誰／哪一房／在做什麼」。每一維及三維全對率都 ≥90%。共四輪都做：720 px@1×、720 px@4×、1440 page@1×、1440 page@4×。**任一輪 <90% 就回退 16×10**，先重做版面，不以常駐姓名補救。
+18. **4× 無姓名盲測（manual，TODO）**：至少 10 位未參與設計者，每人看 30 個隨機 1 秒片段（10 個／角色，含走路、桌前、共享物件）。四輪都必須取樣 `(15,7)` 門口對向穿越、同方向連續數格疊行，以及兩角色短暫重疊的那一刻；問題固定為「誰／哪一房／在做什麼」。每輪的「誰」「哪一房」「在做什麼」各維正確率及三者全對率都須 ≥90%。四輪為 720 px stage@1×、720 px stage@4×、1440 px page@1×、1440 px page@4×；**任一輪任一門檻 <90% 就回退 16×10**，先重做版面，不以常駐姓名補救。
 19. **長跑死鎖（scripted browser + log）**：固定 seed，0.5×／1×／4× 各跑 30 分鐘模擬時間，另跑 8 小時 headless；統計 `NO_PATH`、action_interrupted、同一角色連續 3 次同門失敗。接受門檻：無永久停滯（所有 active 角色 30 simulated minutes 內至少完成或開始一次 action），同一門連續 3 次失敗為 0；任何永久停滯阻擋 P1。
 20. **30 分鐘觀看效能（manual）**：中階筆電、1440 page、4×；動態 Graphics≤30、draw calls≤20、無逐幀 React commit。切背景後 ticker 停，回前景不自動暴衝。
 21. **reduced-motion（manual）**：作業系統開啟減少動態；focus 瞬切、無 prop loop／雨動畫，角色路徑仍以必要位置更新且資訊完整。

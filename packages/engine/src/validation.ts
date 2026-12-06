@@ -10,9 +10,15 @@ import {
   type ViolationCode,
 } from "@cog/contracts";
 
-import { findPath, pathToRange, type GridMap } from "./pathfinding.js";
+import {
+  pathToLocation as staticPathToLocation,
+  pathToObjectSeat,
+  staticGridFor,
+} from "./movement.js";
+import { pathToRange, type GridMap } from "./pathfinding.js";
 import {
   characterById,
+  entityVersion,
   isDecisionStale,
   manhattan,
 } from "./state.js";
@@ -48,35 +54,29 @@ function failure(code: ErrorCode, violations: RuleViolation[] = []): ValidationR
 }
 
 export function gridFor(state: EngineState, actorId: string, allowCharacterId?: string): GridMap {
-  const characterTiles = state.world.characters
-    .filter((character) =>
-      character.character_id !== actorId &&
-      character.character_id !== allowCharacterId &&
-      character.status !== "away")
-    .map((character) => character.position);
-  return {
-    width: state.worldConfig.scene.grid.width,
-    height: state.worldConfig.scene.grid.height,
-    blocked: [...state.worldConfig.scene.grid.blocked_tiles, ...characterTiles],
-  };
+  void actorId;
+  void allowCharacterId;
+  return staticGridFor(state);
+}
+
+function isSameTickObjectContention(
+  state: EngineState,
+  decision: DecisionRecord,
+  proposal: ActionProposal,
+): boolean {
+  if (proposal.output.action_type !== "interact_with") return false;
+  const staleIds = Object.entries(decision.readSet)
+    .filter(([entityId, expected]) => entityVersion(state, entityId) !== expected)
+    .map(([entityId]) => entityId);
+  if (staleIds.length !== 1 || staleIds[0] !== proposal.output.target_id) return false;
+  return Object.values(state.runtime.inFlight).some((action) =>
+    action.output.action_type === "interact_with" &&
+    action.output.target_id === proposal.output.target_id &&
+    (action.reservationStartedTick ?? Number.NEGATIVE_INFINITY) === state.world.sim_tick);
 }
 
 export function pathToLocation(state: EngineState, actor: CharacterState, locationId: string): Position[] | null {
-  const location = state.worldConfig.scene.locations.find((entry) => entry.location_id === locationId);
-  if (location === undefined) return null;
-  const grid = gridFor(state, actor.character_id);
-  const candidates: Position[][] = [];
-  for (let y = location.bounds.y; y < location.bounds.y + location.bounds.h; y += 1) {
-    for (let x = location.bounds.x; x < location.bounds.x + location.bounds.w; x += 1) {
-      const path = findPath(grid, actor.position, { x, y });
-      if (path !== null) candidates.push(path);
-    }
-  }
-  candidates.sort((left, right) =>
-    left.length - right.length ||
-    (left[left.length - 1]?.y ?? 0) - (right[right.length - 1]?.y ?? 0) ||
-    (left[left.length - 1]?.x ?? 0) - (right[right.length - 1]?.x ?? 0));
-  return candidates[0] ?? null;
+  return staticPathToLocation(state, actor, locationId);
 }
 
 function optionFor(decision: DecisionRecord, output: ModelOutput): {
@@ -175,7 +175,8 @@ export function validateProposal(state: EngineState, input: unknown): Validation
   const decision = state.runtime.decisions[proposal.decision_id];
   if (decision === undefined) return failure("DECISION_NOT_FOUND");
   if (proposal.context_digest !== decision.contextDigest) return failure("CONTEXT_DIGEST_MISMATCH");
-  if (isDecisionStale(state, decision, proposal.output.action_type)) return failure("STALE_CONTEXT");
+  if (isDecisionStale(state, decision, proposal.output.action_type) &&
+      !isSameTickObjectContention(state, decision, proposal)) return failure("STALE_CONTEXT");
   const actor = characterById(state, decision.actorId);
   if (actor === undefined) return failure("RUN_NOT_FOUND");
   if (actor.status === "asleep") {
@@ -262,7 +263,10 @@ export function validateProposal(state: EngineState, input: unknown): Validation
       if (path.length === 0) return failure("NO_PATH");
       destination = path[path.length - 1] ?? actor.position;
     }
-    duration = 1 + Math.floor(Array.from(output.utterance).length / 40);
+    duration = Math.max(
+      1 + Math.floor(Array.from(output.utterance).length / 40),
+      Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
+    );
     if (output.share_fact_id !== "none" && !state.world.knowledge.some((knowledge) =>
       knowledge.character_id === actor.character_id && knowledge.fact_id === output.share_fact_id)) {
       return failure("ILLEGAL_ACTION", [violation("FACT_NOT_KNOWN", "/output/share_fact_id", "The speaker does not know this fact.")]);
@@ -277,7 +281,15 @@ export function validateProposal(state: EngineState, input: unknown): Validation
     if (affordance === undefined) {
       return failure("ILLEGAL_ACTION", [violation("AFFORDANCE_NOT_ON_TARGET", "/output/affordance_id", "The target does not offer this affordance.")]);
     }
-    if (objectState.occupied_by.length >= affordance.capacity) {
+    const sameTickContenders = new Set(Object.entries(state.runtime.inFlight)
+      .filter(([, action]) =>
+        action.output.action_type === "interact_with" &&
+        action.output.target_id === objectDef.object_id &&
+        (action.reservationStartedTick ?? Number.NEGATIVE_INFINITY) === state.world.sim_tick)
+      .map(([actorId]) => actorId));
+    const fixedOccupants = objectState.occupied_by.filter((actorId) =>
+      !sameTickContenders.has(actorId));
+    if (fixedOccupants.length >= affordance.capacity) {
       return failure("TARGET_BUSY", [violation("OBJECT_AT_CAPACITY", "/output/target_id", "The object is at capacity.")]);
     }
     if (affordance.requires_item_tag !== undefined) {
@@ -287,11 +299,14 @@ export function validateProposal(state: EngineState, input: unknown): Validation
         return failure("ILLEGAL_ACTION", [violation("AFFORDANCE_REQUIRES_ITEM", "/output/affordance_id", "A required item is not held.")]);
       }
     }
-    path = pathToRange(gridFor(state, actor.character_id), actor.position, objectDef.tile, 1) ?? [];
+    path = pathToObjectSeat(state, actor.position, objectDef.object_id) ?? [];
     if (path.length === 0) return failure("NO_PATH");
     destination = path[path.length - 1] ?? actor.position;
     targetLocationId = objectDef.location_id;
-    duration = affordance.duration_ticks;
+    duration = Math.max(
+      affordance.duration_ticks,
+      Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
+    );
     reservedObjectIds = [objectDef.object_id];
   } else if (output.action_type === "use_item") {
     if (!(actor.inventory as readonly string[]).includes(output.item_id)) {

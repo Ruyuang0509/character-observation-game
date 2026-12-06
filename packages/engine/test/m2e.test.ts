@@ -21,6 +21,7 @@ import {
   kitchenState,
   outputFor,
   proposal,
+  withCommittedDramaticTrigger,
 } from "./helpers.js";
 
 function issued(
@@ -28,12 +29,15 @@ function issued(
   decisionId: string,
   trigger?: PendingDecision,
 ) {
-  return issueDecision(state, {
+  const prepared = trigger === undefined
+    ? withCommittedDramaticTrigger(state, "chr_xiaoqing")
+    : { state, trigger };
+  return issueDecision(prepared.state, {
     actorId: "chr_xiaoqing",
     decisionId,
     turnId: 1,
     leaseExpiresAt: "2030-01-01T00:00:00.000Z",
-    ...(trigger === undefined ? {} : { trigger }),
+    trigger: prepared.trigger,
   });
 }
 
@@ -99,13 +103,13 @@ describe("M2-E decision availability", () => {
 
   it("keeps an addressed decision through non-interruptible sleep and issues it once after waking", () => {
     const base = createBuiltInSample("m2e-sleep-queue");
-    const original: PendingDecision = {
-      actor_id: "chr_xiaoqing",
-      reason: "addressed",
-      source_event_id: "evt_999999",
-      not_before_tick: base.world.sim_tick,
-    };
-    const queued = { ...base, pendingDecisions: [original] };
+    const prepared = withCommittedDramaticTrigger(
+      base,
+      "chr_xiaoqing",
+      "addressed",
+    );
+    const original = prepared.trigger;
+    const queued = prepared.state;
     const sleepLease = issued(queued, "dec_m2esleep0001");
     const sleep = apply(
       sleepLease.newState,
@@ -182,7 +186,7 @@ describe("M2-E decision availability", () => {
     const afterWake = issued(woke, "dec_m2eafterwake", ready[0]);
     expect(afterWake.context.trigger).toEqual({
       reason: "addressed",
-      source_event_id: "evt_999999",
+      source_event_id: original.source_event_id,
     });
     expect(afterWake.newState.pendingDecisions.some((pending) =>
       pending.actor_id === "chr_xiaoqing" && pending.reason === "addressed")).toBe(false);
@@ -377,8 +381,30 @@ describe("M2-E fixed-seed engine liveness", () => {
     expect(rejected).toBe(0);
     expect(state.events.length).toBeGreaterThan(100);
     expect(state.events.some((event) => event.type === "utterance")).toBe(true);
+    expect(state.pendingDecisions.some((pending) => pending.reason === "idle")).toBe(false);
     expect(state.events.some((event) =>
       event.type === "action_started" && event.payload["action_type"] === "move_to"),
     ).toBe(true);
+  });
+
+  it("keeps a quiet fixture silent while rules continue to move the household", () => {
+    const initial = createBuiltInSample("m2e-quiet-liveness");
+    const quiet = withStateHash({
+      ...initial,
+      worldConfig: { ...initial.worldConfig, event_deck: [] },
+      world: {
+        ...initial.world,
+        environment: {
+          ...initial.world.environment,
+          next_director_tick: initial.world.sim_tick + 10_000,
+        },
+      },
+    });
+    const progressed = advance(quiet, 600, new SeededRng(quiet.world.rng_state));
+
+    expect(progressed.newState.world.sim_tick).toBe(quiet.world.sim_tick + 600);
+    expect(progressed.newState.events.filter((event) => event.type === "utterance")).toEqual([]);
+    expect(progressed.newState.events.some((event) => event.type === "action_started")).toBe(true);
+    expect(progressed.newState.pendingDecisions).toEqual([]);
   });
 });

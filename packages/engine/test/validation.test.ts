@@ -65,6 +65,44 @@ describe("5.11 failure cases", () => {
     expect(result.error.violations[0]?.code).toBe("TARGET_NOT_IN_RANGE");
   });
 
+  it("accepts talk_to when the target moved but remains awake and in range", () => {
+    const decision = issue(kitchenState());
+    const moved = {
+      ...decision.state,
+      world: {
+        ...decision.state.world,
+        characters: decision.state.world.characters.map((entry) =>
+          entry.character_id === "chr_azhe"
+            ? { ...entry, position: { x: 10, y: 9 } }
+            : entry) as WorldState["characters"],
+      },
+    };
+
+    const result = apply(moved, proposal(decision.context, outputFor("talk_to")), rng);
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts room talk when a bystander moved within the same location", () => {
+    const decision = issue(kitchenState());
+    const moved = {
+      ...decision.state,
+      world: {
+        ...decision.state.world,
+        characters: decision.state.world.characters.map((entry) =>
+          entry.character_id === "chr_wenwen"
+            ? { ...entry, position: { x: 6, y: 8 } }
+            : entry) as WorldState["characters"],
+      },
+    };
+
+    const result = apply(
+      moved,
+      proposal(decision.context, outputFor("talk_to", { target_id: "room" })),
+      rng,
+    );
+    expect(result.ok).toBe(true);
+  });
+
   it("rejects talking to an asleep target", () => {
     const base = kitchenState();
     const decision = issue(base);

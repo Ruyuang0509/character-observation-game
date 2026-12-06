@@ -20,6 +20,7 @@ import {
   giveItem,
   kitchenState,
   outputFor,
+  withCommittedDramaticTrigger,
 } from "./helpers.js";
 
 declare const console: { log: (...values: unknown[]) => void };
@@ -29,11 +30,13 @@ function deterministicRun(): string[] {
   let state = kitchenState();
   const hashes: string[] = [];
   for (let index = 0; index < 8; index += 1) {
-    const issued = issueDecision(state, {
+    const prepared = withCommittedDramaticTrigger(state, "chr_xiaoqing");
+    const issued = issueDecision(prepared.state, {
       actorId: "chr_xiaoqing",
       decisionId: "dec_deterministic" + index,
       turnId: index + 1,
       leaseExpiresAt: "2030-01-01T00:00:00Z",
+      trigger: prepared.trigger,
     });
     const input: ActionProposal = {
       schema_version: "cog.v1",
@@ -389,6 +392,8 @@ function applyScenario(
       },
     };
   } else if (scenario === "talk_target_moved" || scenario === "talk_target_asleep") {
+    const movedLocation = state.worldConfig.scene.locations.find((location) =>
+      location.location_id !== actor.location_id);
     changed = {
       ...state,
       world: {
@@ -396,7 +401,13 @@ function applyScenario(
         characters: state.world.characters.map((entry) =>
           entry.character_id === output.target_id
             ? scenario === "talk_target_moved"
-              ? { ...entry, location_id: "loc_living", position: { x: 13, y: 8 } }
+              ? movedLocation === undefined
+                ? entry
+                : {
+                    ...entry,
+                    location_id: movedLocation.location_id,
+                    position: { x: movedLocation.bounds.x, y: movedLocation.bounds.y },
+                  }
               : { ...entry, status: "asleep" as const }
             : entry) as WorldState["characters"],
       },
@@ -544,11 +555,13 @@ function issueForFuzz(
   actorId: string,
   turn: number,
 ): { readonly state: EngineState; readonly context: DecisionContext } {
-  const issued = issueDecision(state, {
+  const prepared = withCommittedDramaticTrigger(state, actorId);
+  const issued = issueDecision(prepared.state, {
     actorId,
     decisionId: "dec_fuzz" + String(turn).padStart(10, "0"),
     turnId: turn,
     leaseExpiresAt: "2030-01-01T00:00:00Z",
+    trigger: prepared.trigger,
   });
   return { state: issued.newState, context: issued.context };
 }

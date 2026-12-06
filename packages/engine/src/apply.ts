@@ -9,6 +9,7 @@ import type {
   WorldState,
 } from "@cog/contracts";
 
+import { actionStartedText, movementTimingText } from "./activity-text.js";
 import {
   addPending,
   beginBatch,
@@ -22,8 +23,16 @@ import {
   writeMemoriesForEvent,
   type MutableEngineState,
 } from "./mutations.js";
+import {
+  isOccupiedByOther,
+  isReservedByOther,
+  isStaticWalkable,
+  occupiedTilesAtCommit,
+  reconcileReservations,
+  staticGridFor,
+} from "./movement.js";
 import { SeededRng } from "./rng.js";
-import { characterById, profileName } from "./state.js";
+import { characterById, locationAt, profileName } from "./state.js";
 import type {
   ApplyResult,
   EngineState,
@@ -37,10 +46,32 @@ function releaseAction(
   causeEventIds: readonly string[],
   decisionId: string | null,
   proposalId: string | null,
+  schedulePending = true,
+  settlePosition = true,
 ): CommittedEvent | null {
   const character = characterById(draft, characterId);
   if (character?.current_action === null || character?.current_action === undefined) return null;
   const runtime = draft.runtime.inFlight[characterId];
+  if (settlePosition && runtime !== undefined && isOccupiedByOther(draft, characterId, character.position)) {
+    const path = character.current_action.path ?? [];
+    const forward = path.slice(runtime.pathIndex + 1)
+      .find((tile) =>
+        isStaticWalkable(staticGridFor(draft), tile) &&
+        !isOccupiedByOther(draft, characterId, tile) &&
+        !isReservedByOther(draft, characterId, tile));
+    const fallback = forward ?? runtime.lastExclusivePosition;
+    if (fallback !== undefined &&
+        !isOccupiedByOther(draft, characterId, fallback) &&
+        !isReservedByOther(draft, characterId, fallback)) {
+      replaceCharacter(draft, characterId, (entry) => ({
+        ...entry,
+        entity_version: entry.entity_version + 1,
+        position: { ...fallback },
+        location_id: locationAt(draft, fallback) ?? entry.location_id,
+      }));
+    }
+  }
+  const settledCharacter = characterById(draft, characterId) ?? character;
   for (const objectId of runtime?.reservedObjectIds ?? []) {
     draft.world = {
       ...draft.world,
@@ -64,20 +95,28 @@ function releaseAction(
   const event = emit(draft, {
     type: "action_interrupted",
     actorId: characterId,
-    payload: { action_type: character.current_action.action_type },
+    payload: {
+      action_type: character.current_action.action_type,
+      position: { ...settledCharacter.position },
+      path: [{ ...settledCharacter.position }],
+      end_tick: draft.world.sim_tick,
+      ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+    },
     source: "rule",
     decisionId,
     proposalId,
     causeEventIds,
-    perceivedBy: charactersInLocation(draft, character.location_id),
+    perceivedBy: charactersInLocation(draft, settledCharacter.location_id),
     logText: profileName(draft, characterId) + "停下了原本正在做的事。",
   });
-  addPending(draft, {
-    actor_id: characterId,
-    reason: "interrupted",
-    source_event_id: event.event_id,
-    not_before_tick: draft.world.sim_tick,
-  });
+  if (schedulePending) {
+    addPending(draft, {
+      actor_id: characterId,
+      reason: "interrupted",
+      source_event_id: event.event_id,
+      not_before_tick: draft.world.sim_tick,
+    });
+  }
   return event;
 }
 
@@ -93,7 +132,7 @@ function changeRelationship(
   reasonCode: string,
   causeEventId: string,
   decisionId: string,
-  proposalId: string,
+  proposalId: string | null,
 ): void {
   const current = draft.world.relationships.find((relationship) =>
     relationship.from_id === fromId && relationship.to_id === toId);
@@ -201,6 +240,8 @@ function startTalk(
   draft: MutableEngineState,
   validated: ValidatedAction,
   started: CommittedEvent,
+  source: "model" | "fallback",
+  proposalId: string | null,
 ): void {
   const { output } = validated.proposal;
   const actorId = validated.actor.character_id;
@@ -226,7 +267,7 @@ function startTalk(
         targetId,
         [started.event_id],
         validated.proposal.decision_id,
-        validated.proposal.proposal_id,
+        proposalId,
       );
     }
   }
@@ -256,9 +297,9 @@ function startTalk(
       tone: output.tone,
       shared_fact_id: output.share_fact_id === "none" ? null : output.share_fact_id,
     },
-    source: "model",
+    source,
     decisionId: validated.proposal.decision_id,
-    proposalId: validated.proposal.proposal_id,
+    proposalId,
     causeEventIds: [started.event_id],
     perceivedBy,
     logText: profileName(draft, actorId) + "對" +
@@ -287,7 +328,7 @@ function startTalk(
         payload: { fact_id: output.share_fact_id, via: "told", from_id: actorId },
         source: "rule",
         decisionId: validated.proposal.decision_id,
-        proposalId: validated.proposal.proposal_id,
+        proposalId,
         causeEventIds: [utterance.event_id],
         perceivedBy: [targetId],
         logText: profileName(draft, targetId) + "從" + profileName(draft, actorId) + "口中知道了一件事。",
@@ -312,16 +353,22 @@ function startTalk(
         "rr_tone_" + output.tone,
         utterance.event_id,
         validated.proposal.decision_id,
-        validated.proposal.proposal_id,
+        proposalId,
       );
     }
   }
+}
+
+export interface ApplyOptions {
+  readonly source?: "model" | "fallback";
+  readonly proposalId?: string | null;
 }
 
 export function apply(
   state: EngineState,
   proposal: unknown,
   rng: SeededRng,
+  options: ApplyOptions = {},
 ): ApplyResult {
   const validation = validateProposal(state, proposal);
   if (!validation.ok) {
@@ -330,6 +377,10 @@ export function apply(
   const validated = validation.value;
   const output = validated.proposal.output;
   const actorId = validated.actor.character_id;
+  const source = options.source ?? "model";
+  const committedProposalId = options.proposalId === undefined
+    ? validated.proposal.proposal_id
+    : options.proposalId;
   const oldEventCount = state.events.length;
   const draft = beginBatch(state);
 
@@ -339,7 +390,9 @@ export function apply(
       actorId,
       [],
       validated.proposal.decision_id,
-      validated.proposal.proposal_id,
+      committedProposalId,
+      false,
+      false,
     );
   }
   for (const objectId of validated.reservedObjectIds) {
@@ -356,6 +409,10 @@ export function apply(
     };
   }
   const perceivedBy = charactersInLocation(draft, validated.actor.location_id);
+  const occupiedAtCommit = occupiedTilesAtCommit(draft, actorId);
+  const itemOwnerAtStart = output.item_id === "none"
+    ? null
+    : draft.runtime.items[output.item_id]?.ownerId ?? null;
   const started = emit(draft, {
     type: "action_started",
     actorId,
@@ -370,12 +427,35 @@ export function apply(
       reserved_object_ids: validated.reservedObjectIds,
       ...(validated.affordance === undefined ? {} : { animation_key: validated.affordance.animation_key }),
     },
-    source: "model",
+    source,
     decisionId: validated.proposal.decision_id,
-    proposalId: validated.proposal.proposal_id,
+    proposalId: committedProposalId,
+    causeEventIds: validated.decision.trigger.source_event_id === null
+      ? []
+      : [validated.decision.trigger.source_event_id],
     perceivedBy,
-    logText: profileName(draft, actorId) + "開始" + output.action_type + "。",
+    logText: actionStartedText(draft, actorId, output),
   });
+  if (validated.path.length > 1) {
+    emit(draft, {
+      type: "environment_event",
+      actorId,
+      payload: {
+        kind: "movement_timing",
+        position: { ...(validated.path[0] ?? validated.actor.position) },
+        path: validated.path,
+        destination: validated.destination,
+        end_tick: draft.world.sim_tick + validated.duration,
+        ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+      },
+      source: "rule",
+      decisionId: validated.proposal.decision_id,
+      proposalId: committedProposalId,
+      causeEventIds: [started.event_id],
+      perceivedBy,
+      logText: movementTimingText(draft, actorId, output),
+    });
+  }
   const currentAction: CurrentAction = {
     action_type: output.action_type,
     target_id: output.target_id,
@@ -398,19 +478,23 @@ export function apply(
   if (!currentAction.interruptible) {
     deferActorPendingDecisions(draft, actorId, currentAction.end_tick);
   }
-  const itemOwnerAtStart = output.item_id === "none"
-    ? null
-    : draft.runtime.items[output.item_id]?.ownerId ?? null;
   const inFlight: InFlightAction = {
     output,
-    proposalId: validated.proposal.proposal_id,
+    proposalId: committedProposalId,
     decisionId: validated.proposal.decision_id,
-    source: "model",
+    source,
     destination: validated.destination,
     targetLocationId: validated.targetLocationId,
     reservedObjectIds: validated.reservedObjectIds,
     itemOwnerAtStart,
     pathIndex: 0,
+    originalDestination: { ...validated.destination },
+    reservedTile: { ...validated.destination },
+    reservationStartedTick: draft.world.sim_tick,
+    occupiedTilesAtCommit: occupiedAtCommit,
+    rerouteAttempted: false,
+    destinationWaitTicks: 0,
+    lastExclusivePosition: { ...validated.actor.position },
   };
   const { [validated.proposal.decision_id]: _resolved, ...decisions } = draft.runtime.decisions;
   draft.runtime = {
@@ -422,10 +506,13 @@ export function apply(
       [actorId]: draft.world.sim_tick,
     },
   };
+  reconcileReservations(draft);
   // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
   clearAwaitingReply(draft, actorId);
 
-  if (output.action_type === "talk_to") startTalk(draft, validated, started);
+  if (output.action_type === "talk_to") {
+    startTalk(draft, validated, started, source, committedProposalId);
+  }
   const appraisal = appraisalDelta(output.appraisal.feeling);
   if (appraisal !== null && output.appraisal.target_id !== "none") {
     changeRelationship(
@@ -436,7 +523,7 @@ export function apply(
       "rr_appraisal_" + output.appraisal.feeling,
       started.event_id,
       validated.proposal.decision_id,
-      validated.proposal.proposal_id,
+      committedProposalId,
     );
   }
   emitPerceivedTriggers(draft, started);
