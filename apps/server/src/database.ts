@@ -72,7 +72,7 @@ interface SaveRow {
 export type SchedulerMode = "paid" | "mock";
 
 /** The immutable version selection pinned to a run, including 1.1 indexes kept internally in slice A. */
-export interface RunVersions {
+export interface KnownRunVersions {
   readonly engine_version: string;
   readonly ruleset_version: string;
   readonly content_version: string;
@@ -81,6 +81,14 @@ export interface RunVersions {
   readonly prompt_template_version: string;
   readonly log_template_version: string;
 }
+
+/**
+ * Null is persisted evidence that a legacy key could not be identified. It is
+ * deliberately different from an empty or current version string.
+ */
+export type RunVersions = {
+  readonly [Key in keyof KnownRunVersions]: KnownRunVersions[Key] | null;
+};
 
 interface BudgetRow {
   max_calls: number;
@@ -136,7 +144,7 @@ export interface StoredRun {
   readonly createdAt: string;
   readonly timelineId: string;
   readonly timelineGeneration: number;
-  readonly schedulerMode: SchedulerMode | undefined;
+  readonly schedulerMode: SchedulerMode;
   readonly versions: RunVersions;
   readonly initialStarts: readonly ResolvedStart[] | undefined;
 }
@@ -318,25 +326,90 @@ function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageRepo
   };
 }
 
-function versionsFromState(state: EngineState): RunVersions {
-  const contentVersion = state.worldConfig.content_version;
-  return {
+interface LegacyWriterVersions {
+  readonly writer_commit: string;
+  readonly engine_version: string;
+  readonly prompt_template_version: string;
+  readonly log_template_version: string;
+}
+
+/**
+ * Authoritative legacy writer evidence. The serialized constants come from
+ * tests/fixtures/legacy/87c5eda-snapshot-a.json and
+ * tests/fixtures/legacy/42d04b5-snapshot-a.json. rs_m6.2 is the same writer
+ * version set at commit 3927395, immediately before its ruleset changed.
+ */
+const LEGACY_WRITER_VERSIONS: Readonly<Record<string, LegacyWriterVersions>> = Object.freeze({
+  "rs_core.1": Object.freeze({
+    writer_commit: "87c5eda",
     engine_version: "0.1.0",
-    ruleset_version: state.runtime.rulesetVersion ?? "rs_m6.2",
-    content_version: contentVersion,
-    scene_template_version: state.worldConfig.scene_template_version ?? contentVersion,
-    profile_versions: Object.fromEntries(state.profiles.map((profile) => [
-      profile.character_id,
-      profile.profile_version,
-    ])),
     prompt_template_version: "pt_char_action.1",
     log_template_version: "lt_zh_tw.1",
+  }),
+  "rs_m6.1": Object.freeze({
+    writer_commit: "42d04b5",
+    engine_version: "0.1.0",
+    prompt_template_version: "pt_char_action.1",
+    log_template_version: "lt_zh_tw.1",
+  }),
+  "rs_m6.2": Object.freeze({
+    writer_commit: "3927395",
+    engine_version: "0.1.0",
+    prompt_template_version: "pt_char_action.1",
+    log_template_version: "lt_zh_tw.1",
+  }),
+});
+
+function profileVersionsFor(
+  profiles: readonly { readonly character_id: string; readonly profile_version: number }[],
+): Readonly<Record<string, number>> | null {
+  const versions: Record<string, number> = {};
+  for (const profile of profiles) {
+    if (typeof profile.character_id !== "string" ||
+        !Number.isInteger(profile.profile_version) ||
+        profile.profile_version < 1 ||
+        Object.hasOwn(versions, profile.character_id)) {
+      return null;
+    }
+    versions[profile.character_id] = profile.profile_version;
+  }
+  return versions;
+}
+
+function legacyVersionsFromState(state: EngineState): RunVersions {
+  const rawRuleset = (state.runtime as { readonly rulesetVersion?: unknown }).rulesetVersion;
+  // Rows written immediately before this slice did not persist the private
+  // marker; commit 3927395 is their authoritative rs_m6.2 writer.
+  const rulesetVersion = rawRuleset === undefined
+    ? "rs_m6.2"
+    : typeof rawRuleset === "string" && rawRuleset.length > 0
+      ? rawRuleset
+      : null;
+  const writer = rulesetVersion === null ? undefined : LEGACY_WRITER_VERSIONS[rulesetVersion];
+  const contentVersion = typeof state.worldConfig.content_version === "string"
+    ? state.worldConfig.content_version
+    : null;
+  const rawSceneVersion = (state.worldConfig as { readonly scene_template_version?: unknown })
+    .scene_template_version;
+  const sceneTemplateVersion = rawSceneVersion === undefined
+    ? contentVersion
+    : typeof rawSceneVersion === "string"
+      ? rawSceneVersion
+      : null;
+  return {
+    engine_version: writer?.engine_version ?? null,
+    ruleset_version: rulesetVersion,
+    content_version: contentVersion,
+    scene_template_version: sceneTemplateVersion,
+    profile_versions: profileVersionsFor(state.profiles),
+    prompt_template_version: writer?.prompt_template_version ?? null,
+    log_template_version: writer?.log_template_version ?? null,
   };
 }
 
 function parsedVersions(value: string | null | undefined, state: EngineState): RunVersions {
   return value === undefined || value === null || value === ""
-    ? versionsFromState(state)
+    ? legacyVersionsFromState(state)
     : JSON.parse(value) as RunVersions;
 }
 
@@ -365,7 +438,7 @@ function parseRun(row: RunRow): StoredRun {
     createdAt: row.created_at,
     timelineId: row.timeline_id,
     timelineGeneration: row.timeline_generation,
-    schedulerMode: row.scheduler_mode ?? undefined,
+    schedulerMode: row.scheduler_mode ?? "paid",
     versions: parsedVersions(row.versions_json, state),
     initialStarts: parsedInitialStarts(row.initial_starts_json),
   };
@@ -487,7 +560,7 @@ export class GameDatabase {
         created_at TEXT NOT NULL,
         timeline_id TEXT NOT NULL,
         timeline_generation INTEGER NOT NULL DEFAULT 0,
-        scheduler_mode TEXT CHECK (scheduler_mode IN ('paid', 'mock')),
+        scheduler_mode TEXT NOT NULL DEFAULT 'paid' CHECK (scheduler_mode IN ('paid', 'mock')),
         versions_json TEXT NOT NULL DEFAULT '',
         initial_starts_json TEXT
       );
@@ -614,9 +687,10 @@ export class GameDatabase {
     this.ensureColumn("saves", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "timeline_generation", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("runs", "scheduler_mode", "TEXT");
+    this.ensureColumn("runs", "scheduler_mode", "TEXT NOT NULL DEFAULT 'paid'");
     this.ensureColumn("runs", "versions_json", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("runs", "initial_starts_json", "TEXT");
+    this.raw.prepare("UPDATE runs SET scheduler_mode = 'paid' WHERE scheduler_mode IS NULL").run();
     const maxTokensAdded = this.ensureColumn(
       "run_budgets",
       "max_tokens",
@@ -666,7 +740,7 @@ export class GameDatabase {
     const setVersions = this.raw.prepare("UPDATE runs SET versions_json = ? WHERE run_id = ?");
     for (const run of unversionedRuns) {
       setVersions.run(
-        JSON.stringify(versionsFromState(JSON.parse(run.state_json) as EngineState)),
+        JSON.stringify(legacyVersionsFromState(JSON.parse(run.state_json) as EngineState)),
         run.run_id,
       );
     }
@@ -838,9 +912,9 @@ export class GameDatabase {
     seed: string,
     state: EngineState,
     createdAt: string,
-    versions: RunVersions = versionsFromState(state),
+    versions: RunVersions,
     initialStarts?: readonly ResolvedStart[],
-    schedulerMode?: SchedulerMode,
+    schedulerMode: SchedulerMode = "paid",
   ): void {
     const transaction = this.raw.transaction(() => {
       this.raw.prepare(`
@@ -856,7 +930,7 @@ export class GameDatabase {
         JSON.stringify(EMPTY_USAGE),
         createdAt,
         timelineId(runId, 0),
-        schedulerMode ?? null,
+        schedulerMode,
         JSON.stringify(versions),
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
       );
@@ -1426,7 +1500,7 @@ export class GameDatabase {
     snapshot: SaveSnapshot,
     playerId: string,
     state: EngineState,
-    versions: RunVersions = versionsFromState(state),
+    versions: RunVersions,
     initialStarts?: readonly ResolvedStart[],
   ): void {
     this.raw.prepare(`
@@ -1475,23 +1549,12 @@ export class GameDatabase {
       return JSON.parse(row.versions_json) as RunVersions;
     }
     const snapshot = JSON.parse(row.snapshot_json) as SaveSnapshot;
-    const state = row.engine_state_json === null
-      ? ({
-          worldConfig: snapshot.world_config,
-          profiles: snapshot.profiles,
-          runtime: { rulesetVersion: snapshot.versions.ruleset_version },
-        } as unknown as EngineState)
-      : JSON.parse(row.engine_state_json) as EngineState;
     return {
-      ...versionsFromState(state),
       engine_version: snapshot.versions.engine_version,
       ruleset_version: snapshot.versions.ruleset_version,
       content_version: snapshot.versions.content_version,
       scene_template_version: snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
-      profile_versions: snapshot.versions.profile_versions ?? Object.fromEntries(snapshot.profiles.map((profile) => [
-        profile.character_id,
-        profile.profile_version,
-      ])),
+      profile_versions: snapshot.versions.profile_versions ?? profileVersionsFor(snapshot.profiles),
       prompt_template_version: snapshot.versions.prompt_template_version,
       log_template_version: snapshot.versions.log_template_version,
     };

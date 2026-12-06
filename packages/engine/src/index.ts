@@ -126,6 +126,7 @@ export {
   RunStartError,
   resolveInitialStarts,
   resolvedStartsFromState,
+  validateResolvedStarts,
   validateRunProfileReferences,
   type RunStartIssue,
 } from "./starts.js";

@@ -17,6 +17,8 @@ export type RunStartIssue =
   | "START_CHARACTER_UNKNOWN"
   | "START_LOCATION_UNKNOWN"
   | "START_CHARACTER_DUPLICATE"
+  | "START_CHARACTER_MISSING"
+  | "START_POSITION_INVALID"
   | "ROOM_OCCUPIED"
   | "NO_FREE_TILE";
 
@@ -241,6 +243,62 @@ export function resolveInitialStarts(
     if (start === undefined) reject("NO_FREE_TILE", "/profiles/0");
     return start;
   });
+}
+
+/**
+ * Validates the fully resolved starts carried by a 1.1 save. Unlike
+ * resolveInitialStarts, this never allocates or repairs a tile: imported
+ * evidence must already name exactly one statically walkable tile for every
+ * character in the run.
+ */
+export function validateResolvedStarts(
+  worldConfig: WorldConfig,
+  profiles: readonly CharacterProfile[],
+  resolvedStarts: readonly ResolvedStart[],
+): void {
+  validateRunProfileReferences(worldConfig, profiles);
+  const rooms = roomsFor(worldConfig);
+  const profileIds = new Set(profiles.map((profile) => profile.character_id));
+  const startsByCharacter = new Map<string, number>();
+  const occupantsByRoom = new Map<string, number>();
+  const occupiedRoomTiles = new Set<string>();
+
+  for (let index = 0; index < resolvedStarts.length; index += 1) {
+    const start = resolvedStarts[index];
+    if (start === undefined) continue;
+    const pointer = "/initial_starts/" + index;
+    if (!profileIds.has(start.character_id)) {
+      reject("START_CHARACTER_UNKNOWN", pointer);
+    }
+    if (startsByCharacter.has(start.character_id)) {
+      reject("START_CHARACTER_DUPLICATE", pointer);
+    }
+    startsByCharacter.set(start.character_id, index);
+
+    const room = rooms.get(start.location_id);
+    if (room === undefined) reject("START_LOCATION_UNKNOWN", pointer);
+    if (!room.tiles.some((tile) =>
+      tile.x === start.position.x && tile.y === start.position.y)) {
+      reject("START_POSITION_INVALID", pointer);
+    }
+
+    const occupants = occupantsByRoom.get(start.location_id) ?? 0;
+    if (room.kind !== "shared" && occupants > 0) {
+      reject("ROOM_OCCUPIED", pointer);
+    }
+    const roomTile = start.location_id + ":" + positionKey(start.position);
+    if (occupiedRoomTiles.has(roomTile)) {
+      reject("START_POSITION_INVALID", pointer);
+    }
+    occupiedRoomTiles.add(roomTile);
+    occupantsByRoom.set(start.location_id, occupants + 1);
+  }
+
+  for (const profile of profiles) {
+    if (!startsByCharacter.has(profile.character_id)) {
+      reject("START_CHARACTER_MISSING", "/initial_starts");
+    }
+  }
 }
 
 export function resolvedStartsFromState(

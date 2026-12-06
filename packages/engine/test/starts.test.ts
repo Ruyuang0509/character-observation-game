@@ -6,6 +6,7 @@ import {
   BUILT_IN_WORLD_CONFIG,
   RunStartError,
   resolveInitialStarts,
+  validateResolvedStarts,
   validateRunProfileReferences,
 } from "@cog/engine";
 
@@ -117,6 +118,46 @@ describe("create-run start allocation", () => {
       { character_id: "chr_a", location_id: "loc_shared", position: { x: 2, y: 1 } },
       { character_id: "chr_b", location_id: "loc_shared", position: { x: 3, y: 1 } },
     ]);
+  });
+
+  it("validates complete imported starts without reallocating their tiles", () => {
+    const profiles = twoProfiles();
+    const world = genericWorld();
+    const valid = [
+      { character_id: "chr_a", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+      { character_id: "chr_b", location_id: "loc_shared", position: { x: 3, y: 1 } },
+    ];
+    expect(() => validateResolvedStarts(world, profiles, valid)).not.toThrow();
+
+    expectStartError(
+      () => validateResolvedStarts(world, profiles, valid.slice(0, 1)),
+      "START_CHARACTER_MISSING",
+      "/initial_starts",
+    );
+    expectStartError(
+      () => validateResolvedStarts(world, profiles, [
+        valid[0]!,
+        { character_id: "chr_a", location_id: "loc_shared", position: { x: 3, y: 1 } },
+      ]),
+      "START_CHARACTER_DUPLICATE",
+      "/initial_starts/1",
+    );
+    expectStartError(
+      () => validateResolvedStarts(world, profiles, [
+        valid[0]!,
+        { character_id: "chr_b", location_id: "loc_shared", position: { x: 2, y: 1 } },
+      ]),
+      "START_POSITION_INVALID",
+      "/initial_starts/1",
+    );
+    expectStartError(
+      () => validateResolvedStarts(world, profiles, [
+        valid[0]!,
+        { character_id: "chr_b", location_id: "loc_bedroom", position: { x: 1, y: 1 } },
+      ]),
+      "ROOM_OCCUPIED",
+      "/initial_starts/1",
+    );
   });
 
   it("rejects out-of-grid rooms and conflicting known-template room kinds", () => {

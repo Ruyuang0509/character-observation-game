@@ -68,6 +68,7 @@ import {
   sha256,
   stateHash,
   utf8Bytes,
+  validateResolvedStarts,
   validateRunProfileReferences,
   withStateHash,
   type CanonicalJsonValue,
@@ -83,6 +84,7 @@ import {
   type BudgetRequestVariant,
   type BudgetReservationRecord,
   type BudgetStatus,
+  type KnownRunVersions,
   type RunVersions,
   type StoredDecision,
   type StoredRun,
@@ -823,7 +825,7 @@ function snapshotHistoryIsValid(snapshot: SaveSnapshot): boolean {
     stateHash(snapshot.state) === snapshot.state.state_hash;
 }
 
-function runVersionsForCreate(body: CreateRunBody): RunVersions {
+function runVersionsForCreate(body: CreateRunBody): KnownRunVersions {
   return {
     engine_version: ENGINE_VERSION,
     ruleset_version: CURRENT_RULESET_VERSION,
@@ -844,7 +846,7 @@ function versionMismatch(path: string, detail: string): never {
   });
 }
 
-function versionsFromSnapshot(snapshot: SaveSnapshot): RunVersions {
+function versionsFromSnapshot(snapshot: SaveSnapshot): KnownRunVersions {
   if (snapshot.versions.content_version !== snapshot.world_config.content_version) {
     versionMismatch("/versions/content_version", "存檔的世界內容版本互相矛盾。");
   }
@@ -861,6 +863,12 @@ function versionsFromSnapshot(snapshot: SaveSnapshot): RunVersions {
   if (snapshot.versions.contract_revision === "1.1") {
     if (Object.keys(profileVersions).length !== snapshot.profiles.length) {
       versionMismatch("/profiles", "存檔包含重複的角色識別碼。");
+    }
+    const profileIds = Object.keys(profileVersions).sort();
+    const stateIds = snapshot.state.characters.map((character) => character.character_id);
+    if (new Set(stateIds).size !== stateIds.length ||
+        JSON.stringify([...stateIds].sort()) !== JSON.stringify(profileIds)) {
+      versionMismatch("/versions/profile_versions", "存檔的角色版本索引與本局角色集合不一致。");
     }
     if (snapshot.world_config.scene_template_version !== sceneTemplateVersion) {
       versionMismatch("/versions/scene_template_version", "存檔的場景範本版本互相矛盾。");
@@ -886,8 +894,35 @@ function versionsFromSnapshot(snapshot: SaveSnapshot): RunVersions {
   };
 }
 
-function ensureSupportedRunVersions(versions: RunVersions): void {
-  if (!isRulesetVersion(versions.ruleset_version)) throw new AppError("VERSION_UNSUPPORTED");
+const RUN_VERSION_KEYS = [
+  "engine_version",
+  "ruleset_version",
+  "content_version",
+  "scene_template_version",
+  "profile_versions",
+  "prompt_template_version",
+  "log_template_version",
+] as const satisfies readonly (keyof RunVersions)[];
+
+function ensureSupportedRunVersions(
+  versions: RunVersions,
+): asserts versions is KnownRunVersions {
+  if (typeof versions.ruleset_version === "string" &&
+      !isRulesetVersion(versions.ruleset_version)) {
+    throw new AppError("VERSION_UNSUPPORTED");
+  }
+  const missing = RUN_VERSION_KEYS.filter((key) => versions[key] === null);
+  if (missing.length > 0) {
+    const restoreIssues = missing.map((key) => ({
+      code: "VERSION_EVIDENCE_MISSING" as const,
+      detail: "missing version evidence: " + key,
+    })) as NonNullable<ErrorResponse["error"]["restore_issues"]>;
+    throw new AppError("SCHEMA_INVALID", {
+      details: { restore_issues: restoreIssues },
+      retryable: false,
+      hint: "stop",
+    });
+  }
 }
 
 function assertStoredVersionsMatchSnapshot(snapshot: SaveSnapshot, versions: RunVersions): void {
@@ -907,6 +942,34 @@ function assertStoredVersionsMatchSnapshot(snapshot: SaveSnapshot, versions: Run
   }
 }
 
+function validateSnapshotInitialStarts(snapshot: SaveSnapshot): void {
+  if (snapshot.versions.contract_revision !== "1.1") return;
+  try {
+    validateResolvedStarts(snapshot.world_config, snapshot.profiles, snapshot.initial_starts ?? []);
+  } catch (error) {
+    createRunFieldError(error);
+  }
+}
+
+function rejectUnsupportedRestoreEvidence(snapshot: SaveSnapshot): void {
+  if (snapshot.resume_evidence === undefined &&
+      snapshot.replay_trace === undefined &&
+      snapshot.replay_segments === undefined &&
+      snapshot.decision_records === undefined) {
+    return;
+  }
+  throw new AppError("SCHEMA_INVALID", {
+    details: {
+      restore_issues: [{
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: "1.1 restore evidence not supported yet",
+      }],
+    },
+    retryable: false,
+    hint: "stop",
+  });
+}
+
 function unmarkedWorldConfig(worldConfig: WorldConfig): WorldConfig {
   const { scene_template_version: _sceneTemplateVersion, ...legacyWorld } = worldConfig;
   return {
@@ -922,6 +985,7 @@ function unmarkedWorldConfig(worldConfig: WorldConfig): WorldConfig {
 }
 
 function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: string): SaveSnapshot {
+  ensureSupportedRunVersions(run.versions);
   const snapshot: SaveSnapshot = {
     schema_version: "cog.v1",
     save_id: saveId,
@@ -1424,7 +1488,7 @@ function stateFromSnapshot(
   runId: string,
   savedState?: EngineState,
   knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
-  runVersions?: RunVersions,
+  runVersions?: KnownRunVersions,
   sourceWorldConfig?: WorldConfig,
 ): EngineState {
   const rules = portableRestoreRules(runVersions?.ruleset_version ?? snapshot.versions.ruleset_version);
@@ -1615,6 +1679,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     return run;
   }
 
+  function continuableRun(request: FastifyRequest, runId: string): StoredRun {
+    const run = writableRun(request, runId);
+    ensureSupportedRunVersions(run.versions);
+    return run;
+  }
+
   function loadInvalidatedSourcesOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
     const currentEvents = new Map(run.state.events.map((event) => [event.event_id, JSON.stringify(event)]));
     return new Set(database.loadInvalidatedDecisions(run.runId).flatMap((decision) =>
@@ -1728,7 +1798,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       clock.now().toISOString(),
       versions,
       initialized.initialStarts,
-      body.scheduler_mode,
+      body.scheduler_mode ?? "paid",
     );
     const response: CreateRunResponse = {
       schema_version: "cog.v1",
@@ -1749,7 +1819,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const run = ownedRun(request, request.params.runId);
     return {
       schema_version: "cog.v1",
-      ...(run.schedulerMode === undefined ? {} : { scheduler_mode: run.schedulerMode }),
+      scheduler_mode: run.schedulerMode,
       run_id: run.runId,
       state_version: run.state.world.state_version,
       sim_tick: run.state.world.sim_tick,
@@ -1778,8 +1848,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
 
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/advance", async (request) =>
     withRunLock(request.params.runId, () => {
-      const run = writableRun(request, request.params.runId);
+      const run = continuableRun(request, request.params.runId);
       const body = validateBody<AdvanceRequest>("AdvanceRequest", request.body);
+      // TODO(slice D, 06 §7.2): gate advance on the paid/mock ledger and
+      // freeze hard-stopped runs. Slice A deliberately leaves advance unchanged.
       const now = clock.now().getTime();
       const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
       let reconciledState = sanitizeDecisionState(
@@ -1871,7 +1943,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
 
   app.post<{ Params: { runId: string } }>("/v1/runs/:runId/decisions", async (request, reply) =>
     withRunLock(request.params.runId, () => {
-      const run = writableRun(request, request.params.runId);
+      const run = continuableRun(request, request.params.runId);
       const body = validateBody<DecisionRequest>("DecisionRequest", request.body);
       if (!run.state.world.characters.some((character) => character.character_id === body.actor_id)) {
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
@@ -1985,7 +2057,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post<{ Params: { runId: string; decisionId: string } }>(
     "/v1/runs/:runId/decisions/:decisionId/proposals",
     async (request) => withRunLock(request.params.runId, () => {
-      const run = writableRun(request, request.params.runId);
+      const run = continuableRun(request, request.params.runId);
       const hash = proposalHash(request.body);
       const rawProposalId = isRecord(request.body) ? request.body["proposal_id"] : undefined;
       if (typeof rawProposalId === "string") {
@@ -2085,7 +2157,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post<{ Params: { runId: string; decisionId: string } }>(
     "/v1/runs/:runId/decisions/:decisionId/abandon",
     async (request, reply) => withRunLock(request.params.runId, () => {
-      const run = writableRun(request, request.params.runId);
+      const run = continuableRun(request, request.params.runId);
       const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
       const decision = verifyDecision(run, request.params.decisionId);
       const decisionState = deferBusyPendingDecisions(run.state);
@@ -2196,8 +2268,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
 
   app.post("/v1/saves/import", async (request, reply) => {
     const snapshot = validateBody<SaveSnapshot>("SaveSnapshot", request.body);
-    if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
     const snapshotVersions = versionsFromSnapshot(snapshot);
+    validateSnapshotInitialStarts(snapshot);
+    ensureSupportedRunVersions(snapshotVersions);
+    rejectUnsupportedRestoreEvidence(snapshot);
+    if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
     const ownerId = playerId(request);
     const localSnapshot = database.getSave(snapshot.save_id, ownerId);
     const exactLocalExport = localSnapshot !== undefined &&
@@ -2305,6 +2380,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = writableRun(request, request.params.runId);
       validateBudgetRequestId(request.params.requestId);
       const body = validateBudgetPermit(request.body);
+      if (run.schedulerMode === "mock") {
+        throw new AppError("IDEMPOTENCY_CONFLICT", { details: { run_id: run.runId } });
+      }
       const requestHash = proposalHash(body);
       const existingReservation = database.getBudgetRequest(run.runId, request.params.requestId);
       if (existingReservation !== undefined) {

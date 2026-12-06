@@ -7,7 +7,8 @@ type ContractRuleViolation = ErrorResponse["error"]["violations"][number];
 
 export type ErrorDetails = Partial<Pick<
   ErrorResponse["error"],
-  "run_id" | "decision_id" | "proposal_id" | "current_state_version" | "request_issue"
+  "run_id" | "decision_id" | "proposal_id" | "current_state_version" |
+  "request_issue" | "restore_issues"
 >>;
 
 interface ErrorPolicy {
@@ -45,6 +46,8 @@ export class AppError extends Error {
   readonly details: ErrorDetails;
   readonly attemptsLeft: number;
   readonly retryAfterMs: number | undefined;
+  readonly retryable: boolean | undefined;
+  readonly hint: ErrorPolicy["hint"] | undefined;
 
   constructor(
     code: ErrorCode,
@@ -53,6 +56,8 @@ export class AppError extends Error {
       readonly details?: ErrorDetails;
       readonly attemptsLeft?: number;
       readonly retryAfterMs?: number;
+      readonly retryable?: boolean;
+      readonly hint?: ErrorPolicy["hint"];
     } = {},
   ) {
     super(POLICIES[code].message);
@@ -61,6 +66,8 @@ export class AppError extends Error {
     this.details = options.details ?? {};
     this.attemptsLeft = options.attemptsLeft ?? 0;
     this.retryAfterMs = options.retryAfterMs;
+    this.retryable = options.retryable;
+    this.hint = options.hint;
   }
 }
 
@@ -84,6 +91,9 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
         error.details.request_issue.request_pointer.startsWith("/")
       ? { request_issue: error.details.request_issue }
       : {}),
+    ...(error.details.restore_issues !== undefined && error.details.restore_issues.length > 0
+      ? { restore_issues: error.details.restore_issues }
+      : {}),
   };
   return {
     schema_version: "cog.v1",
@@ -92,9 +102,9 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
       code: error.code,
       http_status: policy.status,
       message: policy.message,
-      retryable: policy.retryable,
+      retryable: error.retryable ?? policy.retryable,
       retry_hint: {
-        kind: policy.hint,
+        kind: error.hint ?? policy.hint,
         attempts_left: error.attemptsLeft,
         ...(error.retryAfterMs === undefined ? {} : { retry_after_ms: error.retryAfterMs }),
       },
