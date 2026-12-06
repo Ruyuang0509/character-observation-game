@@ -24,6 +24,8 @@
 - M7 候選版：照 `docs/plan/04-roadmap-milestones.md` §M7 固定候選提交，重跑 typecheck、單元、`python -B docs/contracts/validate.py`、完整 `npm run test:acceptance`，彙整 §12 #1–6、8、9、(a)–(c)。
 - 20×12 地圖辨識需要 ≥10 位外部觀眾，只有如願能找人；沒人就記「未查證」。
 - 追蹤（M7 後）：ReplayStep `issue` 與 DramaticDecisionRecord 沒有 context digest，代決與未完成租約的 `semantic_attempt_limit` 竄改在匯入時查不出（有模型回應的租約已用提案摘要核對）。
+- 小尾巴：`apps/web/src/map-liveness.test.ts:534` 釘的 seed `afd9d6906cdb1637040f89d14d363d08` 是 32 碼，存檔契約只收 16 碼；要換成能真的產生過期租約的 16 碼 seed。
+- 切片 D 開工前，`tests/fixtures/legacy` 還可加一個檢查：用現行引擎、照原規則版 rs_m6.1 重演 `42d04b5` 的交易帶，首個歧異應為無（M7 #6）；基準工具只量過 rs_m6.3 下的歧異（v181）。
 - `tests/fixtures/legacy/` 的 `87c5eda` 沒找到「繞過占用者改道」存點（2,000 tick 內），照實記錄，沒有造假。
 
 ## 這段期間的主持人決定
