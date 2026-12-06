@@ -1,4 +1,11 @@
-import type { DecisionContext } from "@cog/contracts";
+import type {
+  BudgetPermitResponse,
+  BudgetRequestId,
+  BudgetSettlementRequest,
+  DecisionContext,
+  DispatchReceipt,
+  RequestVariant,
+} from "@cog/contracts";
 
 import { AnthropicFetchClient } from "./fetch-client.ts";
 import {
@@ -8,11 +15,22 @@ import {
   type BuildRequestConfig,
   type BuiltAnthropicRequest,
 } from "./request.ts";
+import {
+  computeAnthropicRequestBounds,
+  freezeAnthropicRequest,
+  type FrozenAnthropicRequest,
+} from "./permit.ts";
 import type {
+  AnthropicPermitRequest,
+  AnthropicSettlementReport,
   AnthropicClientError,
   AnthropicMessageLike,
   AnthropicMessagesClient,
   DetailedProviderResult,
+  ModelPrice,
+  PermitAttempt,
+  PermitRefusalReason,
+  PermitRequestIdentity,
   PriceTable,
   ProviderRateLimits,
   ProviderResult,
@@ -21,7 +39,7 @@ import type {
   TokenUsage,
   UsageEntry,
 } from "./types.ts";
-import { DEFAULT_PRICES, estimateCost } from "./usage.ts";
+import { DEFAULT_PRICES, estimateCost, priceFor } from "./usage.ts";
 
 export interface AnthropicProviderOptions extends BuildRequestConfig {
   readonly apiKey?: string;
@@ -31,18 +49,29 @@ export interface AnthropicProviderOptions extends BuildRequestConfig {
   readonly routineTimeoutMs?: number;
   readonly keyTimeoutMs?: number;
   readonly prices?: PriceTable;
+  readonly priceTableVersion?: string;
   readonly onUsage?: (entry: UsageEntry) => void;
 }
 
 const TIMED_OUT = Symbol("timed-out");
 export const DEFAULT_ROUTINE_TIMEOUT_MS = 8000;
 export const DEFAULT_KEY_TIMEOUT_MS = 20_000;
+export const DEFAULT_PRICE_TABLE_VERSION = "anthropic-2026-12-05";
 export const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. Return only one complete JSON object matching the response format, keeping every text field short.";
 
 export const DEFAULT_CALLS_PER_MINUTE = 12;
 export const MIN_CALLS_PER_MINUTE = 6;
 export const MAX_CALLS_PER_MINUTE = 12;
+
+type PermitAcquisition =
+  | { readonly kind: "none" | "legacy" }
+  | { readonly kind: "granted"; readonly response: BudgetPermitResponse }
+  | {
+    readonly kind: "refused";
+    readonly reason: PermitRefusalReason;
+    readonly legacyBooleanRefusal: boolean;
+  };
 
 export class AnthropicProvider {
   readonly id = "anthropic";
@@ -69,6 +98,7 @@ export class AnthropicProvider {
   readonly #routineTimeoutMs: number;
   readonly #keyTimeoutMs: number;
   readonly #prices: PriceTable;
+  readonly #priceTableVersion: string;
   readonly #onUsage: ((entry: UsageEntry) => void) | undefined;
 
   constructor(options: AnthropicProviderOptions) {
@@ -92,6 +122,7 @@ export class AnthropicProvider {
       ?? options.keyTimeoutMs
       ?? DEFAULT_KEY_TIMEOUT_MS;
     this.#prices = options.prices ?? DEFAULT_PRICES;
+    this.#priceTableVersion = options.priceTableVersion ?? DEFAULT_PRICE_TABLE_VERSION;
     this.#onUsage = options.onUsage;
   }
 
@@ -114,21 +145,61 @@ export class AnthropicProvider {
     const startedAt = performance.now();
     const usageEntries: UsageEntry[] = [];
     let currentRequest = request;
+    let requestVariant: RequestVariant = options?.requestVariant ?? "initial";
+    let retryOfRequestId: BudgetRequestId | null = options?.retryOfRequestId ?? null;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (
-        options?.acquireCallPermit !== undefined &&
-        !await options.acquireCallPermit()
-      ) {
+      const frozen = await freezeAnthropicRequest(currentRequest);
+      let permitRequest: AnthropicPermitRequest | undefined;
+      let acquisition: PermitAcquisition = { kind: "none" };
+      if (options?.acquireCallPermit !== undefined) {
+        try {
+          permitRequest = await buildPermitRequest(
+            context,
+            currentRequest,
+            frozen,
+            requestVariant,
+            retryOfRequestId,
+            attempt,
+            options,
+            this.#priceTableVersion,
+            this.#prices,
+          );
+          acquisition = await acquirePermit(options.acquireCallPermit, permitRequest);
+        } catch {
+          acquisition = {
+            kind: "refused",
+            reason: "error",
+            legacyBooleanRefusal: false,
+          };
+        }
+      }
+      if (acquisition.kind === "refused") {
+        const latencyMs = performance.now() - startedAt;
         return {
-          result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
+          result: acquisition.legacyBooleanRefusal
+            ? { kind: "bad_output", latencyMs }
+            : {
+              kind: "bad_output",
+              permitRefusal: { kind: "permit_refusal", reason: acquisition.reason },
+              latencyMs,
+            },
           usage: usageEntries,
           fixtureKey,
         };
       }
       const timeoutMs = importance === "key" ? this.#keyTimeoutMs : this.#routineTimeoutMs;
-      const call = await this.#callOnce(currentRequest, timeoutMs);
+      const call = await this.#callOnce(currentRequest, frozen.body, timeoutMs);
+      const grantedPermit = acquisition.kind === "granted" ? acquisition.response : undefined;
       if (call.kind === "timeout") {
+        await settlePermit(
+          options,
+          grantedPermit,
+          context.decision_id,
+          frozen,
+          undefined,
+          undefined,
+        );
         return {
           result: { kind: "timeout", latencyMs: performance.now() - startedAt },
           usage: usageEntries,
@@ -136,6 +207,14 @@ export class AnthropicProvider {
         };
       }
       if (call.kind === "error") {
+        await settlePermit(
+          options,
+          grantedPermit,
+          context.decision_id,
+          frozen,
+          undefined,
+          undefined,
+        );
         return {
           result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
           usage: usageEntries,
@@ -143,6 +222,17 @@ export class AnthropicProvider {
         };
       }
       if (call.kind === "provider_error") {
+        const outcome = providerErrorOutcome(call.error.category);
+        await settlePermit(
+          options,
+          grantedPermit,
+          context.decision_id,
+          frozen,
+          undefined,
+          outcome === undefined || call.error.providerRequestId === null
+            ? undefined
+            : receipt(frozen, call.error.providerRequestId, outcome),
+        );
         return {
           result: {
             kind: "provider_error",
@@ -157,17 +247,50 @@ export class AnthropicProvider {
         };
       }
 
-      const entry = toUsageEntry(
-        call.message,
-        currentRequest.model,
-        importance,
-        call.latencyMs,
-        context.actor_id,
-        this.#prices,
+      const usage = tokenUsage(call.message);
+      if (usage !== undefined) {
+        const entry = toUsageEntry(
+          usage,
+          currentRequest.model,
+          importance,
+          call.latencyMs,
+          context.actor_id,
+          this.#prices,
+        );
+        usageEntries.push(entry);
+        this.#onUsage?.(entry);
+        options?.onUsage?.(entry);
+      }
+
+      const output = call.message.stop_reason === "refusal"
+        || call.message.stop_reason === "max_tokens"
+        ? undefined
+        : parseMessageOutput(call.message);
+      const outcome = call.message.stop_reason === "refusal"
+        ? "refused"
+        : call.message.stop_reason === "max_tokens"
+          ? "max_tokens"
+          : output === undefined
+            ? "invalid_output"
+            : "complete";
+      await settlePermit(
+        options,
+        grantedPermit,
+        context.decision_id,
+        frozen,
+        usage,
+        call.message.id === undefined
+          ? undefined
+          : receipt(frozen, call.message.id, outcome),
       );
-      usageEntries.push(entry);
-      this.#onUsage?.(entry);
-      options?.onUsage?.(entry);
+
+      if (usage === undefined) {
+        return {
+          result: { kind: "bad_output", latencyMs: performance.now() - startedAt },
+          usage: usageEntries,
+          fixtureKey,
+        };
+      }
 
       if (call.message.stop_reason === "refusal") {
         return {
@@ -184,10 +307,11 @@ export class AnthropicProvider {
           max_tokens: currentRequest.max_tokens * 2,
           messages: [...currentRequest.messages, { role: "user", content: TRUNCATION_REPAIR }],
         };
+        requestVariant = "truncation_retry";
+        retryOfRequestId = grantedPermit?.request_id ?? null;
         continue;
       }
 
-      const output = parseMessageOutput(call.message);
       const latencyMs = performance.now() - startedAt;
       return {
         result: output === undefined
@@ -205,7 +329,11 @@ export class AnthropicProvider {
     };
   }
 
-  async #callOnce(request: BuiltAnthropicRequest, timeoutMs: number): Promise<
+  async #callOnce(
+    request: BuiltAnthropicRequest,
+    frozenBody: string,
+    timeoutMs: number,
+  ): Promise<
     | { readonly kind: "message"; readonly message: AnthropicMessageLike; readonly latencyMs: number }
     | { readonly kind: "timeout" }
     | {
@@ -229,7 +357,7 @@ export class AnthropicProvider {
       const message = await Promise.race([
         this.#client.messages.create(
           request as unknown as Record<string, unknown>,
-          { signal: controller.signal },
+          { signal: controller.signal, frozenBody },
         ),
         timeout,
       ]);
@@ -244,6 +372,213 @@ export class AnthropicProvider {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
+}
+
+async function buildPermitRequest(
+  context: DecisionContext,
+  request: BuiltAnthropicRequest,
+  frozen: FrozenAnthropicRequest,
+  requestVariant: RequestVariant,
+  retryOfRequestId: BudgetRequestId | null,
+  attempt: number,
+  options: RequestOptions,
+  priceTableVersion: string,
+  prices: PriceTable,
+): Promise<AnthropicPermitRequest> {
+  const configuredRates = priceFor(request.model, prices);
+  const rates: ModelPrice = Object.freeze({
+    input: configuredRates.input,
+    output: configuredRates.output,
+    cacheRead: configuredRates.cacheRead,
+    cacheWrite: configuredRates.cacheWrite,
+  });
+  const bounds = computeAnthropicRequestBounds({
+    body_byte_length: frozen.body_byte_length,
+    max_output_tokens: request.max_tokens,
+    rates,
+  });
+  const permitAttempt: PermitAttempt = Object.freeze({
+    attempt,
+    request_variant: requestVariant,
+    retry_of_request_id: retryOfRequestId,
+  });
+  const identitySource = options.permitIdentity;
+  const identity: PermitRequestIdentity | undefined = typeof identitySource === "function"
+    ? await identitySource(permitAttempt)
+    : identitySource;
+  const staticIdentity = identitySource !== undefined && typeof identitySource !== "function";
+  const requestId = staticIdentity && attempt > 0 ? null : identity?.request_id ?? null;
+  const transportOrder = identity?.transport_order === undefined
+    ? null
+    : identity.transport_order + (staticIdentity ? attempt : 0);
+
+  return Object.freeze({
+    schema_version: "cog.v1",
+    request_id: requestId,
+    decision_id: context.decision_id,
+    request_variant: requestVariant,
+    retry_of_request_id: retryOfRequestId,
+    cause_id: identity?.cause_id ?? null,
+    semantic_attempt: identity?.semantic_attempt ?? null,
+    transport_order: transportOrder,
+    template_id: context.prompt_template_version,
+    model: request.model,
+    body_digest: frozen.body_digest,
+    body_byte_length: frozen.body_byte_length,
+    max_tokens: request.max_tokens,
+    input_tokens_upper_bound: bounds.input_tokens_upper_bound,
+    output_tokens_upper_bound: bounds.output_tokens_upper_bound,
+    total_tokens_upper_bound: bounds.total_tokens_upper_bound,
+    cost_upper_bound_usd: bounds.cost_upper_bound_usd,
+    cost_upper_bound_nanos: bounds.cost_upper_bound_nanos,
+    price_table_version: priceTableVersion,
+    rates,
+  });
+}
+
+async function acquirePermit(
+  callback: NonNullable<RequestOptions["acquireCallPermit"]>,
+  request: AnthropicPermitRequest,
+): Promise<PermitAcquisition> {
+  const legacyCallback = callback.length === 0;
+  let response: BudgetPermitResponse | boolean;
+  try {
+    const invoke = callback as (
+      permitRequest: AnthropicPermitRequest,
+    ) => Promise<BudgetPermitResponse | boolean>;
+    response = await invoke(request);
+  } catch {
+    return { kind: "refused", reason: "error", legacyBooleanRefusal: false };
+  }
+  if (response === false) {
+    return {
+      kind: "refused",
+      reason: "denied",
+      legacyBooleanRefusal: legacyCallback,
+    };
+  }
+  if (response === true) {
+    return legacyCallback
+      ? { kind: "legacy" }
+      : {
+        kind: "refused",
+        reason: "authorization_mismatch",
+        legacyBooleanRefusal: false,
+      };
+  }
+  const refusal = inspectPermit(response, request);
+  return refusal === undefined
+    ? { kind: "granted", response }
+    : { kind: "refused", reason: refusal, legacyBooleanRefusal: false };
+}
+
+function inspectPermit(
+  value: unknown,
+  request: AnthropicPermitRequest,
+): PermitRefusalReason | undefined {
+  if (!isRecord(value)) return "authorization_mismatch";
+  const authorization = value["authorization"];
+  if (!isRecord(authorization)) return "authorization_mismatch";
+  const dispatch = authorization["dispatch"];
+  if (!isRecord(dispatch)
+    || value["status"] !== "reserved"
+    || value["dispatch_authorized"] !== true
+    || value["decision_id"] !== request.decision_id
+    || (request.request_id !== null && value["request_id"] !== request.request_id)
+    || authorization["model"] !== request.model
+    || authorization["price_table_version"] !== request.price_table_version
+    || authorization["request_variant"] !== request.request_variant
+    || authorization["retry_of_request_id"] !== request.retry_of_request_id
+    || authorization["max_output_tokens"] !== request.max_tokens
+    || dispatch["body_digest"] !== request.body_digest
+    || (request.cause_id !== null && dispatch["cause_id"] !== request.cause_id)
+    || (request.semantic_attempt !== null
+      && dispatch["semantic_attempt"] !== request.semantic_attempt)
+    || (request.transport_order !== null
+      && dispatch["transport_order"] !== request.transport_order)) {
+    return "authorization_mismatch";
+  }
+
+  const authorizedInput = authorization["input_tokens_upper_bound"];
+  const reservedTokens = value["reserved_tokens"];
+  const reservedUsd = value["reserved_usd"];
+  if (!isNonNegativeInteger(authorizedInput)
+    || !isNonNegativeInteger(reservedTokens)
+    || typeof reservedUsd !== "number"
+    || !Number.isFinite(reservedUsd)
+    || reservedUsd < 0) {
+    return "authorization_mismatch";
+  }
+  const reservedNanos = Math.round(reservedUsd * 1_000_000_000);
+  if (authorizedInput < request.input_tokens_upper_bound
+    || reservedTokens < request.total_tokens_upper_bound
+    || reservedNanos < request.cost_upper_bound_nanos) {
+    return "insufficient_bound";
+  }
+  return undefined;
+}
+
+async function settlePermit(
+  options: RequestOptions | undefined,
+  permit: BudgetPermitResponse | undefined,
+  decisionId: string,
+  frozen: FrozenAnthropicRequest,
+  usage: TokenUsage | undefined,
+  dispatchReceipt: DispatchReceipt | undefined,
+): Promise<void> {
+  const callback = options?.settleCallPermit;
+  if (callback === undefined || permit === undefined) return;
+  const settlement: BudgetSettlementRequest = usage === undefined
+    ? Object.freeze({
+      schema_version: "cog.v1",
+      status: "usage_unknown",
+      ...(dispatchReceipt === undefined ? {} : { receipt: dispatchReceipt }),
+    })
+    : Object.freeze({
+      schema_version: "cog.v1",
+      status: "settled",
+      ...(dispatchReceipt === undefined ? {} : { receipt: dispatchReceipt }),
+      input_tokens: usage.inputTokens,
+      output_tokens: usage.outputTokens,
+      cache_read_input_tokens: usage.cacheReadInputTokens,
+      cache_write_input_tokens: usage.cacheCreationInputTokens,
+    });
+  const report: AnthropicSettlementReport = Object.freeze({
+    request_id: permit.request_id,
+    decision_id: decisionId,
+    body_digest: frozen.body_digest,
+    settlement,
+  });
+
+  // A transport retry is the same logical settlement and reuses the exact
+  // frozen report object, preserving the server''s idempotency hash.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (await callback(report) !== false) return;
+    } catch {
+      // Retry once with the identical report.
+    }
+  }
+}
+
+function receipt(
+  frozen: FrozenAnthropicRequest,
+  providerResponseId: string,
+  outcome: DispatchReceipt["outcome"],
+): DispatchReceipt {
+  return Object.freeze({
+    body_digest: frozen.body_digest,
+    provider_response_id: providerResponseId,
+    outcome,
+  });
+}
+
+function providerErrorOutcome(
+  category: NonNullable<AnthropicClientError["category"]>,
+): DispatchReceipt["outcome"] | undefined {
+  if (category === "rate_limited") return "rate_limited";
+  if (category === "overloaded") return "overloaded";
+  return undefined;
 }
 
 function isAnthropicClientError(value: unknown): value is AnthropicClientError {
@@ -279,20 +614,32 @@ export function parseMessageOutput(message: AnthropicMessageLike): Record<string
   }
 }
 
+function tokenUsage(message: AnthropicMessageLike): TokenUsage | undefined {
+  if (message.usageComplete === false) return undefined;
+  const inputTokens = message.usage.input_tokens;
+  const outputTokens = message.usage.output_tokens;
+  const cacheCreationInputTokens = message.usage.cache_creation_input_tokens;
+  const cacheReadInputTokens = message.usage.cache_read_input_tokens;
+  if (!isNonNegativeInteger(inputTokens)
+    || !isNonNegativeInteger(outputTokens)
+    || !isNonNegativeInteger(cacheCreationInputTokens)
+    || !isNonNegativeInteger(cacheReadInputTokens)) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheCreationInputTokens,
+    cacheReadInputTokens,
+  };
+}
+
 function toUsageEntry(
-  message: AnthropicMessageLike,
+  usage: TokenUsage,
   model: string,
   importance: "routine" | "key",
   latencyMs: number,
   actorId: string,
   prices: PriceTable,
 ): UsageEntry {
-  const usage: TokenUsage = {
-    inputTokens: finiteNumber(message.usage.input_tokens),
-    cacheCreationInputTokens: finiteNumber(message.usage.cache_creation_input_tokens),
-    cacheReadInputTokens: finiteNumber(message.usage.cache_read_input_tokens),
-    outputTokens: finiteNumber(message.usage.output_tokens),
-  };
   return {
     ...usage,
     model,
@@ -311,6 +658,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function finiteNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number"
+    && Number.isSafeInteger(value)
+    && value >= 0;
 }

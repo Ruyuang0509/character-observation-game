@@ -13,8 +13,17 @@ export {
   type SystemBlock,
 } from "./request.ts";
 export {
+  computeAnthropicRequestBounds,
+  freezeAnthropicRequest,
+  PROVIDER_INPUT_TOKEN_OVERHEAD,
+  type AnthropicRequestBoundInput,
+  type AnthropicRequestBounds,
+  type FrozenAnthropicRequest,
+} from "./permit.ts";
+export {
   AnthropicProvider,
   DEFAULT_CALLS_PER_MINUTE,
+  DEFAULT_PRICE_TABLE_VERSION,
   MAX_CALLS_PER_MINUTE,
   MIN_CALLS_PER_MINUTE,
   DEFAULT_KEY_TIMEOUT_MS,
@@ -46,12 +55,21 @@ export {
   type UsageTotals,
 } from "./usage.ts";
 export type {
+  AcquireCallPermit,
+  AnthropicPermitRequest,
+  AnthropicSettlementReport,
   AnthropicClientError,
   AnthropicMessageLike,
   AnthropicMessagesClient,
   DetailedProviderResult,
   Importance,
+  LegacyAcquireCallPermit,
   ModelPrice,
+  PermitAttempt,
+  PermitIdentitySource,
+  PermitRefusal,
+  PermitRefusalReason,
+  PermitRequestIdentity,
   PriceTable,
   ProviderErrorCategory,
   ProposalProvider,
@@ -59,6 +77,7 @@ export type {
   RecordableProvider,
   RepairInstruction,
   RequestOptions,
+  SettleCallPermit,
   TokenUsage,
   UsageEntry,
 } from "./types.ts";
