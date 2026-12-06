@@ -10,6 +10,7 @@ import {
   loadSceneArtForWorld,
   loadSceneArtFromSources,
   parseSceneArtV1,
+  sceneArtVersionForWorld,
   type SceneArtV1,
 } from "./scene-art.js";
 
@@ -83,6 +84,34 @@ describe("apt4.0 built-in content", () => {
     expect(art.object_art).toHaveLength(14);
     expect(art.doors).toHaveLength(10);
     expect(art.layers).toHaveLength(9);
+  });
+
+  it("selects scene art by scene template version when world content changes", () => {
+    const world = structuredClone(BUILT_IN_WORLD_CONFIG) as WorldConfig;
+    world.content_version = "author-story.2";
+    world.scene_template_version = "apt4.0";
+
+    expect(sceneArtVersionForWorld(world)).toBe("apt4.0");
+    expect(loadSceneArtForWorld(world).content_version).toBe("apt4.0");
+  });
+
+  it("keeps apt4.0 semantic checks when only world content changes", () => {
+    const art = sceneArtDocument();
+    const world = worldConfigDocument();
+    world["content_version"] = "author-story.2";
+    world["scene_template_version"] = "apt4.0";
+    art["walls"]["interior_tiles"].pop();
+
+    expect(validationError(art, world).issues.some((issue) =>
+      issue.message.includes("apt4.0 必須有 51 格牆"))).toBe(true);
+  });
+
+  it("falls back to world content version for legacy data without a scene key", () => {
+    const world = structuredClone(BUILT_IN_WORLD_CONFIG) as WorldConfig;
+    delete world.scene_template_version;
+
+    expect(sceneArtVersionForWorld(world)).toBe("apt4.0");
+    expect(loadSceneArtForWorld(world).content_version).toBe("apt4.0");
   });
 
   it("keeps WorldConfig cog.v1-valid with apt4.0 package delivery in the genkan", () => {
@@ -260,6 +289,16 @@ describe("scene-art cross-data validators", () => {
       world as unknown as WorldConfig,
       [sceneArtDocument()],
     )).toThrow(/找不到 scene_id=.*content_version=apt9\.9/u);
+  });
+
+  it("names a missing scene template version explicitly", () => {
+    const world = worldConfigDocument();
+    world["content_version"] = "author-story.2";
+    world["scene_template_version"] = "apt3.1";
+    expect(() => loadSceneArtFromSources(
+      world as unknown as WorldConfig,
+      [sceneArtDocument()],
+    )).toThrow(/找不到 scene_id=scn_apartment、scene_template_version=apt3\.1/u);
   });
 
   it("rejects a later seat when an earlier occupied seat blocks its only route", () => {

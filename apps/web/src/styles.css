@@ -450,6 +450,47 @@ dd {
   font-weight: 600;
 }
 
+.restore-diagnostics {
+  margin-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-3);
+}
+
+.restore-diagnostics > h3 {
+  color: var(--color-danger);
+}
+
+.restore-issue-list {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+.restore-issue-list li + li {
+  margin-top: var(--space-3);
+}
+
+.restore-issue-list p {
+  margin-bottom: var(--space-1);
+}
+
+.restore-issue-heading strong {
+  color: var(--color-ink);
+}
+
+.restore-issue-heading code {
+  color: var(--color-ink-muted);
+  font-size: var(--font-small);
+  overflow-wrap: anywhere;
+}
+
+.restore-text-playback {
+  margin-top: var(--space-3);
+}
+
+.restore-text-playback h3 {
+  color: var(--color-ink);
+}
+
 @media (max-width: 68rem) {
   .app-shell {
     padding: var(--space-4);

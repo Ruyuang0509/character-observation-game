@@ -1,7 +1,6 @@
-import type { SaveSnapshot, WorldConfig } from "@cog/contracts";
+import type { RunSummary, SaveSnapshot, WorldConfig } from "@cog/contracts";
 
 import { assertAnimationsAvailable } from "./animation-registry.js";
-import type { RunSummary } from "./api.js";
 import { loadSceneArtForWorld } from "./scene-art.js";
 
 function validatedWorldConfig(worldConfig: WorldConfig): WorldConfig {

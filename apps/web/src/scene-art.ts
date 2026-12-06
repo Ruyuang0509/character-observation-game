@@ -925,8 +925,9 @@ function validateSemanticRulesTwoThroughEight(
   if (art.scene_id !== worldConfig.scene.scene_id) {
     addIssue(context, 2, "$.scene_id", `必須等於 WorldConfig 的 ${worldConfig.scene.scene_id}`);
   }
-  if (art.content_version !== worldConfig.content_version) {
-    addIssue(context, 2, "$.content_version", `必須等於 WorldConfig 的 ${worldConfig.content_version}`);
+  const artVersion = sceneArtVersionForWorld(worldConfig);
+  if (art.content_version !== artVersion) {
+    addIssue(context, 2, "$.content_version", `必須等於 WorldConfig 的場景範本版本 ${artVersion}`);
   }
   if (art.grid.width !== width) addIssue(context, 2, "$.grid.width", `必須等於 WorldConfig 的 ${width}`);
   if (art.grid.height !== height) addIssue(context, 2, "$.grid.height", `必須等於 WorldConfig 的 ${height}`);
@@ -1141,7 +1142,7 @@ function validateSemanticRulesTwoThroughEight(
   for (const key of derivedBlocked) {
     if (!blockedSet.has(key)) addIssue(context, 8, "WorldConfig.scene.grid.blocked_tiles", `缺少牆或 footprint 格子 (${key})`);
   }
-  if (worldConfig.content_version === "apt4.0") {
+  if (sceneArtVersionForWorld(worldConfig) === "apt4.0") {
     if (wallSet.size !== 51) addIssue(context, 8, "$.walls.interior_tiles", `apt4.0 必須有 51 格牆，目前為 ${wallSet.size}`);
     const footprintSet = new Set(footprintEntries.map((entry) => tileKey(entry.tile)));
     if (footprintSet.size !== 17) addIssue(context, 8, "$.object_art", `apt4.0 必須有 17 格 footprint，目前為 ${footprintSet.size}`);
@@ -1219,7 +1220,8 @@ function validateSemanticRulesNineThroughEighteen(
   if (reached.size !== walkableCount) {
     addIssue(context, 11, "WorldConfig.scene.grid", `全圖可走格應全部連通，目前 ${reached.size}/${walkableCount}`);
   }
-  if (worldConfig.content_version === "apt4.0" && (reached.size !== 172 || walkableCount !== 172)) {
+  if (sceneArtVersionForWorld(worldConfig) === "apt4.0"
+      && (reached.size !== 172 || walkableCount !== 172)) {
     addIssue(context, 11, "WorldConfig.scene.grid", `apt4.0 必須可達 172/172 格，目前 ${reached.size}/${walkableCount}`);
   }
 
@@ -1432,19 +1434,27 @@ export function parseSceneArtV1(
 export const parseSceneArt = parseSceneArtV1;
 export const BUNDLED_SCENE_ART_DOCUMENT: unknown = bundledSceneArt;
 
+export function sceneArtVersionForWorld(worldConfig: WorldConfig): string {
+  return worldConfig.scene_template_version ?? worldConfig.content_version;
+}
+
 export function loadSceneArtFromSources(
   worldConfig: WorldConfig,
   sources: readonly unknown[],
   options: SceneArtValidationOptions = {},
 ): SceneArtV1 {
+  const artVersion = sceneArtVersionForWorld(worldConfig);
   const matching = sources.find((source) => isRecord(source)
     && source["scene_id"] === worldConfig.scene.scene_id
-    && source["content_version"] === worldConfig.content_version);
+    && source["content_version"] === artVersion);
   if (matching === undefined) {
+    const versionKey = worldConfig.scene_template_version === undefined
+      ? "content_version"
+      : "scene_template_version";
     throw new SceneArtValidationError([{
       validator: 2,
       path: "$",
-      message: `找不到 scene_id=${worldConfig.scene.scene_id}、content_version=${worldConfig.content_version} 的 scene-art`,
+      message: `找不到 scene_id=${worldConfig.scene.scene_id}、${versionKey}=${artVersion} 的 scene-art`,
     }]);
   }
   return parseSceneArtV1(matching, worldConfig, options);
