@@ -1,0 +1,1 @@
+[QA 複審報告](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/_reviews/06-rereview-qa.md>) 已逐項核對首輪 14 項阻擋與應修，10 項已解決、4 項部分解決。121 個契約定義均通過嚴格 Ajv 編譯，但仍有 4 項阻擋：舊租約無法寫入交易帶、舊檔旁證無法往返、首次預扣前缺少起因識別，以及付費協商後無法重建原情境摘要。複審結論為 **REVISE**。

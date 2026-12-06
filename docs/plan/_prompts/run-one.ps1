@@ -9,8 +9,11 @@ $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $logs = Join-Path $PSScriptRoot "..\_runs\$Tag"
 New-Item -ItemType Directory -Force $logs | Out-Null
 $jobs = foreach ($pp in $Prompts) {
-  $pf = (Resolve-Path $pp).Path
-  if (-not $pf.StartsWith($PSScriptRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "prompt outside $PSScriptRoot : $pf" }
+  $item = Get-Item -LiteralPath $pp -Force
+  if ($item.LinkType) { throw "links not allowed: $pp" }
+  $pf = [IO.Path]::GetFullPath($item.FullName)
+  $root = [IO.Path]::GetFullPath($PSScriptRoot.TrimEnd('\') + '\')
+  if (-not $pf.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "prompt outside $root : $pf" }
   $name = [IO.Path]::GetFileNameWithoutExtension($pf)
   Start-Job -Name $name -ArgumentList $codex,$repo,$pf,$logs,$name,$Effort,$Sandbox -ScriptBlock {
     param($codex,$repo,$pf,$logs,$name,$Effort,$Sandbox)
