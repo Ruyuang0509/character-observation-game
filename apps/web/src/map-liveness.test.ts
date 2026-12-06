@@ -19,7 +19,10 @@ import {
   advance,
   apply,
   applyFallback,
+  canActorDecideNow,
   createBuiltInSample,
+  deferBusyPendingDecisions,
+  isDramaticPendingDecision,
   isStaticWalkable,
   issueDecision,
   positionKey,
@@ -52,6 +55,100 @@ interface OpenDecision {
   readonly firstOutput: ModelOutput;
 }
 
+interface StaleLeaseAudit {
+  readonly rejectionIndex: number;
+  readonly decisionId: string;
+  readonly actorId: string;
+  readonly sourceEventId: string | null;
+  readonly outcome: "retried" | "superseded" | "queued" | "dropped";
+}
+
+interface StaleLeaseRecoveryEvidence {
+  readonly state: EngineState;
+  readonly staleTrigger: PendingDecision;
+  readonly selectedTrigger: PendingDecision | undefined;
+  readonly replacementDecisionId: string | null;
+  readonly providerRequests: readonly ProviderRequestRecord[];
+}
+
+interface ProviderRequestRecord {
+  readonly decisionId: string;
+  readonly repairKind: RepairInstruction["kind"] | null;
+}
+
+const PENDING_PRIORITY: Readonly<Record<PendingDecision["reason"], number>> = {
+  addressed: 7,
+  interrupted: 6,
+  perceived_event: 5,
+  thread_beat: 4,
+  plan_complete: 3,
+  need_urgent: 2,
+  idle: 1,
+};
+
+function sameTrigger(left: PendingDecision, right: PendingDecision): boolean {
+  return left.actor_id === right.actor_id
+    && left.reason === right.reason
+    && left.source_event_id === right.source_event_id
+    && left.not_before_tick === right.not_before_tick;
+}
+
+function hasCommittedSource(state: EngineState, pending: PendingDecision): boolean {
+  return pending.source_event_id !== null && state.events.some((event) =>
+    event.event_id === pending.source_event_id
+    && event.run_id === state.world.run_id
+    && event.seq <= state.world.last_event_seq);
+}
+
+function normalizedDramaticPending(
+  state: EngineState,
+  candidates: readonly PendingDecision[] = state.pendingDecisions,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+): PendingDecision[] {
+  const seen = new Set<string>();
+  const pending: PendingDecision[] = [];
+  const legal = candidates
+    .filter((candidate) =>
+      isDramaticPendingDecision(candidate) && hasCommittedSource(state, candidate))
+    .sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason]
+      || left.not_before_tick - right.not_before_tick
+      || left.actor_id.localeCompare(right.actor_id));
+  for (const candidate of legal) {
+    const key = candidate.actor_id + "\u0000" + candidate.reason
+      + (candidate.source_event_id !== null && previouslyLeasedSources.has(candidate.source_event_id)
+        ? "\u0000" + candidate.source_event_id
+        : "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pending.push(candidate);
+  }
+  return pending;
+}
+
+function sanitizeDecisionState(
+  state: EngineState,
+  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+): EngineState {
+  const pendingDecisions = normalizedDramaticPending(
+    state,
+    state.pendingDecisions,
+    previouslyLeasedSources,
+  );
+  return JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
+    ? state
+    : { ...state, pendingDecisions };
+}
+
+function nextDramaticTrigger(
+  state: EngineState,
+  actorId: string,
+): PendingDecision | undefined {
+  if (!canActorDecideNow(state, actorId)) return undefined;
+  return normalizedDramaticPending(state).find((pending) =>
+    pending.actor_id === actorId && pending.not_before_tick <= state.world.sim_tick);
+}
+
 function withoutActorDecisions(state: EngineState, actorId: string): EngineState {
   return {
     ...state,
@@ -61,6 +158,31 @@ function withoutActorDecisions(state: EngineState, actorId: string): EngineState
         .filter(([, decision]) => decision.actorId !== actorId)),
     },
   };
+}
+
+function openedTrigger(state: EngineState, opened: OpenDecision): PendingDecision {
+  return state.runtime.decisions[opened.context.decision_id]?.trigger ?? opened.pending;
+}
+
+function invalidateDecisionLease(state: EngineState, opened: OpenDecision): EngineState {
+  const trigger = openedTrigger(state, opened);
+  const alreadyQueued = state.pendingDecisions.some((pending) =>
+    pending.actor_id === trigger.actor_id && pending.reason === trigger.reason);
+  const pendingDecisions = (alreadyQueued
+    ? state.pendingDecisions
+    : [...state.pendingDecisions, trigger])
+    .sort((left, right) =>
+      PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason]
+      || left.not_before_tick - right.not_before_tick
+      || left.actor_id.localeCompare(right.actor_id));
+  return deferBusyPendingDecisions({
+    ...withoutActorDecisions(state, opened.context.actor_id),
+    pendingDecisions,
+  });
+}
+
+function discardDecisionLease(state: EngineState, opened: OpenDecision): EngineState {
+  return sanitizeDecisionState(withoutActorDecisions(state, opened.context.actor_id));
 }
 
 function openDecision(
@@ -77,6 +199,77 @@ function openDecision(
     maxModelCalls: 3,
   });
   return { state: issued.newState, context: issued.context };
+}
+
+function sameTriggerCause(left: PendingDecision, right: PendingDecision): boolean {
+  return left.actor_id === right.actor_id
+    && left.reason === right.reason
+    && left.source_event_id === right.source_event_id;
+}
+
+function sourceSequence(state: EngineState, trigger: PendingDecision): number | null {
+  if (trigger.source_event_id === null) return null;
+  return state.events.find((event) => event.event_id === trigger.source_event_id)?.seq ?? null;
+}
+
+function triggerSupersedes(
+  state: EngineState,
+  selected: PendingDecision,
+  stale: PendingDecision,
+): boolean {
+  if (selected.actor_id !== stale.actor_id || sameTriggerCause(selected, stale)) return false;
+  if (PENDING_PRIORITY[selected.reason] > PENDING_PRIORITY[stale.reason]) return true;
+  const selectedSequence = sourceSequence(state, selected);
+  const staleSequence = sourceSequence(state, stale);
+  return selectedSequence !== null
+    && staleSequence !== null
+    && selectedSequence > staleSequence;
+}
+
+function staleLeaseOutcome(evidence: StaleLeaseRecoveryEvidence): StaleLeaseAudit["outcome"] {
+  const selected = evidence.selectedTrigger;
+  const openedTrigger = evidence.replacementDecisionId === null
+    ? undefined
+    : evidence.state.runtime.decisions[evidence.replacementDecisionId]?.trigger;
+  const replacementOpened = selected !== undefined
+    && openedTrigger !== undefined
+    && sameTrigger(openedTrigger, selected);
+  const repairRequested = replacementOpened
+    && evidence.providerRequests.some((request) =>
+      request.decisionId === evidence.replacementDecisionId
+      && request.repairKind === "stale");
+
+  // A chosen trigger is not a retry until the lease exists and its repair call
+  // has actually crossed the provider boundary.
+  if (selected !== undefined && (!replacementOpened || !repairRequested)) return "dropped";
+  if (!hasCommittedSource(evidence.state, evidence.staleTrigger)) return "superseded";
+  if (selected !== undefined && sameTrigger(selected, evidence.staleTrigger)) return "retried";
+
+  const stillQueued = evidence.state.pendingDecisions.some((pending) =>
+    sameTriggerCause(pending, evidence.staleTrigger)
+    && isDramaticPendingDecision(pending)
+    && hasCommittedSource(evidence.state, pending));
+  if (stillQueued) return "queued";
+  if (selected !== undefined && triggerSupersedes(
+    evidence.state,
+    selected,
+    evidence.staleTrigger,
+  )) return "superseded";
+  return "dropped";
+}
+
+function staleLeaseAudit(
+  rejectionIndex: number,
+  decisionId: string,
+  evidence: StaleLeaseRecoveryEvidence,
+): StaleLeaseAudit {
+  return {
+    rejectionIndex,
+    decisionId,
+    actorId: evidence.staleTrigger.actor_id,
+    sourceEventId: evidence.staleTrigger.source_event_id,
+    outcome: staleLeaseOutcome(evidence),
+  };
 }
 
 function proposal(
@@ -105,12 +298,15 @@ function proposal(
 async function resolveDecision(
   initialState: EngineState,
   opened: OpenDecision,
-  provider: MockProvider,
+  provider: ProposalProvider,
+  providerRequests: readonly ProviderRequestRecord[],
   rejections: Rejection[],
+  staleLeaseAudits: StaleLeaseAudit[],
   nextSequence: () => number,
 ): Promise<EngineState> {
   let state = initialState;
   let context = opened.context;
+  let activeDecision = opened;
   let output = opened.firstOutput;
   let repair: RepairInstruction | undefined;
 
@@ -130,10 +326,48 @@ async function resolveDecision(
       targetId: output.target_id,
       violationCodes: result.error.violations.map((violation) => violation.code),
     });
+    const rejectionIndex = rejections.length - 1;
+    let pendingStaleAudit: {
+      readonly rejectionIndex: number;
+      readonly decisionId: string;
+      readonly staleTrigger: PendingDecision;
+      readonly selectedTrigger: PendingDecision;
+      readonly replacementDecisionId: string;
+    } | null = null;
     if (result.error.code === "STALE_CONTEXT") {
-      const refreshed = openDecision(state, opened.pending, nextSequence());
+      state = sanitizeDecisionState(deferBusyPendingDecisions(state));
+      const staleTrigger = openedTrigger(state, activeDecision);
+      state = hasCommittedSource(state, staleTrigger)
+        ? invalidateDecisionLease(state, activeDecision)
+        : discardDecisionLease(state, activeDecision);
+      state = sanitizeDecisionState(deferBusyPendingDecisions(state));
+      const trigger = nextDramaticTrigger(state, context.actor_id);
+      const staleDecisionId = context.decision_id;
+      if (trigger === undefined) {
+        staleLeaseAudits.push(staleLeaseAudit(rejectionIndex, staleDecisionId, {
+          state,
+          staleTrigger,
+          selectedTrigger: undefined,
+          replacementDecisionId: null,
+          providerRequests,
+        }));
+        return state;
+      }
+      const refreshed = openDecision(state, trigger, nextSequence());
       state = refreshed.state;
       context = refreshed.context;
+      activeDecision = {
+        context: refreshed.context,
+        pending: trigger,
+        firstOutput: output,
+      };
+      pendingStaleAudit = {
+        rejectionIndex,
+        decisionId: staleDecisionId,
+        staleTrigger,
+        selectedTrigger: trigger,
+        replacementDecisionId: refreshed.context.decision_id,
+      };
       repair = { kind: "stale", details: ["情境已改變，請依新情境重新決定。"] };
     } else {
       repair = {
@@ -143,6 +377,19 @@ async function resolveDecision(
     }
 
     const repaired = await provider.request(context, repair);
+    if (pendingStaleAudit !== null) {
+      staleLeaseAudits.push(staleLeaseAudit(
+        pendingStaleAudit.rejectionIndex,
+        pendingStaleAudit.decisionId,
+        {
+          state,
+          staleTrigger: pendingStaleAudit.staleTrigger,
+          selectedTrigger: pendingStaleAudit.selectedTrigger,
+          replacementDecisionId: pendingStaleAudit.replacementDecisionId,
+          providerRequests,
+        },
+      ));
+    }
     if (repaired.kind !== "success") throw new Error(`mock repair failed: ${repaired.kind}`);
     const repairedOutput = whitelistModelOutput(repaired.output);
     if (repairedOutput === null) throw new Error("mock repair returned invalid output");
@@ -176,10 +423,110 @@ async function resolveDecision(
   return fallback.newState;
 }
 
+function auditStateWithDistinctSources(): {
+  readonly state: EngineState;
+  readonly triggers: readonly [PendingDecision, PendingDecision];
+} {
+  const base = createBuiltInSample("audit-stale-lease");
+  const sourceIds = ["evt_audit_000001", "evt_audit_000002"] as const;
+  const events: CommittedEvent[] = sourceIds.map((eventId, index) => ({
+    event_id: eventId,
+    run_id: base.world.run_id,
+    seq: index + 1,
+    state_version: base.world.state_version,
+    tick: base.world.sim_tick,
+    type: "environment_event",
+    actor_id: null,
+    payload: { kind: "audit_source" },
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: ["chr_xiaoqing"],
+    log_text: "稽核來源事件。",
+  }));
+  const triggers: readonly [PendingDecision, PendingDecision] = [
+    {
+      actor_id: "chr_xiaoqing",
+      reason: "perceived_event",
+      source_event_id: sourceIds[0],
+      not_before_tick: base.world.sim_tick,
+    },
+    {
+      actor_id: "chr_xiaoqing",
+      reason: "perceived_event",
+      source_event_id: sourceIds[1],
+      not_before_tick: base.world.sim_tick,
+    },
+  ];
+  return {
+    state: {
+      ...base,
+      world: { ...base.world, last_event_seq: events.length },
+      events,
+      pendingDecisions: [...triggers],
+    },
+    triggers,
+  };
+}
+
+describe("stale lease recovery audit", () => {
+  it("reports a selected trigger dropped before openDecision as dropped", () => {
+    const { state, triggers } = auditStateWithDistinctSources();
+    const selected = triggers[0];
+    expect(staleLeaseOutcome({
+      state,
+      staleTrigger: selected,
+      selectedTrigger: selected,
+      replacementDecisionId: null,
+      providerRequests: [],
+    })).toBe("dropped");
+  });
+
+  it("reports an opened replacement without an observed stale repair request as dropped", () => {
+    const { state, triggers } = auditStateWithDistinctSources();
+    const selected = triggers[0];
+    const replacement = openDecision(state, selected, 1);
+
+    expect(staleLeaseOutcome({
+      state: replacement.state,
+      staleTrigger: selected,
+      selectedTrigger: selected,
+      replacementDecisionId: replacement.context.decision_id,
+      providerRequests: [],
+    })).toBe("dropped");
+  });
+
+  it("keeps distinct previously invalidated sources with the same actor and reason", () => {
+    const { state, triggers } = auditStateWithDistinctSources();
+    const sanitized = sanitizeDecisionState(
+      state,
+      new Set(triggers.map((trigger) => trigger.source_event_id).filter((id): id is string =>
+        id !== null)),
+    );
+    expect(sanitized.pendingDecisions).toEqual(triggers);
+  });
+});
+
 describe("apt4.0 mock provider liveness", () => {
   it("advances a fixed-seed run without repeated NO_PATH or ILLEGAL_ACTION decisions", async () => {
-    const provider = new MockProvider("normal");
+    const rawProvider = new MockProvider("normal");
+    const providerRequests: ProviderRequestRecord[] = [];
+    const provider: ProposalProvider & { readonly requestCount: number } = {
+      id: rawProvider.id,
+      get requestCount() {
+        return rawProvider.requestCount;
+      },
+      async request(context, repair) {
+        providerRequests.push({
+          decisionId: context.decision_id,
+          repairKind: repair?.kind ?? null,
+        });
+        return await rawProvider.request(context, repair);
+      },
+    };
     const rejections: Rejection[] = [];
+    const staleLeaseAudits: StaleLeaseAudit[] = [];
     let state = createBuiltInSample("5f2c9a7e13b40d68");
     const initialTick = state.world.sim_tick;
     const resumeTicks = [1086, 1092, 1487, 1610];
@@ -212,7 +559,15 @@ describe("apt4.0 mock provider liveness", () => {
         opened.push({ context: issued.context, pending: next, firstOutput: output });
       }
       for (const decision of opened) {
-        state = await resolveDecision(state, decision, provider, rejections, nextSequence);
+        state = await resolveDecision(
+          state,
+          decision,
+          provider,
+          providerRequests,
+          rejections,
+          staleLeaseAudits,
+          nextSequence,
+        );
       }
     }
 
@@ -235,6 +590,24 @@ describe("apt4.0 mock provider liveness", () => {
       event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
     ).toHaveLength(0);
     expect(repeatedRuleFailures).toEqual([]);
+    const staleRejectionIndexes = rejections.flatMap((rejection, index) =>
+      rejection.code === "STALE_CONTEXT" ? [index] : []);
+    expect(staleLeaseAudits.map((audit) => audit.rejectionIndex)).toEqual(staleRejectionIndexes);
+    expect(new Set(staleLeaseAudits.map((audit) => audit.rejectionIndex)).size)
+      .toBe(staleLeaseAudits.length);
+    for (const audit of staleLeaseAudits) {
+      expect(audit.decisionId).toBe(rejections[audit.rejectionIndex]?.decisionId);
+    }
+    const staleLeaseCounts = {
+      retried: staleLeaseAudits.filter((audit) => audit.outcome === "retried").length,
+      superseded: staleLeaseAudits.filter((audit) => audit.outcome === "superseded").length,
+      dropped: staleLeaseAudits.filter((audit) => audit.outcome === "dropped").length,
+    };
+    expect(staleLeaseAudits.length).toBeGreaterThan(0);
+    expect(staleLeaseCounts.dropped).toBe(0);
+    expect(staleLeaseCounts.retried + staleLeaseCounts.superseded)
+      .toBe(staleLeaseAudits.length);
+    expect(staleLeaseCounts).toEqual({ retried: 5, superseded: 0, dropped: 0 });
 
     expect([...resumeSnapshots.keys()]).toEqual(resumeTicks);
     for (const [snapshotTick, snapshot] of resumeSnapshots) {

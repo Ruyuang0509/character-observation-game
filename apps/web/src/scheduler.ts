@@ -42,6 +42,7 @@ export interface SchedulerOptions {
   readonly delay?: (milliseconds: number) => Promise<void>;
   readonly now?: () => number;
   readonly budgetGuard?: BudgetGuard;
+  readonly canStart?: () => boolean;
 }
 
 export type SchedulerStopReason =
@@ -125,6 +126,7 @@ export class SimulationScheduler {
   private readonly intervalMs: number;
   private readonly delay: (milliseconds: number) => Promise<void>;
   private readonly now: () => number;
+  private readonly canStart: () => boolean;
   private mutationTail: Promise<void> = Promise.resolve();
   private providerReservationTail: Promise<void> = Promise.resolve();
   private enqueueOrder = 0;
@@ -151,6 +153,7 @@ export class SimulationScheduler {
     this.delay = options.delay ?? ((milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.now = options.now ?? (() => Date.now());
+    this.canStart = options.canStart ?? (() => true);
     this.budgetGuard = options.budgetGuard ?? new BudgetGuard();
   }
 
@@ -161,7 +164,7 @@ export class SimulationScheduler {
   }
 
   start(): void {
-    if (this.stopState !== null) return;
+    if (this.stopState !== null || !this.canStart()) return;
     this.paused = false;
     this.stepping = false;
     this.callbacks.onPauseChange?.(false);

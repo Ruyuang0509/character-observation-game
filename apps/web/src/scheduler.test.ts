@@ -308,6 +308,38 @@ async function runOnce(
 }
 
 describe("SimulationScheduler 錯誤處理", () => {
+  it.each([
+    "world not loaded",
+    "replay active",
+  ])("啟動資格拒絕 %s 時 start 不會解除暫停或處理佇列", async () => {
+    const backend = new FakeBackend();
+    const provider = new MockProvider("normal");
+    const pauseChanges: boolean[] = [];
+    let eligible = false;
+    const scheduler = new SimulationScheduler(backend, provider, {
+      onPauseChange: (paused) => { pauseChanges.push(paused); },
+    }, {
+      canStart: () => eligible,
+      intervalMs: 60_000,
+    });
+    scheduler.enqueuePending([pending]);
+
+    scheduler.start();
+    await scheduler.flush();
+
+    expect(scheduler.paused).toBe(true);
+    expect(backend.openCount).toBe(0);
+    expect(provider.requestCount).toBe(0);
+    expect(pauseChanges).toEqual([]);
+
+    eligible = true;
+    scheduler.start();
+    await scheduler.flush();
+    scheduler.stop();
+    expect(backend.openCount).toBe(1);
+    expect(provider.requestCount).toBe(1);
+  });
+
   it("idle 不建立 lease 或呼叫供應商，dramatic pending 才直接開啟一次 decision", async () => {
     const idleBackend = new FakeBackend([null]);
     const idleProvider = new MockProvider("normal");

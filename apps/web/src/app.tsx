@@ -9,7 +9,7 @@ import {
   estimateCost,
   type UsageTotals,
 } from "@cog/provider-anthropic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type {
   CharacterProfile,
@@ -24,9 +24,18 @@ import type {
 import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
+  attachEventLogFollower,
+  appStatus,
+  currentActionActivityLabel,
+  displayedAppStatus,
+  isObservationStartEligible,
+  playbackStatusTransition,
+  sceneUtterancesForPrefix,
+  type EventLogFollower,
+} from "./app-ui.js";
+import {
   BudgetGuard,
   type BudgetLimits,
-  type BudgetWarning,
   type BudgetUsage,
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
@@ -53,14 +62,6 @@ import {
 
 const RUN_STORAGE = "cog.current-run";
 type ProviderKind = "mock" | "anthropic";
-
-const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
-  move_to: "移動",
-  talk_to: "交談",
-  interact_with: "使用物件",
-  use_item: "使用物品",
-  wait: "等待",
-};
 
 interface SceneFixtureForTest {
   readonly simTick: number;
@@ -123,12 +124,6 @@ const EMPTY_USAGE_TOTALS: UsageTotals = {
   cacheHitRate: 0,
 };
 
-function actionLabel(type: string | undefined): string {
-  if (type === undefined) return "無";
-  const label = ACTION_ACTIVITY_LABELS[type];
-  return label === undefined ? "進行活動" : label + (label.endsWith("中") ? "" : "中");
-}
-
 function moodLabel(value: string): string {
   const labels: Record<string, string> = {
     calm: "平靜",
@@ -174,7 +169,7 @@ export function App(): React.JSX.Element {
   const [paused, setPaused] = useState(true);
   const [speed, setSpeed] = useState<SimulationSpeed>(1);
   const [mode, setMode] = useState<MockMode>("normal");
-  const [status, setStatus] = useState("請先載入範例。");
+  const [status, setStatus] = useState(() => appStatus("請先載入範例。"));
   const [lockLost, setLockLost] = useState(false);
   const [needsResume, setNeedsResume] = useState(false);
   const [lastSaveId, setLastSaveId] = useState<string | null>(null);
@@ -192,6 +187,13 @@ export function App(): React.JSX.Element {
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
   const [activeWorldConfig, setActiveWorldConfig] = useState<WorldConfig>(BUILT_IN_WORLD_CONFIG);
+  const observationStartEligible = isObservationStartEligible({
+    worldLoaded: world !== null,
+    replaying,
+    lockLost,
+    stopped: schedulerStop !== null,
+    providerUsable: providerKind !== "anthropic" || hasApiKey,
+  });
 
   const api = useRef(new ApiClient());
   const mockProvider = useRef(new MockProvider());
@@ -205,24 +207,25 @@ export function App(): React.JSX.Element {
   const keyRevisionRef = useRef(0);
   const stopKeyRevision = useRef(0);
   const player = useRef(new PrefixPlayer());
+  const eventLogRef = useRef<HTMLOListElement | null>(null);
+  const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
+  const eventLogFollower = useRef<EventLogFollower | null>(null);
+  const observationStartEligibleRef = useRef(observationStartEligible);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const replayResult = useRef<boolean | null>(null);
+  observationStartEligibleRef.current = observationStartEligible;
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
-  const budgetWarning = (warning: BudgetWarning): void => {
-    const labels = { calls: "呼叫次數", tokens: "token 數", usd: "美元金額" } as const;
-    setStatus(`本局${labels[warning.dimension]}已使用八成。`);
-  };
   // The real-model budget. Only Claude calls count toward it and only it is
   // reported to /usage; the mock provider has its own budget, unlimited unless
   // the player sets one (acceptance 1 runs far past 200 mock calls).
   if (budgetGuard.current === null) {
-    budgetGuard.current = new BudgetGuard({ onWarning: budgetWarning });
+    budgetGuard.current = new BudgetGuard();
   }
   if (mockBudgetGuard.current === null) {
-    mockBudgetGuard.current = new BudgetGuard({ limits: UNLIMITED_BUDGET, onWarning: budgetWarning });
+    mockBudgetGuard.current = new BudgetGuard({ limits: UNLIMITED_BUDGET });
   }
   if (anthropicProvider.current === null) {
     const vault = keyVault.current;
@@ -244,7 +247,7 @@ export function App(): React.JSX.Element {
       onSyncFailure: () => {
         const currentScheduler = scheduler.current;
         if (currentScheduler === null) {
-          setStatus("用量同步失敗，已停止供應商請求；恢復連線後再繼續。");
+          setStatus(appStatus("用量同步失敗，已停止供應商請求；恢復連線後再繼續。", "stop"));
         } else {
           currentScheduler.stopForUsageSyncFailure();
         }
@@ -446,16 +449,15 @@ export function App(): React.JSX.Element {
       },
       onRunLocked: () => {
         setLockLost(true);
-        setStatus("另一個分頁已接手");
+        setStatus(appStatus("另一個分頁已接手", "error"));
       },
-      onError: (message) => { setStatus(message); },
+      onError: (message) => { setStatus(appStatus(message, "error")); },
       onStopChange: (stop) => {
         setSchedulerStop(stop);
         if (stop !== null) {
           if (stop.reason === "auth") {
             stopKeyRevision.current = keyRevisionRef.current;
           }
-          setStatus(stop.message);
         }
       },
       onBudgetChange: (usage) => {
@@ -467,7 +469,10 @@ export function App(): React.JSX.Element {
         const runId = api.current.runId;
         return runId === null || await activeUsageReports.flush(runId);
       },
-    }, { budgetGuard: activeBudgetGuard });
+    }, {
+      budgetGuard: activeBudgetGuard,
+      canStart: () => observationStartEligibleRef.current,
+    });
     scheduler.current = instance;
     return () => {
       instance.stop();
@@ -477,9 +482,12 @@ export function App(): React.JSX.Element {
   const finishReplay = useCallback(() => {
     player.current.pause();
     setReplaying(false);
-    setStatus(replayResult.current === true
-      ? "回放完成，所有狀態雜湊都一致。"
-      : "回放偵測到狀態雜湊不一致。");
+    setStatus(appStatus(
+      replayResult.current === true
+        ? "回放完成，所有狀態雜湊都一致。"
+        : "回放偵測到狀態雜湊不一致。",
+      replayResult.current === true ? "info" : "error",
+    ));
   }, []);
 
   useEffect(() => {
@@ -528,7 +536,7 @@ export function App(): React.JSX.Element {
       if (document.visibilityState !== "hidden") return;
       scheduler.current?.pause();
       setNeedsResume(true);
-      setStatus("分頁進入背景，已自動暫停。");
+      setStatus(appStatus("分頁進入背景，已自動暫停。"));
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => { document.removeEventListener("visibilitychange", onVisibility); };
@@ -558,15 +566,18 @@ export function App(): React.JSX.Element {
         player.current.restoreCheckpoint(summary.state, events);
         const snapshot = player.current.snapshot();
         setDisplaySnapshot(snapshot);
-        setStatus("已接續上次的遊戲局。");
+        setStatus(appStatus("已接續上次的遊戲局。"));
         syncDebug();
       } catch (error) {
-        localStorage.removeItem(RUN_STORAGE);
-        if (error instanceof HttpError && error.code === "RUN_LOCKED") {
-          setLockLost(true);
-          setStatus("另一個分頁已接手");
-        } else {
-          setStatus(error instanceof Error ? error.message : "接續上次的遊戲局失敗。");
+          localStorage.removeItem(RUN_STORAGE);
+          if (error instanceof HttpError && error.code === "RUN_LOCKED") {
+            setLockLost(true);
+            setStatus(appStatus("另一個分頁已接手", "error"));
+          } else {
+            setStatus(appStatus(
+              error instanceof Error ? error.message : "接續上次的遊戲局失敗。",
+              "error",
+            ));
         }
       }
     })();
@@ -596,10 +607,11 @@ export function App(): React.JSX.Element {
       if (import.meta.env.DEV && window.__cog !== undefined) {
         window.__cog.replayComparisons = [];
       }
-      setStatus("範例已載入，可以開始觀察。");
+      eventLogFollower.current?.resumeFollowing();
+      setStatus(appStatus("範例已載入，可以開始觀察。"));
       syncDebug();
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "載入範例失敗。");
+      setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
     }
   }, [builtInWorldConfig, profiles, resetRunUsage, syncDebug]);
 
@@ -611,15 +623,15 @@ export function App(): React.JSX.Element {
       setLastSaveId(saveId);
       setLastExport(snapshot);
       versionStates.current.set(snapshot.state.state_version, snapshot.state);
-      setStatus("已儲存目前進度。");
+      setStatus(appStatus("已儲存目前進度。"));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "儲存失敗。");
+      setStatus(appStatus(error instanceof Error ? error.message : "儲存失敗。", "error"));
     }
   }, []);
 
   const load = useCallback(async () => {
     if (lastSaveId === null) {
-      setStatus("目前沒有可讀取的存檔。");
+      setStatus(appStatus("目前沒有可讀取的存檔。", "warning"));
       return;
     }
     try {
@@ -633,28 +645,32 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(played);
       setActiveWorldConfig(loadedWorldConfig);
       setWorld(snapshot.state);
-      setStatus("已讀取存檔。");
+      eventLogFollower.current?.resumeFollowing();
+      setStatus(appStatus("已讀取存檔。"));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "讀取失敗。");
+      setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
     }
   }, [lastSaveId]);
 
   const replay = useCallback(async () => {
     if (lastExport === null) {
-      setStatus("請先儲存或匯入一份存檔。");
+      setStatus(appStatus("請先儲存或匯入一份存檔。", "warning"));
       return;
     }
     scheduler.current?.pause();
     setReplaying(true);
     setReplayMatches(null);
     replayResult.current = null;
-    setStatus("正在驗證回放狀態雜湊。");
+    setStatus(appStatus("正在驗證回放狀態雜湊。"));
     let base: WorldState;
     try {
       base = reconstructReplayInitialState(lastExport);
     } catch (error) {
       setReplaying(false);
-      setStatus(error instanceof Error ? error.message : "無法從頭回放這份存檔。");
+      setStatus(appStatus(
+        error instanceof Error ? error.message : "無法從頭回放這份存檔。",
+        "error",
+      ));
       return;
     }
     const prepared = prepareReplay(lastExport, base, versionStates.current);
@@ -668,9 +684,13 @@ export function App(): React.JSX.Element {
     player.current.resume();
     const replayStart = player.current.snapshot();
     setDisplaySnapshot(replayStart);
-    setStatus(prepared.matches
-      ? "雜湊驗證完成，正從第一個事件依序回放。"
-      : "回放偵測到狀態雜湊不一致。");
+    eventLogFollower.current?.resumeFollowing();
+    setStatus(appStatus(
+      prepared.matches
+        ? "雜湊驗證完成，正從第一個事件依序回放。"
+        : "回放偵測到狀態雜湊不一致。",
+      prepared.matches ? "info" : "error",
+    ));
     if (!player.current.isAnimating) finishReplay();
   }, [finishReplay, lastExport]);
 
@@ -696,9 +716,10 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(player.current.snapshot());
       setLastSaveId(imported.save_id);
       setLastExport(snapshot);
-      setStatus("存檔已匯入成新的遊戲局。");
+      eventLogFollower.current?.resumeFollowing();
+      setStatus(appStatus("存檔已匯入成新的遊戲局。"));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "匯入失敗。");
+      setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
     }
   }, [resetRunUsage]);
 
@@ -714,16 +735,26 @@ export function App(): React.JSX.Element {
     }
     return result;
   }, [displayedEvents]);
-  const sceneUtterances = useMemo(() => {
-    const result: { eventId: string; actorId: string; text: string }[] = [];
-    for (const event of displayedEvents.slice(-2)) {
-      const text = event.payload["text"];
-      if (event.type === "utterance" && event.actor_id !== null && typeof text === "string") {
-        result.push({ eventId: event.event_id, actorId: event.actor_id, text });
-      }
-    }
-    return result.slice(-2);
-  }, [displayedEvents]);
+  const sceneUtterances = useMemo(
+    () => sceneUtterancesForPrefix(displayedEvents, displaySnapshot.displayTick),
+    [displaySnapshot.displayTick, displayedEvents],
+  );
+  const latestDisplayedEventId = displayedEvents.at(-1)?.event_id;
+  useLayoutEffect(() => {
+    const log = eventLogRef.current;
+    const jumpControl = eventLogJumpRef.current;
+    if (log === null || jumpControl === null) return;
+    const follower = attachEventLogFollower(log, jumpControl);
+    eventLogFollower.current = follower;
+    follower.followNewEvents();
+    return () => {
+      follower.dispose();
+      if (eventLogFollower.current === follower) eventLogFollower.current = null;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    eventLogFollower.current?.followNewEvents();
+  }, [latestDisplayedEventId]);
   const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
     // An empty field means no limit (the mock provider's default).
     const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
@@ -747,17 +778,44 @@ export function App(): React.JSX.Element {
 
   const clearSchedulerStop = (): void => {
     if (!stopCanBeCleared) {
-      setStatus(schedulerStop?.reason === "auth"
-        ? "請先更正 Claude API 金鑰，再解除停止。"
-        : "請先提高已用完的預算上限，再解除停止。");
+      setStatus(appStatus(
+        schedulerStop?.reason === "auth"
+          ? "請先更正 Claude API 金鑰，再解除停止。"
+          : "請先提高已用完的預算上限，再解除停止。",
+        "warning",
+      ));
       return;
     }
     scheduler.current?.clearStop();
     const remainingStop = scheduler.current?.stopState ?? null;
-    setStatus(remainingStop === null
-      ? "已解除停止；按「開始」後繼續。"
-      : remainingStop.message);
+    setStatus(appStatus(
+      remainingStop === null
+        ? "已解除停止；按「開始」後繼續。"
+        : remainingStop.message,
+      remainingStop === null ? "info" : "stop",
+    ));
   };
+  const startObservation = (): boolean => {
+    if (!observationStartEligible) return false;
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return false;
+    currentScheduler.start();
+    setStatus((current) => playbackStatusTransition(current, currentScheduler.paused));
+    return !currentScheduler.paused;
+  };
+  const pauseObservation = (): void => {
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return;
+    currentScheduler.pause();
+    setStatus((current) => playbackStatusTransition(current, currentScheduler.paused));
+  };
+  const displayedStatus = displayedAppStatus(status, {
+    paused,
+    lockLost,
+    stopMessage: schedulerStop?.message ?? null,
+    budgetUsage,
+    budgetLimits: { maxCalls, maxTokens, maxUsd },
+  });
 
   return (
     <main className="app-shell">
@@ -766,28 +824,25 @@ export function App(): React.JSX.Element {
           <h1>角色觀察屋</h1>
           <p>看三位室友在雨夜公寓裡自行生活與交談。</p>
         </div>
-        <output className={lockLost || schedulerStop !== null ? "status status-error" : "status"} aria-live="polite">{status}</output>
+        <output
+          className={displayedStatus.tone === "error" || displayedStatus.tone === "stop"
+            ? "status status-error"
+            : "status"}
+          aria-live="polite"
+        >{displayedStatus.text}</output>
       </header>
 
       <section className="control-bar" aria-label="播放控制">
         <button
           type="button"
-          onClick={() => scheduler.current?.start()}
-          disabled={world === null
-            || lockLost
-            || replaying
-            || schedulerStop !== null
-            || (providerKind === "anthropic" && !hasApiKey)}
+          onClick={startObservation}
+          disabled={!observationStartEligible}
         >開始</button>
-        <button type="button" onClick={() => scheduler.current?.pause()} disabled={world === null}>暫停</button>
+        <button type="button" onClick={pauseObservation} disabled={world === null}>暫停</button>
         <button
           type="button"
           onClick={() => scheduler.current?.step()}
-          disabled={world === null
-            || lockLost
-            || replaying
-            || schedulerStop !== null
-            || (providerKind === "anthropic" && !hasApiKey)}
+          disabled={!observationStartEligible}
         >單步</button>
         {([0.5, 1, 2, 4] as const).map((value) => (
           <button
@@ -801,11 +856,13 @@ export function App(): React.JSX.Element {
           </button>
         ))}
         {needsResume && (
-          <button type="button" onClick={() => {
-            setNeedsResume(false);
-            scheduler.current?.start();
-            setStatus("已繼續。");
-          }}>繼續</button>
+          <button
+            type="button"
+            disabled={!observationStartEligible}
+            onClick={() => {
+              if (startObservation()) setNeedsResume(false);
+            }}
+          >繼續</button>
         )}
       </section>
 
@@ -842,7 +899,10 @@ export function App(): React.JSX.Element {
                 </h3>
                 <dl>
                   <div><dt>位置</dt><dd>{character.position.x}, {character.position.y}</dd></div>
-                  <div><dt>目前行動</dt><dd>{actionLabel(character.current_action?.action_type)}</dd></div>
+                  <div><dt>目前行動</dt><dd>{currentActionActivityLabel(
+                    character.current_action,
+                    activeWorldConfig,
+                  )}</dd></div>
                   <div><dt>心情</dt><dd>{moodLabel(character.mood.label)}</dd></div>
                   <div><dt>需求</dt><dd>飢餓 {character.needs.hunger}／精力 {character.needs.energy}／社交 {character.needs.social}／娛樂 {character.needs.fun}</dd></div>
                   <div><dt>目前打算</dt><dd>{character.short_term_intent?.text ?? "尚無"}</dd></div>
@@ -860,19 +920,30 @@ export function App(): React.JSX.Element {
       <div className="lower-grid">
         <section className="event-panel">
           <h2>事件紀錄</h2>
-          <ol className="event-log">
-            {displayedEvents.map((event) => (
-              <li key={event.event_id} data-event-id={event.event_id}>
-                <span className="event-seq">#{event.seq}</span>
-                <span>{formatCommittedEventText(event)}</span>
-                {event.type === "utterance" && typeof event.payload["text"] === "string" && (
-                  <blockquote className="speech-bubble" data-event-id={event.event_id}>
-                    {event.payload["text"]}
-                  </blockquote>
-                )}
-              </li>
-            ))}
-          </ol>
+          <div className="event-log-shell">
+            <ol
+              ref={eventLogRef}
+              className="event-log"
+            >
+              {displayedEvents.map((event) => (
+                <li key={event.event_id} data-event-id={event.event_id}>
+                  <span className="event-seq">#{event.seq}</span>
+                  <span>{formatCommittedEventText(event)}</span>
+                  {event.type === "utterance" && typeof event.payload["text"] === "string" && (
+                    <blockquote className="speech-bubble" data-event-id={event.event_id}>
+                      {event.payload["text"]}
+                    </blockquote>
+                  )}
+                </li>
+              ))}
+            </ol>
+            <button
+              ref={eventLogJumpRef}
+              type="button"
+              className="event-log-jump"
+              hidden
+            >跳到最新</button>
+          </div>
         </section>
 
         <aside className="tools-panel">
@@ -906,9 +977,9 @@ export function App(): React.JSX.Element {
                 onChange={(event) => {
                   const next = event.target.value as ProviderKind;
                   setProviderKind(next);
-                  setStatus(next === "anthropic"
+                  setStatus(appStatus(next === "anthropic"
                     ? "已切換到 Claude；確認金鑰與預算後再開始。"
-                    : "已切換到模擬供應商。");
+                    : "已切換到模擬供應商。"));
                 }}
               >
                 <option value="mock">模擬</option>
