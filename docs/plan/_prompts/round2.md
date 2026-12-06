@@ -6,7 +6,7 @@ Two decisions were settled after you started. They are now binding; rewrite your
 
 ## Decision A: idle trigger (3-advisor consensus, 2026-12-05)
 
-Read it in full: `D:\Softwares\Claude\second brain system\workspace\cog-advisors\2026-12-05-idle-trigger\consensus.md` (read-only). Summary:
+Read it in full: `<PC workspace>/cog-advisors/2026-12-05-idle-trigger/consensus.md` (read-only; copy in this repo at `docs/plan/inputs/idle-trigger-consensus.md`). Summary:
 - Idle is always handled by rules: **zero model calls for idle**. Both 30-game-minute idle timers are removed (`packages/engine/src/advance.ts` and `triggers.ts`).
 - The model is called only for the existing dramatic triggers, priority unchanged: `addressed > interrupted > perceived_event > thread_beat > plan_complete`; at most one lease per character; duplicate triggers for the same character and reason merge.
 - **No spotlight upgrade.** Camera focus never enters engine state. A future player "focus" command would be an explicit, logged player command; it is a possible later feature, not in the prototype.

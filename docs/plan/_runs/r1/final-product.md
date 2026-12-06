@@ -1,4 +1,4 @@
-已完成 [AI 角色觀察屋產品計畫修訂](<D:/Softwares/Claude/second brain system/workspace/cog-plan/docs/plan/01-project-plan.md>)。
+已完成 [AI 角色觀察屋產品計畫修訂](<docs/plan/01-project-plan.md>)。
 
 計畫把如願的四步與原規格 P0–P6 整合成七個階段。**目前在階段 3**：`87c5eda` 已交付，如願的 30 分鐘真模型試玩與 apt4.0 地圖辨識驗收仍在進行。原型通過後，階段 4 才交付 OC Studio 匯入格式草案。
 

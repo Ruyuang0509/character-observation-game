@@ -2333,8 +2333,9 @@ function bubbleRectsOverlap(left: BubbleRect, right: BubbleRect): boolean {
 }
 
 /**
- * Keep at most two dialogue cues. If their measured authored boxes collide,
- * collapse the older one to the event marker allowed by the visual direction.
+ * Keep each speaker's current dialogue cue. Working newest-first, collapse an
+ * older cue to the event marker whenever its authored box collides with a newer
+ * visible bubble.
  */
 export function resolveSceneBubblePlacements(
   art: SceneArtV1,
@@ -2344,22 +2345,23 @@ export function resolveSceneBubblePlacements(
   const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
     + art.grid.outer_wall_margin_px * 2;
   const measuredWidth = stageWidth > 0 ? stageWidth : logicalWidth;
-  const recent = candidates.slice(-2);
-  const placements = recent.map((candidate) => ({
+  const placements: SceneBubblePlacement[] = candidates.map((candidate) => ({
     eventId: candidate.eventId,
     ...sceneBubblePosition(art, candidate.position),
     mode: "bubble" as const,
   }));
-  const older = placements[0];
-  const newer = placements[1];
-  if (older === undefined || newer === undefined) return placements;
-  const olderRect = estimatedBubbleRect(art, older, measuredWidth);
-  const newerRect = estimatedBubbleRect(art, newer, measuredWidth);
-  if (!bubbleRectsOverlap(olderRect, newerRect)) return placements;
-  return [
-    { ...older, mode: "marker" },
-    newer,
-  ];
+  const newerBubbleRects: BubbleRect[] = [];
+  for (let index = placements.length - 1; index >= 0; index -= 1) {
+    const placement = placements[index];
+    if (placement === undefined) continue;
+    const rect = estimatedBubbleRect(art, placement, measuredWidth);
+    if (newerBubbleRects.some((newer) => bubbleRectsOverlap(rect, newer))) {
+      placements[index] = { ...placement, mode: "marker" };
+    } else {
+      newerBubbleRects.push(rect);
+    }
+  }
+  return placements;
 }
 
 function itemHolderState(trace: SceneTrace, projection: DisplayProjection): string {
