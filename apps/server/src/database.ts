@@ -1506,6 +1506,7 @@ export class GameDatabase {
     playerId: string,
     state: EngineState,
     versions: RunVersions,
+    resumeEvidence: ResumeEvidence,
     initialStarts?: readonly ResolvedStart[],
   ): void {
     this.raw.prepare(`
@@ -1519,7 +1520,7 @@ export class GameDatabase {
       snapshot.run_id,
       JSON.stringify(snapshot),
       JSON.stringify(state),
-      JSON.stringify(resumeEvidenceFromState(state)),
+      JSON.stringify(resumeEvidence),
       JSON.stringify(versions),
       initialStarts === undefined ? null : JSON.stringify(initialStarts),
       snapshot.created_at,
@@ -1662,6 +1663,7 @@ export class GameDatabase {
     initialStarts?: readonly ResolvedStart[],
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
+    const resumeEvidence = resumeEvidenceFromState(state);
     const transaction = this.raw.transaction(() => {
       this.createRun(runId, playerId, seed, state, createdAt, versions, initialStarts);
       const eventInsert = this.raw.prepare(`
@@ -1676,7 +1678,7 @@ export class GameDatabase {
       for (const memory of state.memories) {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
-      this.createSave(snapshot, playerId, state, versions, initialStarts);
+      this.createSave(snapshot, playerId, state, versions, resumeEvidence, initialStarts);
     });
     transaction();
   }

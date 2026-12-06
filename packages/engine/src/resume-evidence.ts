@@ -4,6 +4,7 @@ import type {
   ModelOutput,
   PendingDecision,
   Position,
+  RestoreIssue,
   ResumeEvidence,
   SaveSnapshot,
   SavedAction,
@@ -28,10 +29,18 @@ export class ResumeEvidenceError extends Error {
   // No TypeScript parameter property: the server runs engine sources under Node's
   // strip-only TypeScript mode, which rejects non-erasable syntax.
   readonly detail: string;
+  readonly restoreIssue: RestoreIssue | undefined;
+  readonly privateStateFallbackAllowed: boolean;
 
-  constructor(detail: string) {
+  constructor(
+    detail: string,
+    restoreIssue?: RestoreIssue,
+    privateStateFallbackAllowed = false,
+  ) {
     super(detail);
     this.detail = detail;
+    this.restoreIssue = restoreIssue;
+    this.privateStateFallbackAllowed = privateStateFallbackAllowed;
     this.name = "ResumeEvidenceError";
   }
 }
@@ -114,7 +123,12 @@ export function resumeEvidenceFromState(state: EngineState): ResumeEvidence {
     if (current === null) return [];
     const action = state.runtime.inFlight[character.character_id];
     if (action === undefined) {
-      throw new ResumeEvidenceError("missing in-flight action for " + character.character_id);
+      throw new ResumeEvidenceError("missing in-flight action for " + character.character_id, {
+        code: "PATH_EVIDENCE_MISSING",
+        actor_id: character.character_id,
+        event_id: current.started_event_id,
+        detail: "private state does not preserve the in-flight action",
+      });
     }
     if (action.originalDestination === undefined ||
         action.reservedTile === undefined ||
@@ -123,9 +137,22 @@ export function resumeEvidenceFromState(state: EngineState): ResumeEvidence {
         action.rerouteAttempted === undefined ||
         action.destinationWaitTicks === undefined ||
         action.lastExclusivePosition === undefined ||
-        action.targetLocationId === undefined ||
-        action.itemOwnerAtStart === undefined) {
-      throw new ResumeEvidenceError("incomplete in-flight evidence for " + character.character_id);
+        action.targetLocationId === undefined) {
+      throw new ResumeEvidenceError("incomplete in-flight evidence for " + character.character_id, {
+        code: "PATH_EVIDENCE_MISSING",
+        actor_id: character.character_id,
+        event_id: current.started_event_id,
+        detail: "older private state omits required path arbitration fields",
+      }, true);
+    }
+    if (action.itemOwnerAtStart === undefined) {
+      throw new ResumeEvidenceError("missing action owner evidence for " + character.character_id, {
+        code: "OWNER_EVIDENCE_MISSING",
+        actor_id: character.character_id,
+        event_id: current.started_event_id,
+        ...(current.item_id === undefined ? {} : { item_id: current.item_id }),
+        detail: "older private state omits the item owner captured at action start",
+      }, true);
     }
     const occupied = [...new Set(action.occupiedTilesAtCommit)]
       .map(parsePositionKey)
@@ -151,10 +178,24 @@ export function resumeEvidenceFromState(state: EngineState): ResumeEvidence {
   const itemOwners = state.worldConfig.items.map((definition) => {
     const item = state.runtime.items[definition.item_id];
     if (item === undefined) {
-      throw new ResumeEvidenceError("missing item owner for " + definition.item_id);
+      throw new ResumeEvidenceError("missing item owner for " + definition.item_id, {
+        code: "OWNER_EVIDENCE_MISSING",
+        item_id: definition.item_id,
+        detail: "private state does not preserve this item's original owner",
+      });
     }
     return { item_id: definition.item_id, owner_id: item.ownerId };
   });
+
+  for (const knowledge of state.world.knowledge) {
+    if (state.runtime.factTexts[knowledge.fact_id] !== undefined) continue;
+    throw new ResumeEvidenceError("missing fact text for " + knowledge.fact_id, {
+      code: "FACT_TEXT_EVIDENCE_MISSING",
+      actor_id: knowledge.character_id,
+      ...(knowledge.event_id === null ? {} : { event_id: knowledge.event_id }),
+      detail: "private state does not preserve text for fact " + knowledge.fact_id,
+    });
+  }
 
   return {
     state_version: state.world.state_version,

@@ -1107,6 +1107,160 @@ describe("Milestone 3 HTTP API", () => {
     }
   });
 
+  it("refuses an unflagged legacy model completion when the cleared final intent cannot prove there was no plan", async () => {
+    const source = await startServer();
+    const { runId, epoch } = await createRun(source.client, "wld_legacy_ambiguous_completion");
+    const base = storedState(source.app, runId);
+    const actorId = "chr_xiaoqing";
+    const actor = base.world.characters.find((character) => character.character_id === actorId);
+    if (actor === undefined) throw new Error("Missing ambiguous-completion actor.");
+    const started: CommittedEvent = {
+      event_id: "evt_000001",
+      run_id: runId,
+      seq: 1,
+      state_version: base.world.state_version + 1,
+      tick: base.world.sim_tick,
+      type: "action_started",
+      actor_id: actorId,
+      payload: {
+        action_type: "wait",
+        target_id: "none",
+        end_tick: base.world.sim_tick + 1,
+        path: [actor.position],
+        reserved_object_ids: [],
+        wait_minutes: 1,
+      },
+      source: "model",
+      decision_id: "dec_legacyplan01",
+      proposal_id: "prp_legacyplan01",
+      cause_event_ids: [],
+      perceived_by: [actorId],
+      log_text: "小晴開始執行舊版模型行動。",
+    };
+    const completed: CommittedEvent = {
+      event_id: "evt_000002",
+      run_id: runId,
+      seq: 2,
+      state_version: base.world.state_version + 2,
+      tick: base.world.sim_tick + 1,
+      type: "action_completed",
+      actor_id: actorId,
+      payload: {
+        payload_version: "action_completed.m6e.v1",
+        action_type: "wait",
+        target_id: "none",
+      },
+      source: "model",
+      decision_id: started.decision_id,
+      proposal_id: started.proposal_id,
+      cause_event_ids: [started.event_id],
+      perceived_by: [actorId],
+      log_text: "小晴完成了舊版模型行動。",
+    };
+    let chainHead = EMPTY_EVENT_CHAIN_HASH;
+    for (const event of [started, completed]) {
+      chainHead = nextEventChainHash(chainHead, event as unknown as CanonicalJsonValue);
+    }
+    const legacy = withStateHash({
+      ...base,
+      world: {
+        ...base.world,
+        sim_tick: completed.tick,
+        state_version: completed.state_version,
+        last_event_seq: completed.seq,
+      },
+      events: [started, completed],
+      eventChainHead: chainHead,
+      pendingDecisions: [],
+      runtime: {
+        ...base.runtime,
+        decisions: {},
+        inFlight: {},
+        lastModelDecisionTick: {
+          ...base.runtime.lastModelDecisionTick,
+          [actorId]: completed.tick,
+        },
+      },
+    });
+    expect(legacy.world.characters.find((character) =>
+      character.character_id === actorId)?.short_term_intent).toBeNull();
+    source.app.gameDatabase.commitState(
+      runId,
+      legacy,
+      base.events.length,
+      base.memories.length,
+    );
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "ambiguous legacy completion" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+
+    const target = await startServer();
+    const beforeRuns = runCount(target.app);
+    const beforeSaves = saveCount(target.app);
+    const imported = await target.client.post<ErrorResponse>("/v1/saves/import", exported.body);
+    expectError(imported, "SCHEMA_INVALID", 422);
+    expect(imported.body.error.retryable).toBe(false);
+    expect(imported.body.error.retry_hint).toEqual({ kind: "stop", attempts_left: 0 });
+    expect(imported.body.error.violations).toEqual([]);
+    expect(imported.body.error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "PLAN_EVIDENCE_MISSING",
+      actor_id: actorId,
+      event_id: completed.event_id,
+    }));
+    expect(runCount(target.app)).toBe(beforeRuns);
+    expect(saveCount(target.app)).toBe(beforeSaves);
+  });
+
+  it("documents the slice-C gap: export then cold import of an active unmarked save returns PATH_EVIDENCE_MISSING", async () => {
+    const source = await startServer();
+    const { runId, epoch } = await createRun(source.client, "wld_slice_c_active_export_gap");
+    const context = await decision(source.client, runId, epoch, "chr_xiaoqing");
+    const started = await submit(
+      source.client,
+      runId,
+      epoch,
+      context,
+      proposal(context, "prp_slicecgap001", waitOutput(1)),
+    );
+    expect(started.response.status).toBe(200);
+    const active = storedState(source.app, runId).world.characters.find((character) =>
+      character.character_id === "chr_xiaoqing")?.current_action;
+    expect(active).not.toBeNull();
+    expect(active).toBeDefined();
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "active unmarked slice-C gap" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    expect(exported.body.resume_evidence).toBeUndefined();
+
+    const target = await startServer();
+    const beforeRuns = runCount(target.app);
+    const beforeSaves = saveCount(target.app);
+    const imported = await target.client.post<ErrorResponse>("/v1/saves/import", exported.body);
+    expectError(imported, "SCHEMA_INVALID", 422);
+    expect(imported.body.error.retryable).toBe(false);
+    expect(imported.body.error.retry_hint).toEqual({ kind: "stop", attempts_left: 0 });
+    expect(imported.body.error.violations).toEqual([]);
+    expect(imported.body.error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "PATH_EVIDENCE_MISSING",
+      actor_id: "chr_xiaoqing",
+      event_id: active?.started_event_id,
+    }));
+    expect(runCount(target.app)).toBe(beforeRuns);
+    expect(saveCount(target.app)).toBe(beforeSaves);
+  });
+
   it("rebuilds a pinned legacy item owner independently of its current holder", async () => {
     const snapshot = await jsonFixture<SaveSnapshot>(
       "tests/fixtures/legacy/87c5eda-snapshot-a.json",
@@ -2349,6 +2503,147 @@ describe("Milestone 3 HTTP API", () => {
       reason: azheTrigger.reason,
       source_event_id: azheTrigger.source_event_id,
     });
+  });
+
+  it("loads pre-evidence same-run saves with each older in-flight field absent and never returns INTERNAL", async () => {
+    const { app, client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_pre_evidence_private_restore");
+    const actorId = "chr_xiaoqing";
+    const context = await decision(client, runId, epoch, actorId);
+    const started = await submit(
+      client,
+      runId,
+      epoch,
+      context,
+      proposal(context, "prp_preevidence01", {
+        ...waitOutput(0),
+        action_type: "interact_with",
+        target_id: "obj_desk_xiaoqing",
+        affordance_id: "aff_work_xiaoqing",
+      }),
+    );
+    expect(started.response.status).toBe(200);
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "pre-evidence private state" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    const saveRow = app.gameDatabase.raw.prepare(`
+      SELECT engine_state_json, resume_evidence_json, versions_json, initial_starts_json
+      FROM saves WHERE save_id = ?
+    `).get(saved.body.save_id) as {
+      engine_state_json: string;
+      resume_evidence_json: string | null;
+      versions_json: string;
+      initial_starts_json: string | null;
+    } | undefined;
+    if (saveRow === undefined) throw new Error("Missing pre-evidence source row.");
+    expect(saveRow.resume_evidence_json).not.toBeNull();
+    const privateState = JSON.parse(saveRow.engine_state_json) as EngineState;
+    const originalAction = privateState.runtime.inFlight[actorId];
+    const startedEventId = privateState.world.characters.find((character) =>
+      character.character_id === actorId)?.current_action?.started_event_id;
+    if (originalAction === undefined || startedEventId === undefined) {
+      throw new Error("Expected an in-flight pre-evidence action.");
+    }
+    const versions = JSON.parse(saveRow.versions_json) as Parameters<
+      typeof app.gameDatabase.loadSave
+    >[3];
+    const initialStarts = saveRow.initial_starts_json === null
+      ? undefined
+      : JSON.parse(saveRow.initial_starts_json) as NonNullable<Parameters<
+          typeof app.gameDatabase.loadSave
+        >[4]>;
+    const variants = [
+      { field: "originalDestination", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "reservedTile", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "reservationStartedTick", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "occupiedTilesAtCommit", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "rerouteAttempted", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "destinationWaitTicks", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "lastExclusivePosition", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "targetLocationId", issue: "PATH_EVIDENCE_MISSING" },
+      { field: "itemOwnerAtStart", issue: "OWNER_EVIDENCE_MISSING" },
+    ] as const;
+
+    for (const variant of variants) {
+      const olderState = structuredClone(privateState);
+      const olderAction = olderState.runtime.inFlight[actorId];
+      if (olderAction === undefined) throw new Error("Missing older private action.");
+      const actionRecord = olderAction as unknown as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(actionRecord, variant.field)).toBe(true);
+      delete actionRecord[variant.field];
+      app.gameDatabase.raw.prepare(`
+        UPDATE saves SET engine_state_json = ?, resume_evidence_json = NULL
+        WHERE save_id = ?
+      `).run(JSON.stringify(olderState), saved.body.save_id);
+
+      app.gameDatabase.loadSave(
+        runId,
+        olderState,
+        exported.body,
+        versions,
+        initialStarts,
+      );
+      const savesBeforeRefusal = saveCount(app);
+      const refusedSave = await client.post<ErrorResponse>(
+        "/v1/runs/" + runId + "/saves",
+        { label: "missing " + variant.field },
+        epoch,
+      );
+      expectError(refusedSave, "SCHEMA_INVALID", 422);
+      expect(refusedSave.body.error.retryable).toBe(false);
+      expect(refusedSave.body.error.retry_hint).toEqual({ kind: "stop", attempts_left: 0 });
+      expect(refusedSave.body.error.restore_issues).toContainEqual(expect.objectContaining({
+        code: variant.issue,
+        actor_id: actorId,
+        event_id: startedEventId,
+      }));
+      expect(saveCount(app)).toBe(savesBeforeRefusal);
+
+      const liveAdvance = await client.post<{
+        schema_version: string;
+        state_version: number;
+        sim_tick: number;
+        state_hash: string;
+        events: CommittedEvent[];
+      }>(
+        "/v1/runs/" + runId + "/advance",
+        { schema_version: "cog.v1", max_ticks: 2 },
+        epoch,
+      );
+      expect(liveAdvance.response.status).toBe(200);
+      const liveState = storedState(app, runId);
+
+      const loaded = await client.post<{ state_hash: string }>(
+        "/v1/saves/" + saved.body.save_id + "/load",
+        {},
+        epoch,
+      );
+      expect(loaded.response.status).toBe(200);
+      expect(loaded.body.state_hash).toBe(exported.body.state.state_hash);
+      const restoredBoundary = storedState(app, runId);
+      const restoredAction = restoredBoundary.runtime.inFlight[actorId];
+      if (restoredAction === undefined) throw new Error("Missing restored private action.");
+      expect(Object.prototype.hasOwnProperty.call(restoredAction, variant.field)).toBe(false);
+
+      const restoredAdvance = await client.post<typeof liveAdvance.body>(
+        "/v1/runs/" + runId + "/advance",
+        { schema_version: "cog.v1", max_ticks: 2 },
+        epoch,
+      );
+      expect(restoredAdvance.response.status).toBe(200);
+      expect(restoredAdvance.body).toEqual(liveAdvance.body);
+      const restoredState = storedState(app, runId);
+      expect(restoredState.world).toEqual(liveState.world);
+      expect(restoredState.events).toEqual(liveState.events);
+      expect(restoredState.pendingDecisions).toEqual(liveState.pendingDecisions);
+      expect(restoredState.runtime.inFlight).toEqual(liveState.runtime.inFlight);
+      expect(restoredState.runtime.items).toEqual(liveState.runtime.items);
+      expect(restoredState.runtime.factTexts).toEqual(liveState.runtime.factTexts);
+    }
   });
 
   it("keeps leased and queued addressed turns in source order across same-run load", async () => {

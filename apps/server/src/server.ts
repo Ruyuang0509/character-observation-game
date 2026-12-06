@@ -30,6 +30,7 @@ import {
   type PendingDecision,
   type Position,
   type ResolvedStart,
+  type ResumeEvidence,
   type RestoreIssue,
   type SaveSnapshot,
   type UsageReport,
@@ -42,6 +43,7 @@ import {
   CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
+  ResumeEvidenceError,
   RunStartError,
   advance,
   apply,
@@ -1094,7 +1096,7 @@ function legacyCompletionHadIntent(snapshot: SaveSnapshot, event: CommittedEvent
   if (startedEventId === undefined) return undefined;
   const actor = snapshot.state.characters.find((entry) => entry.character_id === event.actor_id);
   const intent = actor?.short_term_intent;
-  if (intent === null || intent === undefined) return false;
+  if (intent === null || intent === undefined) return undefined;
   return intent.set_by_event_id === startedEventId ? true : undefined;
 }
 
@@ -1415,6 +1417,7 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
   return saved !== undefined &&
     saved.world.run_id === snapshot.run_id &&
     saved.world.state_hash === snapshot.state.state_hash &&
+    stateHash(saved.world) === snapshot.state.state_hash &&
     saved.world.last_event_seq === snapshot.state.last_event_seq &&
     saved.events.length === snapshot.events.length &&
     saved.eventChainHead === snapshot.event_chain_head;
@@ -2423,7 +2426,23 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (typeof label !== "string" || label.length > 60) throw new AppError("SCHEMA_INVALID");
       const saveId = id("sav");
       const snapshot = snapshotFor(run, saveId, label, clock.now().toISOString());
-      database.createSave(snapshot, playerId(request), run.state, run.versions, run.initialStarts);
+      let resumeEvidence: ResumeEvidence;
+      try {
+        resumeEvidence = resumeEvidenceFromState(run.state);
+      } catch (error) {
+        if (error instanceof ResumeEvidenceError && error.restoreIssue !== undefined) {
+          refuseLossyRestore([error.restoreIssue]);
+        }
+        throw error;
+      }
+      database.createSave(
+        snapshot,
+        playerId(request),
+        run.state,
+        run.versions,
+        resumeEvidence,
+        run.initialStarts,
+      );
       reply.status(201);
       return { schema_version: "cog.v1", save_id: saveId };
     }));
@@ -2452,19 +2471,32 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const savedState = database.getSaveState(request.params.saveId, ownerId);
       const storedEvidence = database.getSaveResumeEvidence(request.params.saveId, ownerId);
       let restored: EngineState;
-      try {
-        const evidence = storedEvidence ??
-          (savedStateMatchesSnapshot(savedState, snapshot)
-            ? resumeEvidenceFromState(savedState)
-            : undefined);
-        restored = evidence === undefined
-          ? stateFromSnapshot(snapshot, run.runId, savedState, versions)
-          : stateFromSnapshotAndResumeEvidence(snapshot, evidence, {
-              rulesetVersion: versions.ruleset_version as RulesetVersion,
-              worldConfig: run.state.worldConfig,
-            });
-      } catch {
-        throw new AppError("INTERNAL");
+      const restoreOptions = {
+        rulesetVersion: versions.ruleset_version as RulesetVersion,
+        worldConfig: run.state.worldConfig,
+      };
+      if (storedEvidence !== undefined) {
+        restored = stateFromSnapshotAndResumeEvidence(snapshot, storedEvidence, restoreOptions);
+      } else if (savedStateMatchesSnapshot(savedState, snapshot)) {
+        try {
+          const generatedEvidence = resumeEvidenceFromState(savedState);
+          restored = stateFromSnapshotAndResumeEvidence(snapshot, generatedEvidence, restoreOptions);
+        } catch (error) {
+          if (!(error instanceof ResumeEvidenceError) || error.restoreIssue === undefined) throw error;
+          if (!error.privateStateFallbackAllowed) {
+            refuseLossyRestore([error.restoreIssue]);
+            throw error;
+          }
+          restored = stateFromSnapshot(snapshot, run.runId, savedState, versions);
+          if (restored.world.state_hash !== snapshot.state.state_hash ||
+              stateHash(restored.world) !== snapshot.state.state_hash) {
+            refuseLossyRestore([error.restoreIssue]);
+            throw error;
+          }
+        }
+      } else {
+        refuseLossyRestore(legacyRestoreIssues(snapshot));
+        restored = stateFromSnapshot(snapshot, run.runId, undefined, versions);
       }
       database.loadSave(run.runId, restored, snapshot, versions, initialStarts);
       return {
