@@ -2,10 +2,18 @@ import type {
   ActionProposal,
   AdvanceResponse,
   CharacterProfile,
+  ClaimResponse,
   CommitResult,
+  CreateRunRequest,
+  CreateRunResponse,
+  CreateSaveResponse,
   DecisionContext,
   ErrorResponse,
+  EventsPage,
+  ImportSaveResponse,
+  LoadSaveResponse,
   PendingDecision,
+  RunSummary as ContractRunSummary,
   SaveSnapshot,
   UsageReport,
   WorldConfig,
@@ -17,7 +25,11 @@ export class HttpError extends Error {
   readonly status: number;
 
   constructor(status: number, response: ErrorResponse | null) {
-    super(response?.error.message ?? `HTTP ${status}`);
+    const baseMessage = response?.error.message ?? `HTTP ${status}`;
+    const requestPointer = response?.error.request_issue?.request_pointer;
+    super(requestPointer === undefined
+      ? baseMessage
+      : `${baseMessage}（請求內容 ${requestPointer}）`);
     this.status = status;
     this.response = response;
   }
@@ -27,28 +39,8 @@ export class HttpError extends Error {
   }
 }
 
-export interface RunSummary {
-  readonly schema_version: "cog.v1";
-  readonly run_id: string;
-  readonly state_version: number;
-  readonly sim_tick: number;
-  readonly state_hash: string;
-  readonly event_count: number;
-  readonly world_config: WorldConfig;
-  readonly state: WorldState;
-  readonly usage: UsageReport;
-}
-
-export interface CreatedRun {
-  readonly run_id: string;
-  readonly state: WorldState;
-  readonly events: CommitResult["events"];
-}
-
-export interface EventsResponse {
-  readonly events: CommitResult["events"];
-  readonly next_after_seq: number;
-}
+export type CreateRunOptions = Pick<CreateRunRequest, "starts" | "scheduler_mode">;
+type CreateRunStarts = NonNullable<CreateRunRequest["starts"]>;
 
 export interface SchedulerBackend {
   advance(maxTicks: number): Promise<AdvanceResponse>;
@@ -88,18 +80,50 @@ export class ApiClient implements SchedulerBackend {
     };
   }
 
-  async createRun(worldConfig: WorldConfig, profiles: CharacterProfile[]): Promise<CreatedRun> {
-    const created = await jsonResponse<CreatedRun>(fetch("/v1/runs", {
+  async createRun(
+    worldConfig: WorldConfig,
+    profiles: CharacterProfile[],
+    options?: CreateRunOptions,
+  ): Promise<CreateRunResponse>;
+  async createRun(
+    worldConfig: WorldConfig,
+    profiles: CharacterProfile[],
+    starts?: CreateRunStarts,
+    schedulerMode?: CreateRunRequest["scheduler_mode"],
+  ): Promise<CreateRunResponse>;
+  async createRun(
+    worldConfig: WorldConfig,
+    profiles: CharacterProfile[],
+    optionsOrStarts: CreateRunOptions | CreateRunStarts = {},
+    schedulerMode?: CreateRunRequest["scheduler_mode"],
+  ): Promise<CreateRunResponse> {
+    const options: CreateRunOptions = Array.isArray(optionsOrStarts)
+      ? {
+          starts: optionsOrStarts as CreateRunStarts,
+          ...(schedulerMode === undefined ? {} : { scheduler_mode: schedulerMode }),
+        }
+      : schedulerMode === undefined
+        ? optionsOrStarts
+        : { scheduler_mode: schedulerMode };
+    const body: CreateRunRequest = {
+      world_config: worldConfig,
+      profiles: profiles as CreateRunRequest["profiles"],
+      ...(options.starts === undefined ? {} : { starts: options.starts }),
+      ...(options.scheduler_mode === undefined
+        ? {}
+        : { scheduler_mode: options.scheduler_mode }),
+    };
+    const created = await jsonResponse<CreateRunResponse>(fetch("/v1/runs", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ world_config: worldConfig, profiles }),
+      body: JSON.stringify(body),
     }));
     this.runId = created.run_id;
     await this.claim();
     return created;
   }
 
-  async attach(runId: string): Promise<RunSummary> {
+  async attach(runId: string): Promise<ContractRunSummary> {
     this.runId = runId;
     await this.claim();
     return await this.summary();
@@ -107,7 +131,7 @@ export class ApiClient implements SchedulerBackend {
 
   async claim(): Promise<number> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    const result = await jsonResponse<{ run_lock_epoch: number }>(fetch(`/v1/runs/${this.runId}/claim`, {
+    const result = await jsonResponse<ClaimResponse>(fetch(`/v1/runs/${this.runId}/claim`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
@@ -116,9 +140,9 @@ export class ApiClient implements SchedulerBackend {
     return result.run_lock_epoch;
   }
 
-  async summary(): Promise<RunSummary> {
+  async summary(): Promise<ContractRunSummary> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    return await jsonResponse<RunSummary>(fetch(`/v1/runs/${this.runId}`));
+    return await jsonResponse<ContractRunSummary>(fetch(`/v1/runs/${this.runId}`));
   }
 
   async state(): Promise<WorldState> {
@@ -126,9 +150,9 @@ export class ApiClient implements SchedulerBackend {
     return await jsonResponse<WorldState>(fetch(`/v1/runs/${this.runId}/state`));
   }
 
-  async events(afterSeq = 0, limit = 500): Promise<EventsResponse> {
+  async events(afterSeq = 0, limit = 500): Promise<EventsPage> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    return await jsonResponse<EventsResponse>(fetch(
+    return await jsonResponse<EventsPage>(fetch(
       `/v1/runs/${this.runId}/events?after_seq=${afterSeq}&limit=${limit}`,
     ));
   }
@@ -183,7 +207,7 @@ export class ApiClient implements SchedulerBackend {
 
   async save(label: string): Promise<string> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    const result = await jsonResponse<{ save_id: string }>(fetch(`/v1/runs/${this.runId}/saves`, {
+    const result = await jsonResponse<CreateSaveResponse>(fetch(`/v1/runs/${this.runId}/saves`, {
       method: "POST",
       headers: this.headers(),
       body: JSON.stringify({ label }),
@@ -195,16 +219,16 @@ export class ApiClient implements SchedulerBackend {
     return await jsonResponse<SaveSnapshot>(fetch(`/v1/saves/${saveId}/export`));
   }
 
-  async load(saveId: string): Promise<void> {
-    await jsonResponse(fetch(`/v1/saves/${saveId}/load`, {
+  async load(saveId: string): Promise<LoadSaveResponse> {
+    return await jsonResponse<LoadSaveResponse>(fetch(`/v1/saves/${saveId}/load`, {
       method: "POST",
       headers: this.headers(),
       body: "{}",
     }));
   }
 
-  async importSave(snapshot: SaveSnapshot): Promise<{ run_id: string; save_id: string }> {
-    const result = await jsonResponse<{ run_id: string; save_id: string }>(fetch("/v1/saves/import", {
+  async importSave(snapshot: SaveSnapshot): Promise<ImportSaveResponse> {
+    const result = await jsonResponse<ImportSaveResponse>(fetch("/v1/saves/import", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(snapshot),

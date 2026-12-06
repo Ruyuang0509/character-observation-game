@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import type { CommittedEvent, CurrentAction, WorldConfig } from "@cog/contracts";
+import type {
+  CommittedEvent,
+  CurrentAction,
+  ErrorResponse,
+  RestoreIssue,
+  WorldConfig,
+} from "@cog/contracts";
 import { BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 
 import {
@@ -11,7 +17,11 @@ import {
   isObservationStartEligible,
   isEventLogNearBottom,
   playbackStatusTransition,
+  presentRestoreIssue,
+  restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
+  textOnlyPlaybackEntries,
+  unsupportedRestoreVersionMessage,
 } from "./app-ui.js";
 
 function action(overrides: Partial<CurrentAction> = {}): CurrentAction {
@@ -256,5 +266,97 @@ describe("observation start eligibility", () => {
 
   it("rejects continue after a background pause during replay", () => {
     expect(isObservationStartEligible({ ...ELIGIBLE, replaying: true })).toBe(false);
+  });
+});
+
+describe("restore diagnostics", () => {
+  it("presents the issue code, every supplied target, and detail with Traditional Chinese labels", () => {
+    const issue: RestoreIssue = {
+      code: "OWNER_EVIDENCE_MISSING",
+      actor_id: "chr_xiaoqing",
+      event_id: "evt_restore_000001",
+      item_id: "itm_key",
+      detail: "原檔缺少持有者轉移證據。",
+    };
+
+    expect(presentRestoreIssue(issue)).toEqual({
+      code: "OWNER_EVIDENCE_MISSING",
+      label: "缺少持有者證據",
+      location: "定位：角色 chr_xiaoqing、事件 evt_restore_000001、物品 itm_key",
+      detail: "原檔缺少持有者轉移證據。",
+    });
+  });
+
+  it.each([
+    ["PLAN_EVIDENCE_MISSING", "缺少計畫證據"],
+    ["PATH_EVIDENCE_MISSING", "缺少路徑證據"],
+    ["REPLAY_EVIDENCE_MISSING", "缺少回放證據"],
+    ["VERSION_EVIDENCE_MISSING", "缺少版本證據"],
+    ["FACT_TEXT_EVIDENCE_MISSING", "缺少事實文字證據"],
+    ["ENTERTAINMENT_EVIDENCE_MISSING", "缺少娛樂狀態證據"],
+    ["PAYLOAD_VERSION_UNSUPPORTED", "事件內容版本不支援"],
+  ] as const)("translates %s", (code, label) => {
+    expect(presentRestoreIssue({ code, detail: "detail" })).toMatchObject({
+      label,
+      location: "定位：角色 未提供、事件 未提供、物品 未提供",
+    });
+  });
+
+  it("only exposes structured issues from SCHEMA_INVALID responses", () => {
+    const issue: RestoreIssue = {
+      code: "VERSION_EVIDENCE_MISSING",
+      detail: "missing version evidence",
+    };
+    const response: ErrorResponse = {
+      schema_version: "cog.v1",
+      request_id: "req_restore_ui",
+      error: {
+        code: "SCHEMA_INVALID",
+        http_status: 422,
+        message: "請求格式不符合資料契約。",
+        retryable: false,
+        retry_hint: { kind: "stop", attempts_left: 0 },
+        violations: [],
+        restore_issues: [issue],
+      },
+    };
+
+    expect(restoreIssuesFromResponse(response)).toEqual([issue]);
+    response.error.code = "VERSION_UNSUPPORTED";
+    expect(restoreIssuesFromResponse(response)).toEqual([]);
+  });
+
+  it("names the unsupported ruleset version", () => {
+    expect(unsupportedRestoreVersionMessage({
+      versions: {
+        engine_version: "0.1.0",
+        ruleset_version: "rs_future.9",
+        content_version: "apt4.0",
+        prompt_template_version: "pt_char_action.1",
+        log_template_version: "lt_zh_tw.1",
+      },
+    })).toBe("無法還原：不支援規則版本 rs_future.9。");
+  });
+
+  it("builds text-only playback directly from committed event text without scene assets", () => {
+    const spoken = event(1, 10, "utterance", "chr_xiaoqing", { text: "逐字台詞" });
+    const environment = event(2, 11, "environment_event", null, { kind: "rain" });
+    spoken.log_text = "  原始事件文字\n";
+    environment.log_text = "";
+
+    expect(textOnlyPlaybackEntries([spoken, environment])).toEqual([
+      {
+        eventId: spoken.event_id,
+        seq: 1,
+        text: "  原始事件文字\n",
+        utterance: "逐字台詞",
+      },
+      {
+        eventId: environment.event_id,
+        seq: 2,
+        text: "",
+        utterance: null,
+      },
+    ]);
   });
 });
