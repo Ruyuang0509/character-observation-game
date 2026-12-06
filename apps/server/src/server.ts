@@ -232,18 +232,83 @@ const ROUTINE_MAX_OUTPUT_TOKENS = 400;
 const KEY_MAX_OUTPUT_TOKENS = 1_500;
 const PROVIDER_PROMPT_OVERHEAD_BYTES = ANTHROPIC_FRAMING_TOKEN_ALLOWANCE;
 const PRIVATE_REPAIR_INPUT_TOKEN_UPPER_BOUND = 200_000;
+const DISPATCH_BOUND_VERSION = "anthropic-frozen-byte-bound.v1";
 const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. " +
   "Return only one complete JSON object matching the response format, keeping every text field short.";
 
+function skipJsonWhitespace(raw: string, start: number): number {
+  let index = start;
+  while (index < raw.length && /\s/u.test(raw[index] ?? "")) index += 1;
+  return index;
+}
+
+function parseJsonStringAt(raw: string, start: number): { readonly value: string; readonly end: number } {
+  if (raw[start] !== '"') throw new SyntaxError("Expected a JSON string.");
+  let index = start + 1;
+  while (index < raw.length) {
+    const character = raw[index];
+    if (character === '"') {
+      const end = index + 1;
+      return { value: JSON.parse(raw.slice(start, end)) as string, end };
+    }
+    if (character === "\\") index += 1;
+    index += 1;
+  }
+  throw new SyntaxError("Unterminated JSON string.");
+}
+
+function skipJsonValueAt(raw: string, start: number): number {
+  let index = skipJsonWhitespace(raw, start);
+  const character = raw[index];
+  if (character === '"') return parseJsonStringAt(raw, index).end;
+  if (character === "{") {
+    index = skipJsonWhitespace(raw, index + 1);
+    if (raw[index] === "}") return index + 1;
+    while (index < raw.length) {
+      const key = parseJsonStringAt(raw, index);
+      index = skipJsonWhitespace(raw, key.end);
+      if (raw[index] !== ":") throw new SyntaxError("Expected a JSON object separator.");
+      index = skipJsonWhitespace(raw, skipJsonValueAt(raw, index + 1));
+      if (raw[index] === "}") return index + 1;
+      if (raw[index] !== ",") throw new SyntaxError("Expected a JSON object delimiter.");
+      index = skipJsonWhitespace(raw, index + 1);
+    }
+  }
+  if (character === "[") {
+    index = skipJsonWhitespace(raw, index + 1);
+    if (raw[index] === "]") return index + 1;
+    while (index < raw.length) {
+      index = skipJsonWhitespace(raw, skipJsonValueAt(raw, index));
+      if (raw[index] === "]") return index + 1;
+      if (raw[index] !== ",") throw new SyntaxError("Expected a JSON array delimiter.");
+      index = skipJsonWhitespace(raw, index + 1);
+    }
+  }
+  const primitive = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/u
+    .exec(raw.slice(index));
+  if (primitive === null) throw new SyntaxError("Expected a JSON value.");
+  return index + primitive[0].length;
+}
+
 function jsonNumberLiteral(raw: string, property: string): string | undefined {
-  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    `"${escaped}"\\s*:\\s*(-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)(?=\\s*[,}])`,
-    "g",
-  );
+  let index = skipJsonWhitespace(raw, 0);
+  if (raw[index] !== "{") return undefined;
+  index = skipJsonWhitespace(raw, index + 1);
   let literal: string | undefined;
-  for (const match of raw.matchAll(pattern)) literal = match[1];
+  while (index < raw.length && raw[index] !== "}") {
+    const key = parseJsonStringAt(raw, index);
+    index = skipJsonWhitespace(raw, key.end);
+    if (raw[index] !== ":") return undefined;
+    const valueStart = skipJsonWhitespace(raw, index + 1);
+    if (key.value === property) {
+      literal = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u
+        .exec(raw.slice(valueStart))?.[0];
+    }
+    index = skipJsonWhitespace(raw, skipJsonValueAt(raw, valueStart));
+    if (raw[index] === ",") index = skipJsonWhitespace(raw, index + 1);
+    else if (raw[index] !== "}") return undefined;
+  }
   return literal;
 }
 
@@ -407,7 +472,18 @@ function historicalPriceForModel(
   model: string,
   priceTableVersion: string,
   inputTokensUpperBound: number,
+  writerVersion: string,
 ): ReturnType<typeof priceForModel> | undefined {
+  if (writerVersion === "") {
+    const table = HISTORICAL_PRICE_TABLES[priceTableVersion];
+    const prefix = table === undefined
+      ? undefined
+      : Object.keys(table)
+        .sort((left, right) => right.length - left.length)
+        .find((candidate) => model.startsWith(candidate));
+    const historical = prefix === undefined ? undefined : table?.[prefix];
+    if (historical !== undefined) return historical;
+  }
   try {
     return priceForModel(model, priceTableVersion, inputTokensUpperBound);
   } catch (error) {
@@ -463,7 +539,7 @@ async function authoritativeBudgetRequest(
     maxOutputTokens = request.request_variant === "truncation_retry"
       ? initialMaxOutputTokens * 2
       : initialMaxOutputTokens;
-    bodyByteLength = PRIVATE_REPAIR_INPUT_TOKEN_UPPER_BOUND - PROVIDER_PROMPT_OVERHEAD_BYTES;
+    bodyByteLength = request.input_tokens_upper_bound - PROVIDER_PROMPT_OVERHEAD_BYTES;
   } else {
     const initial = buildAnthropicRequest(decision.context);
     const providerRequest = request.request_variant === "truncation_retry"
@@ -487,6 +563,8 @@ async function authoritativeBudgetRequest(
       (request.request_variant === "initial" && maxOutputTokens !== initialMaxOutputTokens) ||
       (request.request_variant === "truncation_retry" &&
         maxOutputTokens !== initialMaxOutputTokens * 2) ||
+      (request.dispatch !== null && request.dispatch.semantic_attempt > 1 &&
+        request.input_tokens_upper_bound > PRIVATE_REPAIR_INPUT_TOKEN_UPPER_BOUND) ||
       (request.dispatch !== null && (
         request.input_tokens_upper_bound !== bodyByteLength + PROVIDER_PROMPT_OVERHEAD_BYTES ||
         request.max_output_tokens !== maxOutputTokens
@@ -519,7 +597,11 @@ async function authoritativeBudgetRequest(
   };
 }
 
-function paidDispatchCauseId(run: StoredRun, decision: StoredDecision): string {
+function paidDispatchCauseId(
+  database: GameDatabase,
+  run: StoredRun,
+  decision: StoredDecision,
+): string {
   let sourceEventChainHash = EMPTY_EVENT_CHAIN_HASH;
   for (const event of run.state.events) {
     sourceEventChainHash = nextEventChainHash(
@@ -528,13 +610,102 @@ function paidDispatchCauseId(run: StoredRun, decision: StoredDecision): string {
     );
     if (event.event_id === decision.sourceEventId) break;
   }
+  const origin = decision.sourceEventId === null
+    ? undefined
+    : database.eventOrigin(run.runId, decision.sourceEventId);
   return proposalHash({
     original_run_id: run.runId,
-    source_timeline_id: decision.timelineId,
-    source_event_chain_hash: sourceEventChainHash,
+    source_timeline_id: origin?.timelineId ?? decision.timelineId,
+    source_event_chain_hash: origin?.chainHash ?? sourceEventChainHash,
     actor_id: decision.actorId,
     reason: decision.reason,
   });
+}
+
+async function nextBudgetReservationsForDecision(
+  database: GameDatabase,
+  run: StoredRun,
+  decision: StoredDecision,
+): Promise<AuthoritativeBudgetRequest[]> {
+  const requests = database.budgetRequests(run.runId)
+    .filter((entry) => entry.decisionId === decision.decisionId);
+  const childRequestIds = new Set(
+    requests.flatMap((entry) => entry.retryOfRequestId === null ? [] : [entry.retryOfRequestId]),
+  );
+  const leaves = requests.filter((entry) => !childRequestIds.has(entry.requestId));
+  const negotiated = decision.context.semantic_attempt_limit !== undefined;
+  const causeId = negotiated ? paidDispatchCauseId(database, run, decision) : undefined;
+
+  const authorize = async (
+    requestVariant: BudgetRequestVariant,
+    parent: BudgetReservationRecord | undefined,
+    semanticAttempt: number,
+  ): Promise<AuthoritativeBudgetRequest> => {
+    let inputTokensUpperBound = 0;
+    let maxOutputTokens = decision.reason === "thread_beat"
+      ? KEY_MAX_OUTPUT_TOKENS
+      : ROUTINE_MAX_OUTPUT_TOKENS;
+    let bodyDigest = parent?.dispatch?.body_digest ?? "sha256:" + "0".repeat(64);
+    if (requestVariant === "truncation_retry") maxOutputTokens *= 2;
+
+    if (negotiated && semanticAttempt === 1) {
+      const initial = buildAnthropicRequest(decision.context);
+      const providerRequest = requestVariant === "truncation_retry"
+        ? {
+            ...initial,
+            max_tokens: initial.max_tokens * 2,
+            messages: [
+              ...initial.messages,
+              { role: "user" as const, content: TRUNCATION_REPAIR },
+            ],
+          }
+        : initial;
+      const frozen = await freezeAnthropicRequest(providerRequest);
+      inputTokensUpperBound = frozen.body_byte_length + PROVIDER_PROMPT_OVERHEAD_BYTES;
+      maxOutputTokens = providerRequest.max_tokens;
+      bodyDigest = frozen.body_digest;
+    } else if (negotiated) {
+      inputTokensUpperBound = PRIVATE_REPAIR_INPUT_TOKEN_UPPER_BOUND;
+    }
+
+    const dispatch: PaidDispatch | null = negotiated
+      ? {
+          cause_id: causeId as string,
+          semantic_attempt: semanticAttempt,
+          transport_order: parent === undefined ? 1 : (parent.dispatch?.transport_order ?? 0) + 1,
+          body_digest: bodyDigest,
+        }
+      : null;
+    return authoritativeBudgetRequest(decision, {
+      schema_version: "cog.v1",
+      decision_id: decision.decisionId,
+      model: SERVER_MODEL,
+      price_table_version: SERVER_PRICE_TABLE_VERSION,
+      request_variant: requestVariant,
+      retry_of_request_id: parent?.requestId ?? null,
+      input_tokens_upper_bound: inputTokensUpperBound,
+      max_output_tokens: maxOutputTokens,
+      dispatch,
+    }, parent);
+  };
+
+  if (requests.length === 0) return [await authorize("initial", undefined, 1)];
+
+  const next: AuthoritativeBudgetRequest[] = [];
+  for (const parent of leaves) {
+    const semanticAttempt = parent.dispatch?.semantic_attempt ?? 1;
+    if (parent.receiptOutcome === "max_tokens") {
+      next.push(await authorize("truncation_retry", parent, semanticAttempt));
+    } else if (parent.receiptOutcome === "rate_limited" ||
+        parent.receiptOutcome === "overloaded") {
+      next.push(await authorize("provider_retry", parent, semanticAttempt));
+    } else if (negotiated &&
+        (parent.receiptOutcome === "invalid_output" || parent.receiptOutcome === "refused") &&
+        semanticAttempt < (decision.context.semantic_attempt_limit ?? 0)) {
+      next.push(await authorize("initial", undefined, semanticAttempt + 1));
+    }
+  }
+  return next;
 }
 
 function actualRequestCostNanos(
@@ -3271,11 +3442,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           (budget.hardStopped || budget.awaitingResume || budget.waitingForSettlement)) {
         const existing = database.getOpenDecision(run.runId, body.actor_id);
         if (existing !== undefined) {
-          if (database.hasBudgetRequestForDecision(run.runId, existing.decisionId)) {
+          const hasClaimedBudgetRequest = database.hasBudgetRequestForDecision(
+            run.runId,
+            existing.decisionId,
+          );
+          if (hasClaimedBudgetRequest && clock.now().getTime() <= existing.expiresAtMs) {
             if (existing.context.semantic_attempt_limit !== undefined &&
                 negotiatedPaidDispatch) {
               reply.header("X-COG-Paid-Dispatch", "1");
-              reply.header("X-COG-Cause-Id", paidDispatchCauseId(run, existing));
+              reply.header("X-COG-Cause-Id", paidDispatchCauseId(database, run, existing));
             }
             reply.status(201);
             return existing.context;
@@ -3359,7 +3534,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           if (!incompatibleLegacyLease && existing.context.semantic_attempt_limit !== undefined &&
               negotiatedPaidDispatch) {
             reply.header("X-COG-Paid-Dispatch", "1");
-            reply.header("X-COG-Cause-Id", paidDispatchCauseId(run, existing));
+            reply.header("X-COG-Cause-Id", paidDispatchCauseId(database, run, existing));
           }
           if (!incompatibleLegacyLease) {
             reply.status(201);
@@ -3457,7 +3632,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds, writerEvidence);
       if (context.semantic_attempt_limit !== undefined && negotiatedPaidDispatch) {
         reply.header("X-COG-Paid-Dispatch", "1");
-        reply.header("X-COG-Cause-Id", paidDispatchCauseId(run, decision));
+        reply.header("X-COG-Cause-Id", paidDispatchCauseId(database, run, decision));
       }
       reply.status(201);
       return context;
@@ -4001,36 +4176,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       let nextReservation: { usdNanos: number; tokens: number } | undefined;
       for (const decision of database.openDecisions(run.runId)) {
-        const negotiated = decision.context.semantic_attempt_limit !== undefined;
-        const providerRequest = negotiated ? buildAnthropicRequest(decision.context) : undefined;
-        const frozen = providerRequest === undefined
-          ? undefined
-          : await freezeAnthropicRequest(providerRequest);
-        const dispatch: PaidDispatch | null = frozen === undefined
-          ? null
-          : {
-              cause_id: paidDispatchCauseId(run, decision),
-              semantic_attempt: 1,
-              transport_order: 1,
-              body_digest: frozen.body_digest,
-            };
-        const authorization = await authoritativeBudgetRequest(decision, {
-          schema_version: "cog.v1",
-          decision_id: decision.decisionId,
-          model: SERVER_MODEL,
-          price_table_version: SERVER_PRICE_TABLE_VERSION,
-          request_variant: "initial",
-          retry_of_request_id: null,
-          input_tokens_upper_bound: frozen === undefined
-            ? 0
-            : frozen.body_byte_length + PROVIDER_PROMPT_OVERHEAD_BYTES,
-          max_output_tokens: providerRequest?.max_tokens ?? 1,
-          dispatch,
-        }, undefined);
-        nextReservation = {
-          usdNanos: Math.max(nextReservation?.usdNanos ?? 0, authorization.reservedUsdNanos),
-          tokens: Math.max(nextReservation?.tokens ?? 0, authorization.reservedTokens),
-        };
+        for (const authorization of await nextBudgetReservationsForDecision(
+          database,
+          run,
+          decision,
+        )) {
+          nextReservation = {
+            usdNanos: Math.max(nextReservation?.usdNanos ?? 0, authorization.reservedUsdNanos),
+            tokens: Math.max(nextReservation?.tokens ?? 0, authorization.reservedTokens),
+          };
+        }
       }
       const result = database.resumeBudget(run.runId, nextReservation);
       if (result.kind === "unavailable") {
@@ -4105,7 +4260,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       if (body.dispatch !== null && (
-        body.dispatch.cause_id !== paidDispatchCauseId(run, decision) ||
+        body.dispatch.cause_id !== paidDispatchCauseId(database, run, decision) ||
         semanticAttemptLimit === undefined ||
         body.dispatch.semantic_attempt > semanticAttemptLimit
       )) {
@@ -4136,13 +4291,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         requestVariant: authorization.requestVariant,
         retryOfRequestId: authorization.retryOfRequestId,
         dispatch: authorization.dispatch,
+        promptTemplateVersion: decision.context.prompt_template_version,
+        boundVersion: DISPATCH_BOUND_VERSION,
         createdAt: clock.now().toISOString(),
         authority: {
           playerId: run.playerId,
           lockEpoch: run.lockEpoch,
           actorId: decision.actorId,
           timelineId: run.timelineId,
-          nowMs: clock.now().getTime(),
+          nowMs: () => clock.now().getTime(),
         },
       }, decision.maxModelCalls, (status) => JSON.stringify(permitResponse(
         request.params.requestId,
