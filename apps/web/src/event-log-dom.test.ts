@@ -23,6 +23,16 @@ class EventLogElement extends EventTarget {
     this.#scrollHeight += count * 40;
   }
 
+  /** A wider window rewraps rows: the range shrinks and the browser clamps. */
+  shrinkContent(pixels: number): void {
+    this.#scrollHeight -= pixels;
+    const clamped = Math.min(this.#scrollTop, this.#scrollHeight - this.clientHeight);
+    if (clamped !== this.#scrollTop) {
+      this.#scrollTop = clamped;
+      this.dispatchEvent(new Event("scroll"));
+    }
+  }
+
   userScrollsTo(value: number): void {
     this.scrollTop = value;
     this.dispatchEvent(new Event("scroll"));
@@ -135,6 +145,30 @@ describe("event log DOM following", () => {
       log.appendRows(1);
       follower.followNewEvents();
       expect(log.scrollTop).toBe(120);
+    } finally {
+      follower.dispose();
+    }
+  });
+
+  it("keeps following when a resize clamps the bottom viewport upward", () => {
+    const log = new EventLogElement();
+    const jump = new JumpButtonElement();
+    const follower = attachEventLogFollower(
+      log as unknown as HTMLElement,
+      jump as unknown as HTMLButtonElement,
+    );
+    try {
+      follower.followNewEvents();
+      expect(log.scrollTop).toBe(140);
+
+      log.shrinkContent(40);
+      expect(log.scrollTop).toBe(100);
+      expect(follower.isFollowing()).toBe(true);
+      expect(jump.hidden).toBe(true);
+
+      log.appendRows(1);
+      follower.followNewEvents();
+      expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
     } finally {
       follower.dispose();
     }

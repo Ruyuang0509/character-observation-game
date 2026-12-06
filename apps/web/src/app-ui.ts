@@ -96,7 +96,10 @@ export function attachEventLogFollower(
     const movedDown = scrollTop > lastScrollTop;
     lastScrollTop = scrollTop;
     const nearBottom = isEventLogNearBottom(log);
-    if (following && (movedUp || !nearBottom)) {
+    // A resize can shrink the scroll range and clamp scrollTop upward while
+    // the viewport is still at the bottom; that is not the reader leaving.
+    const atBottom = log.scrollHeight - scrollTop - log.clientHeight <= 1;
+    if (following && ((movedUp && !atBottom) || !nearBottom)) {
       following = false;
     } else if (!following && nearBottom && movedDown) {
       following = true;

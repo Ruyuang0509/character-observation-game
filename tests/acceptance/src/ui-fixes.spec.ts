@@ -11,15 +11,28 @@ async function waitForNewRow(log: Locator, previousCount: number): Promise<void>
   }).toBeGreaterThan(previousCount);
 }
 
-async function wheelLog(page: Page, log: Locator, deltaY: number, steps: number): Promise<void> {
+async function wheelLog(
+  page: Page,
+  log: Locator,
+  deltaY: number,
+  steps: number,
+  jumpToLatest?: Locator,
+): Promise<void> {
   await log.hover();
   for (let step = 0; step < steps; step += 1) {
     const before = await log.evaluate((element) => element.scrollTop);
     await page.mouse.wheel(0, deltaY);
+    if (step === 0 && deltaY < 0 && jumpToLatest !== undefined) {
+      // While following, a row append can move scrollTop down between the read
+      // above and this wheel. The first upward step ends follow mode, which
+      // shows 跳到最新; after that appends no longer move the viewport.
+      await expect(jumpToLatest).toBeVisible({ timeout: 5_000 });
+      continue;
+    }
     // mouse.wheel resolves before the scroll lands; wait for this step to take effect.
     // A step that starts at the edge it scrolls toward cannot move.
     await expect.poll(async () => await log.evaluate((element, args) =>
-      element.scrollTop !== args.before ||
+      (args.deltaY < 0 ? element.scrollTop < args.before : element.scrollTop > args.before) ||
       (args.deltaY > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= 1) ||
       (args.deltaY < 0 && element.scrollTop === 0), { before, deltaY }), {
       timeout: 5_000,
@@ -54,7 +67,7 @@ test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async 
   await expect.poll(async () => await bottomDistance(log)).toBeLessThanOrEqual(1);
   await expect(jumpToLatest).toBeHidden();
 
-  await wheelLog(page, log, -20, 4);
+  await wheelLog(page, log, -20, 4, jumpToLatest);
   await expect.poll(async () => await bottomDistance(log)).toBeGreaterThan(48);
   await expect(jumpToLatest).toBeVisible();
   const heldScrollTop = await log.evaluate((element) => element.scrollTop);
@@ -77,7 +90,7 @@ test("UI fixes：播放狀態、事件紀錄跟隨與場景對話泡泡", async 
 
   await page.getByRole("button", { name: "暫停" }).click();
   await expect(page.locator(".status")).toHaveText("已暫停。");
-  await wheelLog(page, log, -20, 4);
+  await wheelLog(page, log, -20, 4, jumpToLatest);
   await expect.poll(async () => await bottomDistance(log)).toBeGreaterThan(48);
   await expect(jumpToLatest).toBeVisible();
 
