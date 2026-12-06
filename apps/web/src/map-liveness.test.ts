@@ -131,6 +131,15 @@ async function resolveDecision(
       violationCodes: result.error.violations.map((violation) => violation.code),
     });
     if (result.error.code === "STALE_CONTEXT") {
+      // A sibling commit in the same tick can consume or supersede this
+      // pending work. The real scheduler then gets 204 or the fresher work on
+      // its next /decisions call; the next loop here does the same.
+      const stillPending = state.pendingDecisions.some((pending) =>
+        pending.actor_id === opened.pending.actor_id &&
+        pending.reason === opened.pending.reason &&
+        pending.source_event_id === opened.pending.source_event_id &&
+        pending.not_before_tick === opened.pending.not_before_tick);
+      if (!stillPending) return state;
       const refreshed = openDecision(state, opened.pending, nextSequence());
       state = refreshed.state;
       context = refreshed.context;
