@@ -104,6 +104,12 @@ export {
 } from "./rulesets.js";
 export { SeededRng } from "./rng.js";
 export {
+  ResumeEvidenceError,
+  resumeEvidenceFromState,
+  stateFromSnapshotAndResumeEvidence,
+  type ResumeEvidenceRestoreOptions,
+} from "./resume-evidence.js";
+export {
   enqueuePendingDecision,
   type EnqueuePendingDecisionOptions,
 } from "./mutations.js";

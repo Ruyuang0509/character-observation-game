@@ -30,6 +30,7 @@ import {
   type PendingDecision,
   type Position,
   type ResolvedStart,
+  type RestoreIssue,
   type SaveSnapshot,
   type UsageReport,
   type WorldConfig,
@@ -61,12 +62,14 @@ import {
   nextEventChainHash,
   planCompletePendingAllowed,
   readyPendingDecisions,
+  resumeEvidenceFromState,
   resolveInitialStarts,
   resolvedStartsFromState,
   rebuildEntertainmentTolerance,
   replayPlanCompleteChains,
   sha256,
   stateHash,
+  stateFromSnapshotAndResumeEvidence,
   utf8Bytes,
   validateResolvedStarts,
   validateRunProfileReferences,
@@ -491,7 +494,9 @@ function settlementResponse(
   };
 }
 
-function usesBuiltInInitializer(body: CreateRunBody): boolean {
+function usesBuiltInInitializer(
+  body: Pick<CreateRunBody, "world_config" | "profiles">,
+): boolean {
   const builtInIds = new Set(BUILT_IN_PROFILES.map((profile) => profile.character_id));
   const sceneTemplateVersion = body.world_config.scene_template_version ?? body.world_config.content_version;
   return body.world_config.world_id === BUILT_IN_WORLD_CONFIG.world_id &&
@@ -1011,6 +1016,226 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
   return snapshot;
 }
 
+function usesHistoricalBuiltInOwnerInitializer(snapshot: SaveSnapshot): boolean {
+  if (snapshot.world_config.content_version !== "apt3.1") return false;
+  const profileIds = new Set(snapshot.profiles.map((profile) => profile.character_id));
+  const itemIds = new Set(snapshot.world_config.items.map((item) => item.item_id));
+  return snapshot.world_config.world_id === "wld_taipei_apartment" &&
+    snapshot.world_config.scene.scene_id === "scn_apartment" &&
+    profileIds.size === 3 &&
+    ["chr_xiaoqing", "chr_azhe", "chr_wenwen"].every((actorId) => profileIds.has(actorId)) &&
+    itemIds.size === 2 &&
+    ["itm_pudding", "itm_umbrella"].every((itemId) => itemIds.has(itemId));
+}
+
+function legacyItemOwners(snapshot: SaveSnapshot): ReadonlyMap<string, string | null> {
+  if (usesBuiltInInitializer({
+    world_config: snapshot.world_config,
+    profiles: snapshot.profiles,
+  }) || usesHistoricalBuiltInOwnerInitializer(snapshot)) {
+    const sample = createBuiltInSample(
+      snapshot.seed,
+      snapshot.versions.ruleset_version as RulesetVersion,
+    );
+    return new Map(Object.entries(sample.runtime.items)
+      .map(([itemId, item]) => [itemId, item.ownerId] as const));
+  }
+  // Every supported legacy generic initializer created the declared item table
+  // ownerless. Explicit null is proof from that pinned writer, not a holder guess.
+  return new Map(snapshot.world_config.items.map((item) => [item.item_id, null] as const));
+}
+
+function legacyFactTexts(snapshot: SaveSnapshot): {
+  readonly texts: Readonly<Record<string, string>>;
+  readonly issues: RestoreIssue[];
+} {
+  const texts: Record<string, string> = Object.fromEntries(snapshot.profiles.flatMap((profile) => [
+    ...profile.backstory_facts.map((fact) => [fact.fact_id, fact.text] as const),
+    ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
+  ]));
+  const issues: RestoreIssue[] = [];
+  for (const knowledge of snapshot.state.knowledge) {
+    if (texts[knowledge.fact_id] !== undefined) continue;
+    const source = knowledge.event_id === null
+      ? undefined
+      : snapshot.events.find((event) => event.event_id === knowledge.event_id);
+    const actorId = source?.actor_id ?? knowledge.character_id;
+    const itemId = knowledge.fact_id === "sec_ate_pudding"
+      ? "itm_pudding"
+      : knowledge.fact_id.startsWith("sec_consumed_")
+        ? knowledge.fact_id.slice("sec_consumed_".length)
+        : undefined;
+    const profile = snapshot.profiles.find((entry) => entry.character_id === actorId);
+    const item = itemId === undefined
+      ? undefined
+      : snapshot.world_config.items.find((entry) => entry.item_id === itemId);
+    if (source?.type === "knowledge_gained" &&
+        source.payload["fact_id"] === knowledge.fact_id &&
+        profile !== undefined && item !== undefined) {
+      texts[knowledge.fact_id] = profile.name + "在沒人看見時吃掉了" + item.name + "。";
+      continue;
+    }
+    issues.push({
+      code: "FACT_TEXT_EVIDENCE_MISSING",
+      actor_id: knowledge.character_id,
+      ...(knowledge.event_id === null ? {} : { event_id: knowledge.event_id }),
+      detail: "history does not preserve text for fact " + knowledge.fact_id,
+    });
+  }
+  return { texts, issues };
+}
+
+function legacyCompletionHadIntent(snapshot: SaveSnapshot, event: CommittedEvent): boolean | undefined {
+  if (event.type !== "action_completed" || event.actor_id === null ||
+      event.payload["action_type"] === "talk_to") return false;
+  if (event.payload["plan_completed"] === true) return true;
+  if (event.payload["plan_completed"] === false) return false;
+  const startedEventId = event.cause_event_ids[0];
+  if (startedEventId === undefined) return undefined;
+  const actor = snapshot.state.characters.find((entry) => entry.character_id === event.actor_id);
+  const intent = actor?.short_term_intent;
+  if (intent === null || intent === undefined) return false;
+  return intent.set_by_event_id === startedEventId ? true : undefined;
+}
+
+interface LegacyPendingCandidate {
+  readonly actorId: string;
+  readonly reason: PendingDecision["reason"];
+  readonly sourceEventId: string;
+  readonly sourceSeq: number;
+}
+
+function legacyPendingCandidates(snapshot: SaveSnapshot): LegacyPendingCandidate[] {
+  const result: LegacyPendingCandidate[] = [];
+  const add = (
+    actorId: string,
+    reason: PendingDecision["reason"],
+    event: CommittedEvent,
+  ): void => {
+    result.push({ actorId, reason, sourceEventId: event.event_id, sourceSeq: event.seq });
+  };
+  for (const [index, event] of snapshot.events.entries()) {
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) if (typeof actorId === "string") add(actorId, "addressed", event);
+      }
+    }
+    if (event.type === "action_interrupted" && event.actor_id !== null) {
+      const replaced = snapshot.events.slice(index + 1).some((later) =>
+        later.state_version === event.state_version &&
+        later.type === "action_started" &&
+        later.actor_id === event.actor_id &&
+        later.decision_id === event.decision_id);
+      if (!replaced) add(event.actor_id, "interrupted", event);
+    }
+    if (event.type === "action_completed" && event.actor_id !== null &&
+        legacyCompletionHadIntent(snapshot, event) === true) {
+      add(event.actor_id, "plan_complete", event);
+    }
+    for (const actorId of event.perceived_by) {
+      if (isPerceivedEventStarter(event, actorId)) add(actorId, "perceived_event", event);
+    }
+    if (event.type === "thread_opened" || event.type === "thread_progressed") {
+      const threadId = event.payload["thread_id"];
+      const thread = snapshot.state.threads.find((entry) => entry.thread_id === threadId);
+      for (const actorId of thread?.participant_ids ?? []) add(actorId, "thread_beat", event);
+    }
+  }
+  return result;
+}
+
+function legacyRestoreIssues(snapshot: SaveSnapshot): RestoreIssue[] {
+  const issues: RestoreIssue[] = [];
+  const addIssue = (issue: RestoreIssue): void => {
+    const key = issue.code + "\u0000" + (issue.actor_id ?? "") + "\u0000" +
+      (issue.event_id ?? "") + "\u0000" + (issue.item_id ?? "");
+    if (!issues.some((entry) =>
+      entry.code + "\u0000" + (entry.actor_id ?? "") + "\u0000" +
+        (entry.event_id ?? "") + "\u0000" + (entry.item_id ?? "") === key)) {
+      issues.push(issue);
+    }
+  };
+
+  for (const character of snapshot.state.characters) {
+    const current = character.current_action;
+    if (current === null) continue;
+    // Even a one-tile action omits occupied_tiles_at_commit, the true reroute
+    // attempt flag, reservation loss, and last-exclusive-position. The legacy
+    // writer's next digest demonstrates that filling these from the save-point
+    // shape is not an exact replay, so a bare file cannot resume this action.
+    addIssue({
+      code: "PATH_EVIDENCE_MISSING",
+      actor_id: character.character_id,
+      event_id: current.started_event_id,
+      detail: "bare history cannot prove the committed path arbitration fields",
+    });
+  }
+
+  const consumedAt = new Map<string, number>();
+  for (const event of snapshot.events) {
+    if ((event.type !== "action_started" && event.type !== "decision_fallback") ||
+        event.actor_id === null) continue;
+    for (const sourceEventId of event.cause_event_ids) {
+      consumedAt.set(event.actor_id + "\u0000" + sourceEventId, event.seq);
+    }
+  }
+  const candidatesByKey = new Map<string, LegacyPendingCandidate[]>();
+  for (const candidate of legacyPendingCandidates(snapshot)) {
+    const key = candidate.actorId + "\u0000" + candidate.reason;
+    candidatesByKey.set(key, [...(candidatesByKey.get(key) ?? []), candidate]);
+  }
+  for (const candidates of candidatesByKey.values()) {
+    candidates.sort((left, right) => left.sourceSeq - right.sourceSeq);
+    for (let index = 1; index < candidates.length; index += 1) {
+      const previous = candidates[index - 1];
+      const current = candidates[index];
+      if (previous === undefined || current === undefined) continue;
+      const consumedSeq = consumedAt.get(previous.actorId + "\u0000" + previous.sourceEventId);
+      if (consumedSeq === undefined || consumedSeq > current.sourceSeq) {
+        addIssue({
+          code: "PLAN_EVIDENCE_MISSING",
+          actor_id: current.actorId,
+          event_id: current.sourceEventId,
+          detail: "bare history cannot distinguish an open lease from coalesced pending work",
+        });
+      }
+    }
+  }
+
+  for (const event of snapshot.events) {
+    if (event.type !== "action_completed" || event.actor_id === null ||
+        event.payload["action_type"] === "talk_to" ||
+        event.payload["plan_completed"] !== undefined ||
+        legacyCompletionHadIntent(snapshot, event) !== undefined) continue;
+    const consumed = snapshot.events.some((later) => later.seq > event.seq &&
+      (later.type === "action_started" || later.type === "decision_fallback") &&
+      later.actor_id === event.actor_id &&
+      later.cause_event_ids.some((causeEventId) => causeEventId === event.event_id));
+    if (!consumed) {
+      addIssue({
+        code: "PLAN_EVIDENCE_MISSING",
+        actor_id: event.actor_id,
+        event_id: event.event_id,
+        detail: "bare history does not preserve whether this completion had an intent",
+      });
+    }
+  }
+
+  for (const issue of legacyFactTexts(snapshot).issues) addIssue(issue);
+  return issues;
+}
+
+function refuseLossyRestore(issues: readonly RestoreIssue[]): void {
+  const first = issues[0];
+  if (first === undefined) return;
+  throw new AppError("SCHEMA_INVALID", {
+    details: { restore_issues: [first, ...issues.slice(1)] },
+    retryable: false,
+    hint: "stop",
+  });
+}
+
 interface HistoricalTileClaim {
   readonly tile: Position | null;
   readonly startedTick: number;
@@ -1077,6 +1302,7 @@ function historicalTileClaims(snapshot: SaveSnapshot): ReadonlyMap<string, Histo
 function restoredInFlight(
   snapshot: SaveSnapshot,
   savedRuntime: EngineState["runtime"] | undefined,
+  itemOwners: ReadonlyMap<string, string | null>,
 ): Readonly<Record<string, InFlightAction>> {
   const inFlight: Record<string, InFlightAction> = {};
   const tileClaims = historicalTileClaims(snapshot);
@@ -1150,9 +1376,6 @@ function restoredInFlight(
       .map((entry) => entry.position.x + "," + entry.position.y));
     const lastExclusivePosition = [...path.slice(0, pathIndex + 1)].reverse()
       .find((position) => !otherPositions.has(position.x + "," + position.y)) ?? character.position;
-    const itemHolder = current.item_id === undefined
-      ? undefined
-      : snapshot.state.items.find((item) => item.item_id === current.item_id)?.holder;
     const claim = tileClaims.get(character.character_id);
     inFlight[character.character_id] = {
       output,
@@ -1162,7 +1385,9 @@ function restoredInFlight(
       destination,
       targetLocationId: targetObject?.location_id ?? targetLocation?.location_id ?? character.location_id,
       reservedObjectIds,
-      itemOwnerAtStart: itemHolder?.kind === "character" ? itemHolder.id : null,
+      itemOwnerAtStart: current.item_id === undefined
+        ? null
+        : itemOwners.get(current.item_id) ?? null,
       pathIndex,
       originalDestination: { ...originalDestination },
       reservedTile: claim?.startedEventId === current.started_event_id
@@ -1247,14 +1472,9 @@ function rebuiltPendingFromEvents(
   snapshot: SaveSnapshot,
   state: EngineState,
   planReplay: PlanCompleteChainReplay,
-  knownOpenLeaseSources: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): PendingDecision[] {
   let queue: PendingDecision[] = [];
   const inferredLeasedSources = new Set<string>();
-  const coalescedCandidates: Array<{
-    readonly blockedBySource: string;
-    readonly pending: PendingDecision;
-  }> = [];
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
   const eventsById = new Map(events.map((event) => [event.event_id, event]));
@@ -1309,14 +1529,6 @@ function rebuiltPendingFromEvents(
         retainedLeasedSources: inferredLeasedSources,
       },
     ).pendingDecisions;
-    if (queuedSource !== null &&
-        queuedSource !== undefined &&
-        !queue.some((candidate) =>
-          candidate.actor_id === pending.actor_id &&
-          candidate.reason === pending.reason &&
-          candidate.source_event_id === pending.source_event_id)) {
-      coalescedCandidates.push({ blockedBySource: queuedSource, pending });
-    }
   };
   const consume = (event: CommittedEvent): void => {
     if (event.actor_id === null || event.decision_id === null) return;
@@ -1382,7 +1594,9 @@ function rebuiltPendingFromEvents(
       busy.delete(event.actor_id);
       const spokeToSomeone = event.payload["action_type"] === "talk_to" &&
         event.perceived_by.some((actorId) => actorId !== event.actor_id);
-      if (event.payload["plan_completed"] === true &&
+      if ((event.payload["plan_completed"] === true ||
+            (event.payload["plan_completed"] === undefined &&
+              legacyCompletionHadIntent(snapshot, event) === true)) &&
           !spokeToSomeone &&
           planReplay.continuationAllowedEventIds.has(event.event_id)) {
         add({
@@ -1448,23 +1662,6 @@ function rebuiltPendingFromEvents(
       }
     }
   });
-  for (const candidate of coalescedCandidates) {
-    if (!knownOpenLeaseSources.get(candidate.pending.actor_id)?.has(candidate.blockedBySource)) continue;
-    const blocker = queue.find((pending) =>
-      pending.actor_id === candidate.pending.actor_id &&
-      pending.source_event_id === candidate.blockedBySource);
-    if (blocker === undefined) continue;
-    inferredLeasedSources.add(candidate.blockedBySource);
-    const actorBusy = busy.get(candidate.pending.actor_id);
-    queue = enqueuePendingDecision(
-      { ...state, pendingDecisions: queue },
-      candidate.pending,
-      {
-        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
-        retainedLeasedSources: inferredLeasedSources,
-      },
-    ).pendingDecisions;
-  }
   return normalizedDramaticPending(state, queue, inferredLeasedSources);
 }
 
@@ -1487,7 +1684,6 @@ function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
   savedState?: EngineState,
-  knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
   runVersions?: KnownRunVersions,
   sourceWorldConfig?: WorldConfig,
 ): EngineState {
@@ -1498,8 +1694,9 @@ function stateFromSnapshot(
     ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
   ]));
   const knownFactIds = new Set(snapshot.state.knowledge.map((entry) => entry.fact_id));
+  const legacyFacts = legacyFactTexts(snapshot).texts;
   const factTexts = {
-    ...profileFactTexts,
+    ...(privateState === undefined ? legacyFacts : profileFactTexts),
     ...Object.fromEntries(Object.entries(privateState?.runtime.factTexts ?? {}).filter(([factId]) =>
       knownFactIds.has(factId))),
   };
@@ -1518,15 +1715,15 @@ function stateFromSnapshot(
       ? []
       : [[profile.character_id, Math.max(...modelTicks)]];
   }));
+  const legacyOwners = legacyItemOwners(snapshot);
   const items = Object.fromEntries(snapshot.world_config.items.map((definition) => {
     const privateItem = privateState?.runtime.items[definition.item_id];
-    const holder = snapshot.state.items.find((item) => item.item_id === definition.item_id)?.holder;
     return [
       definition.item_id,
       {
         definition,
         ownerId: privateItem === undefined
-          ? (holder?.kind === "character" ? holder.id : null)
+          ? legacyOwners.get(definition.item_id) ?? null
           : privateItem.ownerId,
       },
     ];
@@ -1550,7 +1747,7 @@ function stateFromSnapshot(
     eventChainHead: eventChainHead(events),
     runtime: {
       decisions: {},
-      inFlight: rules.restoreInFlight(snapshot, privateState?.runtime),
+      inFlight: rules.restoreInFlight(snapshot, privateState?.runtime, legacyOwners),
       items,
       factTexts,
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
@@ -1570,7 +1767,7 @@ function stateFromSnapshot(
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored, planReplay, knownOpenLeaseSources), ...replyWaits.due]
+    ? [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
@@ -2253,7 +2450,22 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       ensureSupportedRunVersions(versions);
       const initialStarts = database.getSaveInitialStarts(request.params.saveId, ownerId);
       const savedState = database.getSaveState(request.params.saveId, ownerId);
-      const restored = stateFromSnapshot(snapshot, run.runId, savedState, undefined, versions);
+      const storedEvidence = database.getSaveResumeEvidence(request.params.saveId, ownerId);
+      let restored: EngineState;
+      try {
+        const evidence = storedEvidence ??
+          (savedStateMatchesSnapshot(savedState, snapshot)
+            ? resumeEvidenceFromState(savedState)
+            : undefined);
+        restored = evidence === undefined
+          ? stateFromSnapshot(snapshot, run.runId, savedState, versions)
+          : stateFromSnapshotAndResumeEvidence(snapshot, evidence, {
+              rulesetVersion: versions.ruleset_version as RulesetVersion,
+              worldConfig: run.state.worldConfig,
+            });
+      } catch {
+        throw new AppError("INTERNAL");
+      }
       database.loadSave(run.runId, restored, snapshot, versions, initialStarts);
       return {
         schema_version: "cog.v1",
@@ -2273,32 +2485,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     ensureSupportedRunVersions(snapshotVersions);
     rejectUnsupportedRestoreEvidence(snapshot);
     if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
+    refuseLossyRestore(legacyRestoreIssues(snapshot));
     const ownerId = playerId(request);
-    const localSnapshot = database.getSave(snapshot.save_id, ownerId);
-    const exactLocalExport = localSnapshot !== undefined &&
-      canonicalJson(localSnapshot as unknown as CanonicalJsonValue) ===
-        canonicalJson(snapshot as unknown as CanonicalJsonValue);
-    const localState = exactLocalExport
-      ? database.getSaveState(snapshot.save_id, ownerId)
-      : undefined;
-    const versions = exactLocalExport
-      ? database.getSaveVersions(snapshot.save_id, ownerId) ?? snapshotVersions
-      : snapshotVersions;
-    if (exactLocalExport) assertStoredVersionsMatchSnapshot(snapshot, versions);
+    const versions = snapshotVersions;
     ensureSupportedRunVersions(versions);
-    const initialStarts = exactLocalExport
-      ? database.getSaveInitialStarts(snapshot.save_id, ownerId) ?? snapshot.initial_starts
-      : snapshot.initial_starts;
-    const knownOpenLeaseSources = new Map<string, Set<string>>();
-    if (savedStateMatchesSnapshot(localState, snapshot)) {
-      for (const decision of Object.values(localState.runtime.decisions)) {
-        const sourceEventId = decision.trigger.source_event_id;
-        if (sourceEventId === null) continue;
-        const sources = knownOpenLeaseSources.get(decision.actorId) ?? new Set<string>();
-        sources.add(sourceEventId);
-        knownOpenLeaseSources.set(decision.actorId, sources);
-      }
-    }
+    const initialStarts = snapshot.initial_starts;
     const runId = id("run");
     const saveId = id("sav");
     const createdAt = clock.now().toISOString();
@@ -2306,9 +2497,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       snapshot,
       runId,
       undefined,
-      knownOpenLeaseSources,
       versions,
-      exactLocalExport ? localState?.worldConfig : undefined,
+      undefined,
     );
     const importedSnapshot: SaveSnapshot = {
       ...snapshot,

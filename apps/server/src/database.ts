@@ -4,6 +4,7 @@ import type {
   CommitResult,
   DecisionContext,
   Memory,
+  ResumeEvidence,
   ResolvedStart,
   SaveSnapshot,
   UsageReport,
@@ -11,6 +12,7 @@ import type {
 import {
   EMPTY_EVENT_CHAIN_HASH,
   nextEventChainHash,
+  resumeEvidenceFromState,
   type CanonicalJsonValue,
   type EngineState,
 } from "@cog/engine";
@@ -65,6 +67,7 @@ interface SaveRow {
   player_id: string;
   snapshot_json: string;
   engine_state_json: string | null;
+  resume_evidence_json: string | null;
   versions_json: string | null;
   initial_starts_json: string | null;
 }
@@ -620,6 +623,7 @@ export class GameDatabase {
         run_id TEXT NOT NULL,
         snapshot_json TEXT NOT NULL,
         engine_state_json TEXT,
+        resume_evidence_json TEXT,
         versions_json TEXT,
         initial_starts_json TEXT,
         created_at TEXT NOT NULL
@@ -683,6 +687,7 @@ export class GameDatabase {
     this.ensureColumn("decisions", "timeline_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("decisions", "source_event_json", "TEXT");
     this.ensureColumn("saves", "engine_state_json", "TEXT");
+    this.ensureColumn("saves", "resume_evidence_json", "TEXT");
     this.ensureColumn("saves", "versions_json", "TEXT");
     this.ensureColumn("saves", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "timeline_id", "TEXT NOT NULL DEFAULT ''");
@@ -1506,14 +1511,15 @@ export class GameDatabase {
     this.raw.prepare(`
       INSERT INTO saves(
         save_id, player_id, run_id, snapshot_json, engine_state_json,
-        versions_json, initial_starts_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        resume_evidence_json, versions_json, initial_starts_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       snapshot.save_id,
       playerId,
       snapshot.run_id,
       JSON.stringify(snapshot),
       JSON.stringify(state),
+      JSON.stringify(resumeEvidenceFromState(state)),
       JSON.stringify(versions),
       initialStarts === undefined ? null : JSON.stringify(initialStarts),
       snapshot.created_at,
@@ -1522,7 +1528,7 @@ export class GameDatabase {
 
   getSave(saveId: string, playerId: string): SaveSnapshot | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
+      SELECT player_id, snapshot_json, engine_state_json, resume_evidence_json, versions_json, initial_starts_json
       FROM saves WHERE save_id = ? AND player_id = ?
     `)
       .get(saveId, playerId) as SaveRow | undefined;
@@ -1531,7 +1537,7 @@ export class GameDatabase {
 
   getSaveState(saveId: string, playerId: string): EngineState | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
+      SELECT player_id, snapshot_json, engine_state_json, resume_evidence_json, versions_json, initial_starts_json
       FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     return row?.engine_state_json === null || row?.engine_state_json === undefined
@@ -1539,9 +1545,19 @@ export class GameDatabase {
       : JSON.parse(row.engine_state_json) as EngineState;
   }
 
+  getSaveResumeEvidence(saveId: string, playerId: string): ResumeEvidence | undefined {
+    const row = this.raw.prepare(`
+      SELECT player_id, snapshot_json, engine_state_json, resume_evidence_json, versions_json, initial_starts_json
+      FROM saves WHERE save_id = ? AND player_id = ?
+    `).get(saveId, playerId) as SaveRow | undefined;
+    return row?.resume_evidence_json === null || row?.resume_evidence_json === undefined
+      ? undefined
+      : JSON.parse(row.resume_evidence_json) as ResumeEvidence;
+  }
+
   getSaveVersions(saveId: string, playerId: string): RunVersions | undefined {
     const row = this.raw.prepare(`
-      SELECT snapshot_json, engine_state_json, versions_json, initial_starts_json, player_id
+      SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, initial_starts_json, player_id
       FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     if (row === undefined) return undefined;
@@ -1562,7 +1578,7 @@ export class GameDatabase {
 
   getSaveInitialStarts(saveId: string, playerId: string): readonly ResolvedStart[] | undefined {
     const row = this.raw.prepare(`
-      SELECT player_id, snapshot_json, engine_state_json, versions_json, initial_starts_json
+      SELECT player_id, snapshot_json, engine_state_json, resume_evidence_json, versions_json, initial_starts_json
       FROM saves WHERE save_id = ? AND player_id = ?
     `).get(saveId, playerId) as SaveRow | undefined;
     if (row === undefined) return undefined;
