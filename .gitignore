@@ -14,3 +14,4 @@ playwright-report/
 
 # Raw Codex run logs (contain local paths and session ids)
 docs/plan/_runs/**/*.log
+!apps/server/test/fixtures/*.sqlite
