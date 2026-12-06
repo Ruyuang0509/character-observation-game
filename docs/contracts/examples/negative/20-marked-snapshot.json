@@ -1,0 +1,409 @@
+{
+  "snapshot": {
+    "schema_version": "cog.v1",
+    "save_id": "sav_01jf3m2x8y9z20",
+    "run_id": "run_01jf3m0a1b2c20",
+    "created_at": "2026-12-06T12:00:00Z",
+    "label": "Resumed legacy example",
+    "versions": {
+      "engine_version": "0.2.0",
+      "ruleset_version": "rs_m6.1",
+      "content_version": "story.2",
+      "prompt_template_version": "pt_char_action.1",
+      "log_template_version": "lt_zh_tw.1",
+      "contract_revision": "1.1"
+    },
+    "seed": "5f2c9a7e13b40d68",
+    "world_config": {
+      "schema_version": "cog.v1",
+      "world_id": "wld_resume_lab",
+      "content_version": "story.2",
+      "title": "Resume Lab",
+      "setting_summary": "A minimal world for the resumed legacy contract.",
+      "world_rules": [],
+      "scene": {
+        "scene_id": "scn_resume_lab",
+        "grid": {
+          "width": 4,
+          "height": 4,
+          "blocked_tiles": []
+        },
+        "locations": [
+          {
+            "location_id": "loc_room",
+            "name": "Room",
+            "bounds": {
+              "x": 0,
+              "y": 0,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": []
+          }
+        ],
+        "objects": []
+      },
+      "items": [],
+      "time": {
+        "start_tick": 10,
+        "ticks_per_tile": 1
+      },
+      "opening_situation": "Alice is in the room.",
+      "initial_relationships": [],
+      "event_deck": []
+    },
+    "profiles": [
+      {
+        "schema_version": "cog.v1",
+        "character_id": "chr_alice",
+        "profile_version": 1,
+        "name": "Alice",
+        "summary": "Contract example character.",
+        "traits": [],
+        "speech_style": "Brief",
+        "backstory_facts": [],
+        "long_term_goals": [],
+        "hard_limits": [],
+        "secrets": [],
+        "likes": [],
+        "dislikes": [],
+        "sprite_key": "alice",
+        "locked": true
+      }
+    ],
+    "state": {
+      "schema_version": "cog.v1",
+      "run_id": "run_01jf3m0a1b2c20",
+      "state_version": 2,
+      "sim_tick": 12,
+      "last_event_seq": 2,
+      "rng_state": "0123456789abcdef0123456789abcdef",
+      "characters": [
+        {
+          "character_id": "chr_alice",
+          "entity_version": 1,
+          "status": "active",
+          "location_id": "loc_room",
+          "position": {
+            "x": 1,
+            "y": 1
+          },
+          "current_action": null,
+          "needs": {
+            "hunger": 20,
+            "energy": 20,
+            "social": 20,
+            "fun": 20
+          },
+          "mood": {
+            "valence": 0,
+            "arousal": 20,
+            "label": "calm"
+          },
+          "inventory": [],
+          "short_term_intent": null,
+          "conversation_id": null
+        }
+      ],
+      "relationships": [],
+      "objects": [],
+      "items": [],
+      "conversations": [],
+      "threads": [],
+      "knowledge": [],
+      "environment": {
+        "weather": "clear",
+        "flags": {},
+        "next_director_tick": 100
+      },
+      "state_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "memories": [],
+    "events": [
+      {
+        "event_id": "evt_000001",
+        "run_id": "run_01jf3m0a1b2c20",
+        "seq": 1,
+        "state_version": 1,
+        "tick": 11,
+        "type": "environment_event",
+        "actor_id": null,
+        "payload": {
+          "kind": "legacy_bell",
+          "legacy_note": "Opaque pre-1.1 payload"
+        },
+        "source": "director",
+        "decision_id": null,
+        "proposal_id": null,
+        "cause_event_ids": [],
+        "perceived_by": [
+          "chr_alice"
+        ],
+        "log_text": "A bell rings."
+      },
+      {
+        "event_id": "evt_000002",
+        "run_id": "run_01jf3m0a1b2c20",
+        "seq": 2,
+        "state_version": 2,
+        "tick": 12,
+        "type": "decision_fallback",
+        "actor_id": "chr_alice",
+        "payload": {
+          "reason": "routine_protected",
+          "trigger_reason": "perceived_event",
+          "trigger_not_before_tick": 11
+        },
+        "source": "fallback",
+        "decision_id": "dec_01jf3kb2a9c820",
+        "proposal_id": null,
+        "cause_event_ids": [
+          "evt_000001"
+        ],
+        "perceived_by": [
+          "chr_alice"
+        ],
+        "log_text": "Alice pauses after hearing the bell."
+      }
+    ],
+    "event_chain_head": "sha256:e0ff9680a83dd617ee665a8b481cde459d75d3be2cbe1d68261738dad07dfc39"
+  },
+  "prefix_snapshot": {
+    "schema_version": "cog.v1",
+    "save_id": "sav_01jf3m2x8y9z2p",
+    "run_id": "run_01jf3m0a1b2c20",
+    "created_at": "2026-12-06T11:00:00Z",
+    "label": "Legacy prefix",
+    "versions": {
+      "engine_version": "0.2.0",
+      "ruleset_version": "rs_m6.1",
+      "content_version": "story.2",
+      "prompt_template_version": "pt_char_action.1",
+      "log_template_version": "lt_zh_tw.1"
+    },
+    "seed": "5f2c9a7e13b40d68",
+    "world_config": {
+      "schema_version": "cog.v1",
+      "world_id": "wld_resume_lab",
+      "content_version": "story.2",
+      "title": "Resume Lab",
+      "setting_summary": "A minimal world for the resumed legacy contract.",
+      "world_rules": [],
+      "scene": {
+        "scene_id": "scn_resume_lab",
+        "grid": {
+          "width": 4,
+          "height": 4,
+          "blocked_tiles": []
+        },
+        "locations": [
+          {
+            "location_id": "loc_room",
+            "name": "Room",
+            "bounds": {
+              "x": 0,
+              "y": 0,
+              "w": 4,
+              "h": 4
+            },
+            "connects_to": []
+          }
+        ],
+        "objects": []
+      },
+      "items": [],
+      "time": {
+        "start_tick": 10,
+        "ticks_per_tile": 1
+      },
+      "opening_situation": "Alice is in the room.",
+      "initial_relationships": [],
+      "event_deck": []
+    },
+    "profiles": [
+      {
+        "schema_version": "cog.v1",
+        "character_id": "chr_alice",
+        "profile_version": 1,
+        "name": "Alice",
+        "summary": "Contract example character.",
+        "traits": [],
+        "speech_style": "Brief",
+        "backstory_facts": [],
+        "long_term_goals": [],
+        "hard_limits": [],
+        "secrets": [],
+        "likes": [],
+        "dislikes": [],
+        "sprite_key": "alice",
+        "locked": true
+      }
+    ],
+    "state": {
+      "schema_version": "cog.v1",
+      "run_id": "run_01jf3m0a1b2c20",
+      "state_version": 1,
+      "sim_tick": 11,
+      "last_event_seq": 1,
+      "rng_state": "0123456789abcdef0123456789abcdef",
+      "characters": [
+        {
+          "character_id": "chr_alice",
+          "entity_version": 1,
+          "status": "active",
+          "location_id": "loc_room",
+          "position": {
+            "x": 1,
+            "y": 1
+          },
+          "current_action": null,
+          "needs": {
+            "hunger": 20,
+            "energy": 20,
+            "social": 20,
+            "fun": 20
+          },
+          "mood": {
+            "valence": 0,
+            "arousal": 20,
+            "label": "calm"
+          },
+          "inventory": [],
+          "short_term_intent": null,
+          "conversation_id": null
+        }
+      ],
+      "relationships": [],
+      "objects": [],
+      "items": [],
+      "conversations": [],
+      "threads": [],
+      "knowledge": [],
+      "environment": {
+        "weather": "clear",
+        "flags": {},
+        "next_director_tick": 100
+      },
+      "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "memories": [],
+    "events": [],
+    "event_chain_head": "sha256:651430b925757406e6122ef1b0ac1830af20b5a6bcabec889fcf86e4c0e4fe91"
+  },
+  "resume_start": {
+    "contract_revision": "1.1",
+    "prefix_through_seq": 1,
+    "prefix_state_version": 1,
+    "prefix_sim_tick": 11,
+    "prefix_state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "prefix_event_chain_head": "sha256:651430b925757406e6122ef1b0ac1830af20b5a6bcabec889fcf86e4c0e4fe91",
+    "prefix_ruleset_version": "rs_m6.1",
+    "unverified_state_versions": {
+      "from": 1,
+      "to": 1
+    }
+  },
+  "replay_segments": [
+    {
+      "origin_run_id": "run_01jf3m0a1b2c20",
+      "initial_state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "decision_records": [
+        {
+          "decision_id": "dec_01jf3kb2a9c820",
+          "actor_id": "chr_alice",
+          "reason": "perceived_event",
+          "source_event_id": "evt_000001",
+          "issued_tick": 11,
+          "order": 1,
+          "outcome": "fallback",
+          "abandon_reason": "timeout",
+          "attempts_used": 1,
+          "dispatch_kind": "paid",
+          "dispatch_ids": [
+            "req_paid_0020"
+          ],
+          "result": {
+            "schema_version": "cog.v1",
+            "status": "committed",
+            "replayed": false,
+            "run_id": "run_01jf3m0a1b2c20",
+            "decision_id": "dec_01jf3kb2a9c820",
+            "proposal_id": null,
+            "state_version": 2,
+            "sim_tick": 12,
+            "events": [
+              {
+                "event_id": "evt_000002",
+                "run_id": "run_01jf3m0a1b2c20",
+                "seq": 2,
+                "state_version": 2,
+                "tick": 12,
+                "type": "decision_fallback",
+                "actor_id": "chr_alice",
+                "payload": {
+                  "reason": "routine_protected",
+                  "trigger_reason": "perceived_event",
+                  "trigger_not_before_tick": 11
+                },
+                "source": "fallback",
+                "decision_id": "dec_01jf3kb2a9c820",
+                "proposal_id": null,
+                "cause_event_ids": [
+                  "evt_000001"
+                ],
+                "perceived_by": [
+                  "chr_alice"
+                ],
+                "log_text": "Alice pauses after hearing the bell."
+              }
+            ],
+            "changed": {
+              "characters": [],
+              "relationships": [],
+              "objects": [],
+              "items": [],
+              "threads": []
+            },
+            "memories_written": [],
+            "pending_decisions": [],
+            "state_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          }
+        }
+      ],
+      "origin_event_chain_head": "sha256:e0ff9680a83dd617ee665a8b481cde459d75d3be2cbe1d68261738dad07dfc39",
+      "order_high_water": 1,
+      "steps": [
+        {
+          "op": "issue",
+          "decision_id": "dec_01jf3kb2a9c820",
+          "trigger": {
+            "actor_id": "chr_alice",
+            "reason": "perceived_event",
+            "source_event_id": "evt_000001",
+            "not_before_tick": 11
+          },
+          "issue_profile": "dramatic",
+          "semantic_attempt_limit": 1,
+          "order": 1,
+          "lease_expires_at": "2026-12-06T11:01:00Z",
+          "max_model_calls": 1
+        },
+        {
+          "op": "fallback",
+          "decision_id": "dec_01jf3kb2a9c820",
+          "proposal_id": "prp_01jf3kb5x1y220"
+        }
+      ],
+      "checks": [
+        {
+          "state_version": 1,
+          "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "state_version": 2,
+          "state_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      ]
+    }
+  ]
+}

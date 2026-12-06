@@ -224,7 +224,7 @@ mut = copy.deepcopy(commit); mut["events"][1]["payload"]["text"] = ""
 check(bool(errors("CommitResult", mut)), "control: utterance payload accepted empty text")
 
 # ---------------------------------------------------------------- 1.1 manifest and reader compatibility
-check(len(bundle["$defs"]) == 121, f"expected 121 named definitions, got {len(bundle['$defs'])}")
+check(len(bundle["$defs"]) == 125, f"expected 125 named definitions, got {len(bundle['$defs'])}")
 check(len(original_bundle["$defs"]) == 66, f"original fixture definition count changed: {len(original_bundle['$defs'])}")
 check(manifest.get("manifest_version") == "cog-contract-examples.v1", "manifest version mismatch")
 rows = manifest.get("rows", [])
@@ -249,6 +249,15 @@ check(declared_materialized == materialized_paths,
 check(len(pending_rows) == 1 and pending_rows[0].get("pending") == "legacy-writer-delivery",
       "example 10 must be the single legacy-writer-delivery pending row")
 check(not (EX / "10-legacy-plan.json").exists(), "example 10 was fabricated before legacy writer delivery")
+resumed_manifest_row = next((row for row in rows if row.get("path") == "20-resumed-legacy.json"), None)
+check(
+    resumed_manifest_row is not None
+    and resumed_manifest_row.get("engine_only_rules") == [
+        {"rule": "restore_without_restore_issues", "semantic": "engine"},
+        {"rule": "rehash_after_restore", "semantic": "engine"},
+    ],
+    "example 20 must delegate restore and post-restore re-hash checks to the engine",
+)
 
 examples_by_path: dict[str, object] = {}
 for row in rows:
@@ -559,6 +568,145 @@ def committed_transition_count(replay: dict) -> int:
     return total
 
 
+def replay_segment_findings(traces: list[tuple[dict, str]], snapshot: dict) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    previous_final_hash = None
+    previous_final_version = None
+    for index, (replay, pointer) in enumerate(traces):
+        checks = replay["checks"]
+        if not checks:
+            findings.append(("REPLAY_CHECKS_EMPTY", f"{pointer}/checks"))
+        else:
+            if checks[0]["state_hash"] != replay["initial_state_hash"]:
+                findings.append(("REPLAY_INITIAL_HASH_MISMATCH", f"{pointer}/initial_state_hash"))
+        versions_seen = [entry["state_version"] for entry in checks]
+        if versions_seen and versions_seen != list(range(versions_seen[0], versions_seen[-1] + 1)):
+            findings.append(("REPLAY_CHECK_INDEX_MISMATCH", f"{pointer}/checks"))
+        if checks:
+            expected_transitions = committed_transition_count(replay)
+            actual_transitions = checks[-1]["state_version"] - checks[0]["state_version"]
+            if len(checks) != actual_transitions + 1 or actual_transitions != expected_transitions:
+                findings.append(("REPLAY_CHECK_COVERAGE_MISMATCH", f"{pointer}/checks"))
+            if previous_final_hash is not None and replay["initial_state_hash"] != previous_final_hash:
+                findings.append(("REPLAY_SEGMENT_BOUNDARY_MISMATCH", f"{pointer}/initial_state_hash"))
+            if previous_final_version is not None and checks[0]["state_version"] != previous_final_version:
+                findings.append(("REPLAY_SEGMENT_VERSION_MISMATCH", f"{pointer}/checks/0/state_version"))
+            previous_final_hash = checks[-1]["state_hash"]
+            previous_final_version = checks[-1]["state_version"]
+        if index == len(traces) - 1 and replay["origin_run_id"] != snapshot["run_id"]:
+            findings.append(("REPLAY_ORIGIN_RUN_MISMATCH", f"{pointer}/origin_run_id"))
+        issue_orders = [step["order"] for step in replay["steps"] if step.get("op") == "issue"]
+        if issue_orders and replay["order_high_water"] < max(issue_orders):
+            findings.append(("ORDER_HIGH_WATER_MISMATCH", f"{pointer}/order_high_water"))
+
+    final_replay, final_pointer = traces[-1]
+    final_checks = final_replay["checks"]
+    if final_checks:
+        if final_checks[-1]["state_version"] != snapshot["state"]["state_version"]:
+            findings.append(("REPLAY_FINAL_VERSION_MISMATCH", f"{final_pointer}/checks/{len(final_checks) - 1}/state_version"))
+        if final_checks[-1]["state_hash"] != snapshot["state"]["state_hash"]:
+            findings.append(("REPLAY_FINAL_HASH_MISMATCH", f"{final_pointer}/checks/{len(final_checks) - 1}/state_hash"))
+        if (
+            snapshot["state"]["state_version"] > final_checks[0]["state_version"]
+            and committed_transition_count(final_replay) == 0
+        ):
+            findings.append(("REPLAY_COMMITTED_STEP_MISSING", f"{final_pointer}/steps"))
+    if final_replay["origin_event_chain_head"] != snapshot["event_chain_head"]:
+        findings.append(("REPLAY_CHAIN_MISMATCH", f"{final_pointer}/origin_event_chain_head"))
+    return findings
+
+
+def decision_record_findings(
+    snapshot: dict,
+    records: list[dict],
+    records_pointer: str,
+    replay: dict | None = None,
+    replay_pointer: str | None = None,
+) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    event_by_id = {event["event_id"]: event for event in snapshot["events"]}
+    event_by_seq = {event["seq"]: event for event in snapshot["events"]}
+    orders = [record["order"] for record in records]
+    if orders != sorted(orders) or len(orders) != len(set(orders)):
+        findings.append(("DECISION_ORDER_MISMATCH", records_pointer))
+    for index, record in enumerate(records):
+        pointer = f"{records_pointer}/{index}"
+        result = record["result"]
+        source = event_by_id.get(record["source_event_id"])
+        if source is None or source["seq"] >= min(event["seq"] for event in result["events"]):
+            findings.append(("DECISION_CAUSE_MISSING", f"{pointer}/source_event_id"))
+        if result["run_id"] != snapshot["run_id"] or result["decision_id"] != record["decision_id"]:
+            findings.append(("DECISION_RESULT_ID_MISMATCH", f"{pointer}/result"))
+        if record["outcome"] == "fallback" and result["proposal_id"] is not None:
+            findings.append(("FALLBACK_PROPOSAL_MISMATCH", f"{pointer}/result/proposal_id"))
+        if record["outcome"] == "model" and result["proposal_id"] is None:
+            findings.append(("MODEL_PROPOSAL_MISSING", f"{pointer}/result/proposal_id"))
+        for embedded in result["events"]:
+            if event_by_seq.get(embedded["seq"]) != embedded:
+                findings.append(("EMBEDDED_EVENT_MISMATCH", f"{pointer}/result/events"))
+
+    if replay is None or replay_pointer is None:
+        return findings
+
+    records_by_decision: dict[str, list[tuple[int, dict]]] = {}
+    for index, record in enumerate(records):
+        records_by_decision.setdefault(record["decision_id"], []).append((index, record))
+    committed: list[tuple[int, dict, str, str]] = []
+    issues_by_decision: dict[str, list[dict]] = {}
+    for index, step in enumerate(replay["steps"]):
+        if step["op"] == "issue":
+            issues_by_decision.setdefault(step["decision_id"], []).append(step)
+        elif step["op"] == "model":
+            committed.append((index, step, step["proposal"]["decision_id"], "model"))
+        elif step["op"] == "fallback":
+            committed.append((index, step, step["decision_id"], "fallback"))
+
+    paired_record_indexes: set[int] = set()
+    checks_by_version = {check["state_version"]: check["state_hash"] for check in replay["checks"]}
+    for step_index, step, decision_id, outcome in committed:
+        step_pointer = f"{replay_pointer}/steps/{step_index}"
+        matches = records_by_decision.get(decision_id, [])
+        if not matches:
+            findings.append(("DECISION_RECORD_MISSING", records_pointer))
+            continue
+        if len(matches) != 1:
+            findings.append(("DECISION_RECORD_DUPLICATE", records_pointer))
+            continue
+        record_index, record = matches[0]
+        paired_record_indexes.add(record_index)
+        record_pointer = f"{records_pointer}/{record_index}"
+        if record["outcome"] != outcome:
+            findings.append(("DECISION_OUTCOME_MISMATCH", f"{record_pointer}/outcome"))
+        issue_steps = issues_by_decision.get(decision_id, [])
+        if len(issue_steps) != 1:
+            findings.append(("DECISION_ISSUE_MISMATCH", step_pointer))
+        else:
+            issue = issue_steps[0]
+            trigger = issue["trigger"]
+            if (
+                record["actor_id"] != trigger["actor_id"]
+                or record["reason"] != trigger["reason"]
+                or record["source_event_id"] != trigger["source_event_id"]
+                or record["order"] != issue["order"]
+            ):
+                findings.append(("DECISION_ISSUE_MISMATCH", record_pointer))
+        result = record["result"]
+        if checks_by_version.get(result["state_version"]) != result["state_hash"]:
+            findings.append(("DECISION_RESULT_STATE_MISMATCH", f"{record_pointer}/result/state_hash"))
+        if outcome == "model":
+            proposal = step["proposal"]
+            if (
+                proposal["run_id"] != replay["origin_run_id"]
+                or result["proposal_id"] != proposal["proposal_id"]
+            ):
+                findings.append(("DECISION_MODEL_PROPOSAL_MISMATCH", step_pointer))
+
+    for index, _record in enumerate(records):
+        if index not in paired_record_indexes:
+            findings.append(("DECISION_RECORD_EXTRA", f"{records_pointer}/{index}"))
+    return findings
+
+
 def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | None = None) -> list[str]:
     issues: list[str] = []
     versions = snapshot["versions"]
@@ -628,48 +776,14 @@ def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | Non
     if chain_head(snapshot["events"]) != snapshot["event_chain_head"]:
         issues.append("EVENT_CHAIN_MISMATCH")
 
-    traces = [snapshot["replay_trace"], *snapshot.get("replay_segments", [])]
-    previous_final_hash = None
-    previous_final_version = None
-    for index, replay in enumerate(traces):
-        checks = replay["checks"]
-        if not checks:
-            issues.append("REPLAY_CHECKS_EMPTY")
-        else:
-            if checks[0]["state_hash"] != replay["initial_state_hash"]:
-                issues.append("REPLAY_INITIAL_HASH_MISMATCH")
-        versions_seen = [entry["state_version"] for entry in checks]
-        if versions_seen and versions_seen != list(range(versions_seen[0], versions_seen[-1] + 1)):
-            issues.append("REPLAY_CHECK_INDEX_MISMATCH")
-        if checks:
-            expected_transitions = committed_transition_count(replay)
-            actual_transitions = checks[-1]["state_version"] - checks[0]["state_version"]
-            if len(checks) != actual_transitions + 1 or actual_transitions != expected_transitions:
-                issues.append("REPLAY_CHECK_COVERAGE_MISMATCH")
-            if previous_final_hash is not None and replay["initial_state_hash"] != previous_final_hash:
-                issues.append("REPLAY_SEGMENT_BOUNDARY_MISMATCH")
-            if previous_final_version is not None and checks[0]["state_version"] != previous_final_version:
-                issues.append("REPLAY_SEGMENT_VERSION_MISMATCH")
-            previous_final_hash = checks[-1]["state_hash"]
-            previous_final_version = checks[-1]["state_version"]
-        if index == len(traces) - 1 and replay["origin_run_id"] != snapshot["run_id"]:
-            issues.append("REPLAY_ORIGIN_RUN_MISMATCH")
-        issue_orders = [step["order"] for step in replay["steps"] if step.get("op") == "issue"]
-        if issue_orders and replay["order_high_water"] < max(issue_orders):
-            issues.append("ORDER_HIGH_WATER_MISMATCH")
-    final_checks = traces[-1]["checks"]
-    if final_checks:
-        if final_checks[-1]["state_version"] != snapshot["state"]["state_version"]:
-            issues.append("REPLAY_FINAL_VERSION_MISMATCH")
-        if final_checks[-1]["state_hash"] != snapshot["state"]["state_hash"]:
-            issues.append("REPLAY_FINAL_HASH_MISMATCH")
-        if (
-            snapshot["state"]["state_version"] > final_checks[0]["state_version"]
-            and committed_transition_count(traces[-1]) == 0
-        ):
-            issues.append("REPLAY_COMMITTED_STEP_MISSING")
-    if traces[-1]["origin_event_chain_head"] != snapshot["event_chain_head"]:
-        issues.append("REPLAY_CHAIN_MISMATCH")
+    traces = [
+        (snapshot["replay_trace"], "/replay_trace"),
+        *(
+            (replay, f"/replay_segments/{index}")
+            for index, replay in enumerate(snapshot.get("replay_segments", []))
+        ),
+    ]
+    issues.extend(code for code, _pointer in replay_segment_findings(traces, snapshot))
 
     event_by_id = {event["event_id"]: event for event in snapshot["events"]}
     event_by_seq = {event["seq"]: event for event in snapshot["events"]}
@@ -759,24 +873,130 @@ def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | Non
         if holder["kind"] in valid_ids and holder["id"] not in valid_ids[holder["kind"]]:
             issues.append("HOLDER_REFERENCE_MISMATCH")
 
-    orders = [record["order"] for record in snapshot["decision_records"]]
-    if orders != sorted(orders) or len(orders) != len(set(orders)):
-        issues.append("DECISION_ORDER_MISMATCH")
-    for record in snapshot["decision_records"]:
-        source = event_by_id.get(record["source_event_id"])
-        if source is None or source["seq"] >= min(event["seq"] for event in record["result"]["events"]):
-            issues.append("DECISION_CAUSE_MISSING")
-        result = record["result"]
-        if result["run_id"] != snapshot["run_id"] or result["decision_id"] != record["decision_id"]:
-            issues.append("DECISION_RESULT_ID_MISMATCH")
-        if record["outcome"] == "fallback" and result["proposal_id"] is not None:
-            issues.append("FALLBACK_PROPOSAL_MISMATCH")
-        if record["outcome"] == "model" and result["proposal_id"] is None:
-            issues.append("MODEL_PROPOSAL_MISSING")
-        for embedded in result["events"]:
-            if event_by_seq.get(embedded["seq"]) != embedded:
-                issues.append("EMBEDDED_EVENT_MISMATCH")
+    issues.extend(
+        code
+        for code, _pointer in decision_record_findings(
+            snapshot,
+            snapshot["decision_records"],
+            "/decision_records",
+        )
+    )
     return issues
+
+
+def bare_snapshot_findings(
+    snapshot: dict,
+    snapshot_pointer: str,
+    events_pointer: str | None = None,
+) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    events = snapshot["events"]
+    event_base = events_pointer or f"{snapshot_pointer}/events"
+    if snapshot["state"]["run_id"] != snapshot["run_id"]:
+        findings.append(("SNAPSHOT_STATE_RUN_MISMATCH", f"{snapshot_pointer}/state/run_id"))
+    for index, event in enumerate(events):
+        if event["run_id"] != snapshot["run_id"]:
+            findings.append(("SNAPSHOT_EVENT_RUN_MISMATCH", f"{event_base}/{index}/run_id"))
+    if chain_head(events) != snapshot["event_chain_head"]:
+        findings.append(("EVENT_CHAIN_MISMATCH", f"{snapshot_pointer}/event_chain_head"))
+    expected_last_seq = events[-1]["seq"] if events else 0
+    if snapshot["state"]["last_event_seq"] != expected_last_seq:
+        findings.append(("SNAPSHOT_FINAL_EVENT_MISMATCH", f"{snapshot_pointer}/state/last_event_seq"))
+    return findings
+
+
+def resumed_legacy_findings(envelope: dict) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    snapshot = envelope["snapshot"]
+    prefix_snapshot = envelope["prefix_snapshot"]
+    resume_start = envelope["resume_start"]
+
+    findings.extend(bare_snapshot_findings(snapshot, "/snapshot"))
+    if prefix_snapshot["run_id"] != snapshot["run_id"]:
+        findings.append(("PREFIX_RUN_MISMATCH", "/prefix_snapshot/run_id"))
+
+    prefix_events = [
+        event
+        for event in snapshot["events"]
+        if event["seq"] <= resume_start["prefix_through_seq"]
+    ]
+    rebuilt_prefix = copy.deepcopy(prefix_snapshot)
+    rebuilt_prefix["events"] = prefix_events
+    findings.extend(
+        bare_snapshot_findings(
+            rebuilt_prefix,
+            "/prefix_snapshot",
+            "/snapshot/events",
+        )
+    )
+
+    prefix_matches = [
+        (
+            prefix_snapshot["state"]["state_hash"] == resume_start["prefix_state_hash"],
+            "PREFIX_STATE_HASH_MISMATCH",
+            "/resume_start/prefix_state_hash",
+        ),
+        (
+            prefix_snapshot["state"]["state_version"] == resume_start["prefix_state_version"],
+            "PREFIX_STATE_VERSION_MISMATCH",
+            "/resume_start/prefix_state_version",
+        ),
+        (
+            prefix_snapshot["state"]["sim_tick"] == resume_start["prefix_sim_tick"],
+            "PREFIX_SIM_TICK_MISMATCH",
+            "/resume_start/prefix_sim_tick",
+        ),
+        (
+            prefix_snapshot["state"]["last_event_seq"] == resume_start["prefix_through_seq"],
+            "PREFIX_THROUGH_SEQ_MISMATCH",
+            "/resume_start/prefix_through_seq",
+        ),
+        (
+            prefix_snapshot["event_chain_head"] == resume_start["prefix_event_chain_head"],
+            "PREFIX_CHAIN_MISMATCH",
+            "/resume_start/prefix_event_chain_head",
+        ),
+        (
+            prefix_snapshot["versions"]["ruleset_version"] == resume_start["prefix_ruleset_version"],
+            "PREFIX_RULESET_MISMATCH",
+            "/resume_start/prefix_ruleset_version",
+        ),
+    ]
+    findings.extend((code, pointer) for matches, code, pointer in prefix_matches if not matches)
+
+    for index, event in enumerate(snapshot["events"]):
+        if event["seq"] > resume_start["prefix_through_seq"] and errors("WriterEvent11", event):
+            findings.append(("WRITER_EVENT_11_INVALID", f"/snapshot/events/{index}"))
+
+    ruleset = snapshot["versions"]["ruleset_version"]
+    if prefix_snapshot["versions"]["ruleset_version"] != ruleset:
+        findings.append(("RULESET_VERSION_MISMATCH", "/prefix_snapshot/versions/ruleset_version"))
+    if resume_start["prefix_ruleset_version"] != ruleset:
+        findings.append(("RULESET_VERSION_MISMATCH", "/resume_start/prefix_ruleset_version"))
+
+    unverified = resume_start["unverified_state_versions"]
+    if unverified["to"] != resume_start["prefix_state_version"]:
+        findings.append(("UNVERIFIED_VERSION_TO_MISMATCH", "/resume_start/unverified_state_versions/to"))
+    expected_from = prefix_events[0]["state_version"] if prefix_events else unverified["to"]
+    if unverified["from"] != expected_from:
+        findings.append(("UNVERIFIED_VERSION_FROM_MISMATCH", "/resume_start/unverified_state_versions/from"))
+
+    traces = [
+        (replay, f"/replay_segments/{index}")
+        for index, replay in enumerate(envelope["replay_segments"])
+    ]
+    findings.extend(replay_segment_findings(traces, snapshot))
+    for replay, pointer in traces:
+        findings.extend(
+            decision_record_findings(
+                snapshot,
+                replay["decision_records"],
+                f"{pointer}/decision_records",
+                replay,
+                pointer,
+            )
+        )
+    return findings
 
 
 def entertainment_issues(snapshot: dict) -> list[str]:
@@ -920,6 +1140,8 @@ def semantic_issues(row: dict, value) -> list[str]:
         if path.startswith("15-") or path.startswith("negative/15-"):
             issues.extend(entertainment_issues(value))
         return issues
+    if definition == "ResumedLegacyEnvelope":
+        return [code for code, _pointer in resumed_legacy_findings(value)]
     if definition == "CreateSaveRequest":
         return ["LABEL_UTF16_TOO_LONG"] if "label" in value and utf16_length(value["label"]) > 60 else []
     if definition == "BudgetReport":
@@ -963,6 +1185,15 @@ for row in rows:
     found_issues = semantic_issues(row, examples_by_path[row["path"]])
     check(found_issues[:1] == [expected_first],
           f"{row['path']}: expected first semantic error {expected_first}, got {found_issues}")
+
+for row in rows:
+    expected_pointer = row["semantic_expectation"].get("pointer")
+    if expected_pointer is None or row["definition"] != "ResumedLegacyEnvelope":
+        continue
+    found = resumed_legacy_findings(examples_by_path[row["path"]])
+    expected = (row["semantic_expectation"]["code"], expected_pointer)
+    check(found[:1] == [expected],
+          f"{row['path']}: expected first semantic finding {expected}, got {found}")
 
 for row in rows:
     fixture_path = row.get("initial_state_fixture")

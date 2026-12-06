@@ -78,6 +78,10 @@
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
+    "RulesetVersionKey": {
+      "type": "string",
+      "pattern": "^rs_[a-z0-9_.]{1,40}$"
+    },
     "Position": {
       "type": "object",
       "additionalProperties": false,
@@ -3554,6 +3558,60 @@
         }
       ]
     },
+    "ResumeStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_revision",
+        "prefix_through_seq",
+        "prefix_state_version",
+        "prefix_sim_tick",
+        "prefix_state_hash",
+        "prefix_event_chain_head",
+        "prefix_ruleset_version",
+        "unverified_state_versions"
+      ],
+      "properties": {
+        "contract_revision": {
+          "const": "1.1"
+        },
+        "prefix_through_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "prefix_state_version": {
+          "$ref": "#/$defs/StateVersion"
+        },
+        "prefix_sim_tick": {
+          "$ref": "#/$defs/Tick"
+        },
+        "prefix_state_hash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "prefix_event_chain_head": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "prefix_ruleset_version": {
+          "$ref": "#/$defs/RulesetVersionKey"
+        },
+        "unverified_state_versions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/StateVersion"
+            },
+            "to": {
+              "$ref": "#/$defs/StateVersion"
+            }
+          }
+        }
+      }
+    },
     "ContentVersionKey": {
       "type": "string",
       "pattern": "^[a-z0-9_.-]{1,40}$"
@@ -4031,6 +4089,72 @@
         }
       }
     },
+    "UnmarkedSnapshot": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/SaveSnapshot"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "versions": {
+              "type": "object",
+              "properties": {
+                "contract_revision": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ResumedLegacyEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "prefix_snapshot",
+        "resume_start",
+        "replay_segments"
+      ],
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/UnmarkedSnapshot"
+        },
+        "prefix_snapshot": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/UnmarkedSnapshot"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "events": {
+                  "type": "array",
+                  "maxItems": 0
+                }
+              }
+            }
+          ]
+        },
+        "resume_start": {
+          "$ref": "#/$defs/ResumeStart"
+        },
+        "replay_segments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ReplayTrace",
+            "type": "object",
+            "required": [
+              "decision_records"
+            ],
+            "properties": {
+              "decision_records": true
+            }
+          }
+        }
+      }
+    },
     "ImportBody": {
       "oneOf": [
         {
@@ -4038,6 +4162,9 @@
         },
         {
           "$ref": "#/$defs/RestoreWithEvidence"
+        },
+        {
+          "$ref": "#/$defs/ResumedLegacyEnvelope"
         }
       ]
     },
