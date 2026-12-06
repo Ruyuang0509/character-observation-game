@@ -152,6 +152,11 @@ export type RelationshipLabel =
   | "ex";
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ContentVersionKey".
+ */
+export type ContentVersionKey = string;
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "EventType".
  */
 export type EventType =
@@ -175,7 +180,7 @@ export type EventType =
   | "decision_fallback"
   | "run_paused";
 /**
- * Immutable. The event log is the source of truth; WorldState is fold(events). Display text is rendered by a versioned server template at commit time and stored, so replays show the same words.
+ * Immutable. Consumers can read, sort, and verify the event chain from events alone. Complete per-version WorldState reconstruction requires the pinned initial state and committed transaction inputs. Display text is rendered by a versioned server template at commit time and stored, so replays show the same words.
  *
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "CommittedEvent".
@@ -279,6 +284,319 @@ export type ViolationCode =
   | "FIELD_COMBINATION"
   | "ACTOR_BUSY"
   | "ACTOR_ASLEEP";
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetDimension".
+ */
+export type BudgetDimension = "calls" | "usd" | "tokens";
+/**
+ * Portable save. Has no field that can hold a provider credential; the canary test (docs §12) scans exports for key-shaped strings anyway. The symmetric portable import/export limit is 1 MiB (1,048,576 UTF-8 bytes) over the whole file, including evidence.
+ *
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "SaveSnapshot".
+ */
+export type SaveSnapshot = {
+  schema_version: SchemaVersion;
+  save_id: SaveId;
+  run_id: RunId;
+  created_at: string;
+  label: string;
+  versions: {
+    engine_version: string;
+    ruleset_version: string;
+    content_version: string;
+    prompt_template_version: string;
+    log_template_version: string;
+    contract_revision?: "1.1";
+    scene_template_version?: ContentVersionKey;
+    profile_versions?: {
+      [k: string]: number;
+    };
+  };
+  seed: string;
+  world_config: WorldConfig;
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  profiles:
+    | [CharacterProfile]
+    | [CharacterProfile, CharacterProfile]
+    | [CharacterProfile, CharacterProfile, CharacterProfile]
+    | [CharacterProfile, CharacterProfile, CharacterProfile, CharacterProfile]
+    | [CharacterProfile, CharacterProfile, CharacterProfile, CharacterProfile, CharacterProfile]
+    | [
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+      ]
+    | [
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+      ]
+    | [
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+        CharacterProfile,
+      ];
+  state: WorldState;
+  memories: Memory[];
+  /**
+   * Full log from seq 1. Consumers can read, order, and verify the chain without model calls. Complete per-version state reconstruction additionally requires the pinned initial state and committed transaction inputs, including eventless batches.
+   */
+  events: CommittedEvent[];
+  /**
+   * Hash chain over canonical events: h_n = sha256(h_{n-1} || canonical(event_n)).
+   */
+  event_chain_head: string;
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  initial_starts?:
+    | [ResolvedStart]
+    | [ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+      ]
+    | [
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+      ];
+  resume_evidence?: ResumeEvidence;
+  decision_records?: DramaticDecisionRecord[];
+  replay_trace?: ReplayTrace;
+  replay_segments?: ReplayTrace[];
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DramaticPending".
+ */
+export type DramaticPending = PendingDecision & {
+  reason?: DramaticReason;
+  source_event_id?: EventId;
+  [k: string]: unknown;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DramaticReason".
+ */
+export type DramaticReason =
+  "addressed" | "interrupted" | "perceived_event" | "thread_beat" | "plan_complete";
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DramaticDecisionRecord".
+ */
+export type DramaticDecisionRecord = {
+  decision_id: DecisionId;
+  actor_id: CharacterId;
+  reason: DramaticReason;
+  source_event_id: EventId;
+  issued_tick: Tick;
+  order: number;
+  outcome: "model" | "fallback";
+  abandon_reason?: "aborted" | "timeout" | "refused" | "parse_failed" | "budget";
+  attempts_used?: number;
+  dispatch_kind: "paid" | "mock" | "none";
+  dispatch_ids: BudgetRequestId[];
+  result: CommitResult & {
+    events?: WriterEvent11[];
+    [k: string]: unknown;
+  };
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetRequestId".
+ */
+export type BudgetRequestId = string;
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "WriterEvent11".
+ */
+export type WriterEvent11 = CommittedEvent & {
+  [k: string]: unknown;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ReplayStep".
+ */
+export type ReplayStep =
+  | {
+      op: "advance";
+      ticks: number;
+    }
+  | {
+      op: "issue";
+      decision_id: DecisionId;
+      trigger: PendingDecision;
+      issue_profile?: "legacy" | "dramatic";
+      semantic_attempt_limit?: number;
+      order: number;
+      lease_expires_at: string;
+      max_model_calls: number;
+    }
+  | {
+      op: "close_lease";
+      decision_id: DecisionId;
+      requeue: boolean;
+    }
+  | {
+      op: "model";
+      proposal: ActionProposal;
+    }
+  | {
+      op: "fallback";
+      decision_id: DecisionId;
+      proposal_id: ProposalId;
+    };
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ImportBody".
+ */
+export type ImportBody = SaveSnapshot | RestoreWithEvidence;
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DecisionHttpCase".
+ */
+export type DecisionHttpCase =
+  | {
+      status: 201;
+      body: DramaticContext;
+      headers?: {
+        "X-COG-Paid-Dispatch": "1";
+        "X-COG-Cause-Id": Sha256;
+      };
+    }
+  | {
+      status: 204;
+    };
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DramaticContext".
+ */
+export type DramaticContext = DecisionContext & {
+  kind?: "character_action";
+  trigger?: {
+    reason?: DramaticReason;
+    source_event_id?: EventId;
+    [k: string]: unknown;
+  };
+  [k: string]: unknown;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PayloadActionCompletedM6".
+ */
+export type PayloadActionCompletedM6 = {
+  payload_version: "action_completed.m6e.v1";
+  action_type: ActionType;
+  target_id: string;
+  item_id?: ItemId;
+  item_mode?: "consume" | "give" | "place";
+  entertainment_kind?: ("watch_tv" | "desk_work" | "watch_rain") | string;
+  actual_fun_reduction?: number;
+  plan_completed?: true;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "InterruptionBody".
+ */
+export type InterruptionBody =
+  | {
+      action_type: ActionType;
+      position: Position;
+      path: Position[];
+      end_tick: Tick;
+      ticks_per_tile: number;
+      reason?: "NO_PATH" | "TARGET_BUSY";
+    }
+  | {
+      action_type: ActionType;
+      reason: "TARGET_BUSY";
+    };
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "KnowledgeBody".
+ */
+export type KnowledgeBody =
+  | {
+      fact_id: FactId;
+      via: "told";
+      from_id: CharacterId;
+    }
+  | {
+      fact_id: FactId;
+      via: "witnessed";
+    };
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "RequestVariant".
+ */
+export type RequestVariant = "initial" | "truncation_retry" | "provider_retry";
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetEntry".
+ */
+export type BudgetEntry = {
+  request_id: BudgetRequestId;
+  decision_id: DecisionId;
+  request_variant: RequestVariant;
+  retry_of_request_id: BudgetRequestId | null;
+  state: "reserved" | "usage_unknown" | "settled";
+  reserved_usd: number;
+  dispatch?: PaidDispatch;
+  pricing_evidence?: PricingEvidence;
+  reserved_tokens?: number;
+  actual_usd: number | null;
+};
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetSettlementRequest".
+ */
+export type BudgetSettlementRequest =
+  | {
+      schema_version: SchemaVersion;
+      status: "usage_unknown";
+      receipt?: DispatchReceipt;
+    }
+  | {
+      schema_version: SchemaVersion;
+      receipt?: DispatchReceipt;
+      status: "settled";
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_input_tokens: number;
+      cache_write_input_tokens: number;
+    };
 
 /**
  * Bundle of all v1 contracts. Validate an instance against one definition with {"$ref": "<$id>#/$defs/<Name>"}. Annotation keyword x-origin says who writes a field: server (game backend), model (AI output), client (browser code), player (player input), content (authored content pack). Ajv strict mode needs ajv.addKeyword('x-origin').
@@ -357,6 +675,7 @@ export interface Location {
     h: number;
   };
   connects_to: LocationId[];
+  room_kind?: "bedroom" | "shared";
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
@@ -739,6 +1058,7 @@ export interface WorldConfig {
    * @maxItems 50
    */
   event_deck: EnvironmentEventTemplate[];
+  scene_template_version?: ContentVersionKey;
 }
 /**
  * Directional: how from_id regards to_id. Numeric fields change only through relationship_changed events, each with a cause.
@@ -5225,6 +5545,7 @@ export interface DecisionContext {
     [k: string]: number;
   };
   context_digest: Sha256;
+  semantic_attempt_limit?: number;
 }
 /**
  * Generic (server-side) shape of model output. The per-decision response_schema narrows the id patterns to enums. No nulls: absent values use 'none', '' or 0, so the same schema works under every provider's strict mode.
@@ -5463,7 +5784,7 @@ export interface ErrorResponse {
   request_id: string;
   error: {
     code: ErrorCode;
-    http_status: 400 | 404 | 409 | 410 | 422 | 423 | 429 | 500;
+    http_status: 400 | 404 | 409 | 410 | 422 | 423 | 429 | 500 | 413;
     message: string;
     retryable: boolean;
     retry_hint: {
@@ -7837,28 +8158,145 @@ export interface ErrorResponse {
     decision_id?: DecisionId;
     proposal_id?: ProposalId;
     current_state_version?: StateVersion;
+    request_issue?: {
+      code: "FIELD_COMBINATION";
+      request_pointer: string;
+    };
+    budget_failure?: BudgetFailure;
+    /**
+     * @minItems 1
+     */
+    restore_issues?: [RestoreIssue, ...RestoreIssue[]];
   };
 }
 /**
- * Portable save. Has no field that can hold a provider credential; the canary test (docs §12) scans exports for key-shaped strings anyway.
- *
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
- * via the `definition` "SaveSnapshot".
+ * via the `definition` "BudgetFailure".
  */
-export interface SaveSnapshot {
-  schema_version: SchemaVersion;
-  save_id: SaveId;
-  run_id: RunId;
-  created_at: string;
-  label: string;
-  versions: {
-    engine_version: string;
-    ruleset_version: string;
-    content_version: string;
-    prompt_template_version: string;
-    log_template_version: string;
+export interface BudgetFailure {
+  reason: "exhausted" | "insufficient_balance" | "pending";
+  /**
+   * @minItems 1
+   */
+  blocked_by: [BudgetDimension, ...BudgetDimension[]];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "RestoreIssue".
+ */
+export interface RestoreIssue {
+  code:
+    | "PLAN_EVIDENCE_MISSING"
+    | "PATH_EVIDENCE_MISSING"
+    | "OWNER_EVIDENCE_MISSING"
+    | "REPLAY_EVIDENCE_MISSING"
+    | "VERSION_EVIDENCE_MISSING"
+    | "FACT_TEXT_EVIDENCE_MISSING"
+    | "ENTERTAINMENT_EVIDENCE_MISSING"
+    | "PAYLOAD_VERSION_UNSUPPORTED";
+  actor_id?: CharacterId;
+  event_id?: EventId;
+  item_id?: ItemId;
+  detail: string;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ResolvedStart".
+ */
+export interface ResolvedStart {
+  character_id: CharacterId;
+  location_id: LocationId;
+  position: Position;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ResumeEvidence".
+ */
+export interface ResumeEvidence {
+  state_version: StateVersion;
+  state_hash: Sha256;
+  event_chain_head: Sha256;
+  fact_texts: {
+    [k: string]: string;
   };
-  seed: string;
+  pending_decisions: DramaticPending[];
+  awaiting_reply: ReplyWait[];
+  in_flight: SavedAction[];
+  item_owners: SavedItemOwner[];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ReplyWait".
+ */
+export interface ReplyWait {
+  actor_id: CharacterId;
+  source_event_id: EventId;
+  until_tick: Tick;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "SavedAction".
+ */
+export interface SavedAction {
+  actor_id: CharacterId;
+  started_event_id: EventId;
+  occupied_tiles_at_commit: Position[];
+  obstacle_reroute_attempted: boolean;
+  path_index: number;
+  original_destination: Position;
+  reserved_tile: Position | null;
+  reservation_started_tick: Tick;
+  destination_wait_ticks: number;
+  last_exclusive_position: Position | null;
+  target_location_id: LocationId;
+  item_owner_at_start: CharacterId | null;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "SavedItemOwner".
+ */
+export interface SavedItemOwner {
+  item_id: ItemId;
+  owner_id: CharacterId | null;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ReplayTrace".
+ */
+export interface ReplayTrace {
+  origin_run_id: RunId;
+  initial_state_hash: Sha256;
+  decision_records?: DramaticDecisionRecord[];
+  origin_event_chain_head: Sha256;
+  order_high_water: number;
+  steps: ReplayStep[];
+  /**
+   * @minItems 1
+   */
+  checks: [
+    {
+      state_version: StateVersion;
+      state_hash: Sha256;
+    },
+    ...{
+      state_version: StateVersion;
+      state_hash: Sha256;
+    }[],
+  ];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "Start".
+ */
+export interface Start {
+  character_id: CharacterId;
+  location_id: LocationId;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "CreateRunRequest".
+ */
+export interface CreateRunRequest {
   world_config: WorldConfig;
   /**
    * @minItems 1
@@ -7897,14 +8335,371 @@ export interface SaveSnapshot {
         CharacterProfile,
         CharacterProfile,
       ];
+  seed?: string;
+  scheduler_mode?: "paid" | "mock";
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  starts?:
+    | [Start]
+    | [Start, Start]
+    | [Start, Start, Start]
+    | [Start, Start, Start, Start]
+    | [Start, Start, Start, Start, Start]
+    | [Start, Start, Start, Start, Start, Start]
+    | [Start, Start, Start, Start, Start, Start, Start]
+    | [Start, Start, Start, Start, Start, Start, Start, Start];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "CreateRunResponse".
+ */
+export interface CreateRunResponse {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  state_version: StateVersion;
+  sim_tick: Tick;
   state: WorldState;
-  memories: Memory[];
-  /**
-   * Full log from seq 1. Replay folds these; no model call.
-   */
   events: CommittedEvent[];
+  event_chain_head: Sha256;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "RestoreWithEvidence".
+ */
+export interface RestoreWithEvidence {
+  snapshot: SaveSnapshot;
   /**
-   * Hash chain over canonical events: h_n = sha256(h_{n-1} || canonical(event_n)).
+   * @minItems 1
+   * @maxItems 8
    */
-  event_chain_head: string;
+  initial_starts:
+    | [ResolvedStart]
+    | [ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart, ResolvedStart]
+    | [
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+      ]
+    | [
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+        ResolvedStart,
+      ];
+  replay_trace: ReplayTrace;
+  replay_segments?: ReplayTrace1[];
+}
+export interface ReplayTrace1 {
+  origin_run_id: RunId;
+  initial_state_hash: Sha256;
+  decision_records?: DramaticDecisionRecord[];
+  origin_event_chain_head: Sha256;
+  order_high_water: number;
+  steps: ReplayStep[];
+  /**
+   * @minItems 1
+   */
+  checks: [
+    {
+      state_version: StateVersion;
+      state_hash: Sha256;
+    },
+    ...{
+      state_version: StateVersion;
+      state_hash: Sha256;
+    }[],
+  ];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "LoadSaveResponse".
+ */
+export interface LoadSaveResponse {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  state_version: StateVersion;
+  sim_tick: Tick;
+  state_hash: Sha256;
+  event_count: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ImportSaveResponse".
+ */
+export interface ImportSaveResponse {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  save_id: SaveId;
+  state_hash: Sha256;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "MovementBody".
+ */
+export interface MovementBody {
+  kind: "movement_timing" | "path_rerouted" | "movement_waited";
+  position: Position;
+  path: Position[];
+  end_tick: Tick;
+  ticks_per_tile: number;
+  destination: Position;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DirectorBody".
+ */
+export interface DirectorBody {
+  kind: string;
+  template_id: string;
+  location_id: LocationId;
+  phase?: "noticed";
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "TransferBody".
+ */
+export interface TransferBody {
+  item_id: ItemId;
+  from_id: CharacterId;
+  to_id: CharacterId;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "FallbackBody".
+ */
+export interface FallbackBody {
+  reason: "routine_protected";
+  trigger_reason: DramaticReason;
+  trigger_not_before_tick: Tick;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ClaimResponse".
+ */
+export interface ClaimResponse {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  run_lock_epoch: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "EventsPage".
+ */
+export interface EventsPage {
+  schema_version: SchemaVersion;
+  events: CommittedEvent[];
+  next_after_seq: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "CreateSaveRequest".
+ */
+export interface CreateSaveRequest {
+  label: string;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "CreateSaveResponse".
+ */
+export interface CreateSaveResponse {
+  schema_version: SchemaVersion;
+  save_id: SaveId;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetAmounts".
+ */
+export interface BudgetAmounts {
+  calls: number;
+  usd: number;
+  tokens: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetUsed".
+ */
+export interface BudgetUsed {
+  calls: number;
+  settled_usd: number;
+  reserved_usd: number;
+  settled_tokens: number;
+  reserved_tokens: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetThresholds".
+ */
+export interface BudgetThresholds {
+  warning_limits: ("calls" | "usd")[];
+  exhausted_limits: BudgetDimension[];
+  awaiting_resume: boolean;
+  waiting_for_settlement: boolean;
+  hard_stopped: boolean;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetState".
+ */
+export interface BudgetState {
+  limits: BudgetAmounts;
+  used: BudgetUsed;
+  available: BudgetAmounts;
+  thresholds?: BudgetThresholds;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetLimitsRequest".
+ */
+export interface BudgetLimitsRequest {
+  schema_version: SchemaVersion;
+  max_calls: number;
+  max_usd: number;
+  max_tokens: number;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PaidDispatch".
+ */
+export interface PaidDispatch {
+  cause_id: Sha256;
+  semantic_attempt: number;
+  transport_order: number;
+  body_digest: Sha256;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PricingEvidence".
+ */
+export interface PricingEvidence {
+  price_table_version: string;
+  rate_source: "pinned" | "historical_table" | "unverified";
+  token_source: "reported" | "estimated" | "unknown";
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetLimitsResponse".
+ */
+export interface BudgetLimitsResponse {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  limits: BudgetAmounts;
+  used: BudgetUsed;
+  available: BudgetAmounts;
+  thresholds?: BudgetThresholds;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetReport".
+ */
+export interface BudgetReport {
+  schema_version: SchemaVersion;
+  run_id: RunId;
+  limits: BudgetAmounts;
+  used: BudgetUsed;
+  available: BudgetAmounts;
+  thresholds?: BudgetThresholds;
+  requests: BudgetEntry[];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "RunSummary".
+ */
+export interface RunSummary {
+  schema_version: SchemaVersion;
+  scheduler_mode?: "paid" | "mock";
+  run_id: RunId;
+  state_version: StateVersion;
+  sim_tick: Tick;
+  state_hash: Sha256;
+  event_count: number;
+  world_config: WorldConfig;
+  state: WorldState;
+  memory_counts: {
+    [k: string]: number;
+  };
+  usage: UsageReport;
+  budget: BudgetState;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "BudgetAuthorization".
+ */
+export interface BudgetAuthorization {
+  dispatch?: PaidDispatch;
+  model: string;
+  price_table_version: string;
+  request_variant: RequestVariant;
+  retry_of_request_id: BudgetRequestId | null;
+  input_tokens_upper_bound: number;
+  max_output_tokens: number;
+}
+export interface BudgetPermitRequest {
+  schema_version: SchemaVersion;
+  dispatch?: PaidDispatch;
+  decision_id: DecisionId;
+  model: string;
+  price_table_version: string;
+  request_variant?: RequestVariant | null;
+  retry_of_request_id?: BudgetRequestId | null;
+  input_tokens_upper_bound: number;
+  max_output_tokens: number;
+}
+export interface BudgetPermitResponse {
+  schema_version: SchemaVersion;
+  status: "reserved" | "dispatch_claimed" | "settled" | "usage_unknown";
+  dispatch_authorized: boolean;
+  request_id: BudgetRequestId;
+  decision_id: DecisionId;
+  reserved_calls: 1;
+  reserved_usd: number;
+  reserved_tokens: number;
+  authorization: BudgetAuthorization;
+  remaining_calls: number;
+  remaining_usd: number;
+  budget: BudgetState;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "DispatchReceipt".
+ */
+export interface DispatchReceipt {
+  body_digest: Sha256;
+  provider_response_id: string;
+  outcome: "complete" | "max_tokens" | "invalid_output" | "refused" | "rate_limited" | "overloaded";
+}
+export interface BudgetSettlementResponse {
+  schema_version: SchemaVersion;
+  status: "settled" | "usage_unknown";
+  request_id: BudgetRequestId;
+  decision_id: DecisionId;
+  pricing_evidence?: PricingEvidence;
+  reserved_usd: number;
+  actual_usd: number | null;
+  released_usd: number;
+  overrun_usd: number;
+  remaining_calls: number;
+  remaining_usd: number;
+  budget: BudgetState;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "LegacyUsageCase".
+ */
+export interface LegacyUsageCase {
+  request: UsageReport;
+  status: 204;
 }

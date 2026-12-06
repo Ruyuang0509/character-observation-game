@@ -1,0 +1,16 @@
+{
+  "schema_version": "cog.v1",
+  "dispatch": {
+    "cause_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "semantic_attempt": 1,
+    "transport_order": 2,
+    "body_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "model": "claude-test",
+  "price_table_version": "price.1",
+  "request_variant": "truncation_retry",
+  "retry_of_request_id": "req_permit_0001",
+  "input_tokens_upper_bound": 100,
+  "max_output_tokens": 200
+}

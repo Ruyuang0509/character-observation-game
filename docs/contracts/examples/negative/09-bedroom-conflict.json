@@ -1,0 +1,130 @@
+{
+  "world_config": {
+    "schema_version": "cog.v1",
+    "world_id": "wld_contract_lab",
+    "content_version": "story.2",
+    "scene_template_version": "apt4.0",
+    "title": "契約測試屋",
+    "setting_summary": "供 cog.v1 1.1 契約測試使用。",
+    "world_rules": [],
+    "scene": {
+      "scene_id": "scn_contract_lab",
+      "grid": {
+        "width": 8,
+        "height": 6,
+        "blocked_tiles": []
+      },
+      "locations": [
+        {
+          "location_id": "loc_bed_a",
+          "name": "甲的房間",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_shared"
+          ],
+          "room_kind": "bedroom"
+        },
+        {
+          "location_id": "loc_shared",
+          "name": "客廳",
+          "bounds": {
+            "x": 3,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_bed_a"
+          ],
+          "room_kind": "shared"
+        }
+      ],
+      "objects": [
+        {
+          "object_id": "obj_table",
+          "name": "桌子",
+          "location_id": "loc_shared",
+          "tile": {
+            "x": 5,
+            "y": 1
+          },
+          "affordances": []
+        }
+      ]
+    },
+    "items": [
+      {
+        "item_id": "itm_pudding",
+        "name": "布丁",
+        "tags": [
+          "food"
+        ],
+        "consumable": true,
+        "consume_effects": {
+          "hunger": -10,
+          "fun": -5
+        }
+      }
+    ],
+    "time": {
+      "start_tick": 10,
+      "ticks_per_tile": 1
+    },
+    "opening_situation": "兩人在屋裡。",
+    "initial_relationships": [],
+    "event_deck": []
+  },
+  "profiles": [
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_alice",
+      "profile_version": 1,
+      "name": "愛麗絲",
+      "summary": "愛麗絲的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "alice",
+      "locked": true
+    },
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_bob",
+      "profile_version": 2,
+      "name": "柏勃",
+      "summary": "柏勃的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "bob",
+      "locked": true
+    }
+  ],
+  "seed": "5f2c9a7e13b40d68",
+  "scheduler_mode": "paid",
+  "starts": [
+    {
+      "character_id": "chr_bob",
+      "location_id": "loc_bed_a"
+    },
+    {
+      "character_id": "chr_alice",
+      "location_id": "loc_bed_a"
+    }
+  ]
+}
