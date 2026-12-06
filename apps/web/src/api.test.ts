@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { validatorFor } from "@cog/contracts";
 import type {
   CharacterProfile,
   CommittedEvent,
@@ -205,6 +206,48 @@ describe("ApiClient usage reporting", () => {
     expect(init.headers).toEqual({
       "content-type": "application/json",
       "X-Run-Lock-Epoch": "4",
+    });
+  });
+
+  it("協商付費派工時送出能力標頭並保存回應的 cause 與語義上限", async () => {
+    const pending: PendingDecision = {
+      actor_id: "chr_xiaoqing",
+      reason: "perceived_event",
+      source_event_id: "evt_000001",
+      not_before_tick: 1080,
+    };
+    const context: DecisionContext = {
+      ...decisionContextFor(pending),
+      decision_id: "dec_paidcapability001",
+      semantic_attempt_limit: 3,
+    };
+    expect(validatorFor<DecisionContext>("DecisionContext")(context)).toBe(true);
+    const causeId = `sha256:${"8".repeat(64)}` as const;
+    const fetchMock = vi.fn(async () => Response.json(context, {
+      status: 201,
+      headers: {
+        "X-COG-Paid-Dispatch": "1",
+        "X-COG-Cause-Id": causeId,
+      },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient();
+    client.runId = context.run_id;
+    client.lockEpoch = 7;
+    client.enablePaidDispatch();
+
+    const opened = await client.openDecision(pending);
+
+    expect(opened).toEqual(context);
+    expect(client.paidDispatchAuthority(context)).toEqual({
+      causeId,
+      semanticAttemptLimit: 3,
+    });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.headers).toEqual({
+      "content-type": "application/json",
+      "X-Run-Lock-Epoch": "7",
+      "X-COG-Paid-Dispatch": "1",
     });
   });
 

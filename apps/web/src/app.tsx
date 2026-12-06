@@ -42,9 +42,11 @@ import {
   BudgetGuard,
   type BudgetLimits,
   type BudgetUsage,
+  type BudgetView,
 } from "./budget-guard.js";
 import { createKeyVault, type KeyVault } from "./key-vault.js";
 import { MockProvider, type MockMode } from "./mock-provider.js";
+import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { ApartmentScene } from "./scene.js";
@@ -200,6 +202,9 @@ export function App(): React.JSX.Element {
   const [maxUsd, setMaxUsd] = useState(Number.POSITIVE_INFINITY);
   const [callsPerMinute, setCallsPerMinute] = useState(DEFAULT_CALLS_PER_MINUTE);
   const [budgetUsage, setBudgetUsage] = useState<BudgetUsage>({ calls: 0, tokens: 0, usd: 0 });
+  const [budgetView, setBudgetView] = useState<BudgetView>(
+    () => new BudgetGuard({ limits: UNLIMITED_BUDGET }).view,
+  );
   const [usageTotals, setUsageTotals] = useState<UsageTotals>(EMPTY_USAGE_TOTALS);
   const [activeWorldConfig, setActiveWorldConfig] = useState<WorldConfig>(BUILT_IN_WORLD_CONFIG);
   const observationStartEligible = isObservationStartEligible({
@@ -211,6 +216,7 @@ export function App(): React.JSX.Element {
   });
 
   const api = useRef(new ApiClient());
+  const paidDispatchStore = useRef<PaidDispatchStore | null>(null);
   const mockProvider = useRef(new MockProvider());
   const keyVault = useRef<KeyVault | null>(null);
   const usageMeter = useRef(new UsageMeter());
@@ -233,6 +239,10 @@ export function App(): React.JSX.Element {
   observationStartEligibleRef.current = observationStartEligible;
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
+  if (paidDispatchStore.current === null) {
+    paidDispatchStore.current = new PaidDispatchStore(localStorage);
+    api.current.enablePaidDispatch();
+  }
   // The real-model budget. Only Claude calls count toward it and only it is
   // reported to /usage; the mock provider has its own budget, unlimited unless
   // the player sets one (acceptance 1 runs far past 200 mock calls).
@@ -528,9 +538,13 @@ export function App(): React.JSX.Element {
           }
         }
       },
-      onBudgetChange: (usage) => {
+      onBudgetChange: (usage, view) => {
         setBudgetUsage(usage);
-        queueUsageReport();
+        setBudgetView(view);
+        setMaxCalls(view.limits.maxCalls);
+        setMaxTokens(view.limits.maxTokens);
+        setMaxUsd(view.limits.maxUsd);
+        if (!view.authoritative) queueUsageReport();
       },
       beforeProviderRequest: async () => {
         if (providerKindRef.current !== "anthropic") return true;
@@ -540,6 +554,9 @@ export function App(): React.JSX.Element {
     }, {
       budgetGuard: activeBudgetGuard,
       canStart: () => observationStartEligibleRef.current,
+      ...(paidDispatchStore.current === null
+        ? {}
+        : { paidDispatchStore: paidDispatchStore.current }),
     });
     scheduler.current = instance;
     return () => {
@@ -591,6 +608,7 @@ export function App(): React.JSX.Element {
       setMaxTokens(guard.limits.maxTokens);
       setMaxUsd(guard.limits.maxUsd);
       setBudgetUsage(guard.usage);
+      setBudgetView(guard.view);
     }
     scheduler.current?.pause();
   }, [activeProvider, providerKind]);
@@ -641,6 +659,16 @@ export function App(): React.JSX.Element {
           summary.usage,
         );
         restoreRunUsage(restoredUsage);
+        // Contract 1.1 keeps scheduler_mode optional for older paid runs; only an
+        // explicit mock value selects the mock ledger.
+        if (summary.scheduler_mode !== "mock" && budgetGuard.current !== null) {
+          activeProvider.select(anthropicProvider.current as AnthropicProvider);
+          providerKindRef.current = "anthropic";
+          setProviderKind("anthropic");
+          scheduler.current?.setBudgetGuard(budgetGuard.current);
+          scheduler.current?.applyAuthoritativeBudget(summary.budget);
+          await scheduler.current?.synchronizePaidBudget(summary.run_id);
+        }
         clearRestoreNotice();
         setActiveWorldConfig(attachedWorldConfig);
         setWorld(summary.state);
@@ -678,8 +706,18 @@ export function App(): React.JSX.Element {
     try {
       assertWorldAssetsAvailable(builtInWorldConfig);
       scheduler.current?.pause();
-      const created = await api.current.createRun(builtInWorldConfig, profiles);
+      const created = await api.current.createRun(builtInWorldConfig, profiles, {
+        scheduler_mode: providerKindRef.current === "anthropic" ? "paid" : "mock",
+      });
       resetRunUsage();
+      if (providerKindRef.current === "anthropic") {
+        const configured = budgetGuard.current?.limits;
+        if (configured !== undefined) {
+          const response = await api.current.setBudgetLimits(configured);
+          scheduler.current?.applyAuthoritativeBudget(response);
+        }
+        await scheduler.current?.synchronizePaidBudget(created.run_id);
+      }
       localStorage.setItem(RUN_STORAGE, created.run_id);
       versionStates.current.clear();
       versionStates.current.set(created.state.state_version, created.state);
@@ -729,6 +767,9 @@ export function App(): React.JSX.Element {
       snapshot = await api.current.exportSave(lastSaveId);
       const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       await api.current.load(lastSaveId);
+      if (providerKindRef.current === "anthropic" && api.current.runId !== null) {
+        await scheduler.current?.synchronizePaidBudget(api.current.runId);
+      }
       scheduler.current?.pause();
       player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       player.current.pause();
@@ -803,6 +844,14 @@ export function App(): React.JSX.Element {
       const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
       const imported = await api.current.importSave(snapshot);
       resetRunUsage();
+      // Portable import creates an independent paid run by contract.
+      if (budgetGuard.current !== null) {
+        activeProvider.select(anthropicProvider.current as AnthropicProvider);
+        providerKindRef.current = "anthropic";
+        setProviderKind("anthropic");
+        scheduler.current?.setBudgetGuard(budgetGuard.current);
+        await scheduler.current?.synchronizePaidBudget(imported.run_id);
+      }
       localStorage.setItem(RUN_STORAGE, imported.run_id);
       player.current.restoreCheckpoint(snapshot.state, snapshot.events);
       setActiveWorldConfig(importedWorldConfig);
@@ -816,7 +865,7 @@ export function App(): React.JSX.Element {
       if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
       setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
     }
-  }, [clearRestoreNotice, handleRestoreFailure, resetRunUsage]);
+  }, [activeProvider, clearRestoreNotice, handleRestoreFailure, resetRunUsage]);
 
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.character_id, profile])),
@@ -850,13 +899,28 @@ export function App(): React.JSX.Element {
   useLayoutEffect(() => {
     eventLogFollower.current?.followNewEvents();
   }, [latestDisplayedEventId]);
-  const updateBudgetLimit = (dimension: keyof BudgetLimits, rawValue: number): void => {
-    // An empty field means no limit (the mock provider's default).
+  const updateBudgetLimit = async (
+    dimension: keyof BudgetLimits,
+    rawValue: number,
+  ): Promise<void> => {
+    // A cleared paid field keeps the player's existing server value. Zero remains an explicit hard stop.
+    if (Number.isNaN(rawValue) && providerKind === "anthropic") return;
     const value = Number.isNaN(rawValue) ? Number.POSITIVE_INFINITY : Math.max(0, rawValue);
     const normalized = dimension === "maxUsd" || !Number.isFinite(value) ? value : Math.floor(value);
-    if (dimension === "maxCalls") setMaxCalls(normalized);
-    if (dimension === "maxTokens") setMaxTokens(normalized);
-    if (dimension === "maxUsd") setMaxUsd(normalized);
+    if (providerKind === "anthropic" && api.current.runId !== null) {
+      const current = budgetGuard.current?.limits ?? { maxCalls, maxTokens, maxUsd };
+      const next = { ...current, [dimension]: normalized };
+      try {
+        const response = await api.current.setBudgetLimits(next);
+        scheduler.current?.applyAuthoritativeBudget(response);
+      } catch (error) {
+        setStatus(appStatus(
+          error instanceof Error ? error.message : "更新預算上限失敗。",
+          "error",
+        ));
+      }
+      return;
+    }
     scheduler.current?.updateBudgetLimits({ [dimension]: normalized });
   };
 
@@ -911,6 +975,39 @@ export function App(): React.JSX.Element {
     budgetUsage,
     budgetLimits: { maxCalls, maxTokens, maxUsd },
   });
+  const budgetLimitLabels: Record<"calls" | "usd" | "tokens", string> = {
+    calls: "呼叫次數",
+    usd: "美元",
+    tokens: "token",
+  };
+  const controlBudgetNotice = providerKind !== "anthropic"
+    ? null
+    : budgetView.hardStopped
+      ? {
+          tone: "stop" as const,
+          text: `額度已耗盡：${budgetView.exhaustedLimits.map((entry) => budgetLimitLabels[entry]).join("、")}。世界時鐘已凍結；儲存與回放仍可使用。`,
+        }
+      : schedulerStop?.reason === "budget_insufficient_balance"
+        ? {
+            tone: "warning" as const,
+            text: "可用餘額不足：目前餘額無法涵蓋下一次請求的最高可能費用。",
+          }
+        : budgetView.pendingSettlementCount > 0
+          ? {
+              tone: "warning" as const,
+              text: `待結算：${budgetView.pendingSettlementCount} 筆請求仍保留最高可能金額，重新整理後會繼續補送結算。`,
+            }
+          : budgetView.waitingForSettlement
+            ? {
+                tone: "warning" as const,
+                text: "等待結算：在途預留暫時占滿可用餘額，尚未判定為額度已耗盡。",
+              }
+            : budgetView.warningLimits.length > 0
+              ? {
+                  tone: "warning" as const,
+                  text: `預算已達八成警告。剩餘呼叫 ${budgetView.available.calls} 次；剩餘美元 US$${budgetView.available.usd.toFixed(4)}。美元已結算 US$${budgetView.settledUsd.toFixed(4)}，預留 US$${budgetView.reservedUsd.toFixed(4)}。`,
+                }
+              : null;
 
   return (
     <main className="app-shell">
@@ -960,6 +1057,14 @@ export function App(): React.JSX.Element {
           >繼續</button>
         )}
       </section>
+      {controlBudgetNotice !== null && (
+        <output
+          className={`status budget-control-status${controlBudgetNotice.tone === "stop"
+            ? " status-error"
+            : " status-warning"}`}
+          aria-live="polite"
+        >{controlBudgetNotice.text}</output>
+      )}
 
       <div className="workspace">
         <section className="scene-panel">
@@ -1198,7 +1303,7 @@ export function App(): React.JSX.Element {
                   step="1"
                   value={Number.isFinite(maxCalls) ? maxCalls : ""}
                   placeholder="不限"
-                  onChange={(event) => { updateBudgetLimit("maxCalls", event.currentTarget.valueAsNumber); }}
+                  onChange={(event) => { void updateBudgetLimit("maxCalls", event.currentTarget.valueAsNumber); }}
                 />
               </label>
               <label>
@@ -1209,7 +1314,7 @@ export function App(): React.JSX.Element {
                   step="1"
                   value={Number.isFinite(maxTokens) ? maxTokens : ""}
                   placeholder="不限"
-                  onChange={(event) => { updateBudgetLimit("maxTokens", event.currentTarget.valueAsNumber); }}
+                  onChange={(event) => { void updateBudgetLimit("maxTokens", event.currentTarget.valueAsNumber); }}
                 />
               </label>
               <label>
@@ -1220,7 +1325,7 @@ export function App(): React.JSX.Element {
                   step="0.01"
                   value={Number.isFinite(maxUsd) ? maxUsd : ""}
                   placeholder="不限"
-                  onChange={(event) => { updateBudgetLimit("maxUsd", event.currentTarget.valueAsNumber); }}
+                  onChange={(event) => { void updateBudgetLimit("maxUsd", event.currentTarget.valueAsNumber); }}
                 />
               </label>
             </div>
@@ -1229,6 +1334,14 @@ export function App(): React.JSX.Element {
               <div><dt>目前呼叫</dt><dd>{budgetUsage.calls}／{limitText(maxCalls)}</dd></div>
               <div><dt>目前 token</dt><dd>{budgetUsage.tokens.toLocaleString("zh-TW")}／{limitText(maxTokens)}</dd></div>
               <div><dt>目前費用</dt><dd>US${budgetUsage.usd.toFixed(4)}／{Number.isFinite(maxUsd) ? "US$" + maxUsd.toFixed(2) : "不限"}</dd></div>
+              {budgetView.authoritative && (
+                <>
+                  <div><dt>已結算美元</dt><dd>US${budgetView.settledUsd.toFixed(4)}</dd></div>
+                  <div><dt>預留美元</dt><dd>US${budgetView.reservedUsd.toFixed(4)}</dd></div>
+                  <div><dt>已結算 token</dt><dd>{budgetView.settledTokens.toLocaleString("zh-TW")}</dd></div>
+                  <div><dt>預留 token</dt><dd>{budgetView.reservedTokens.toLocaleString("zh-TW")}</dd></div>
+                </>
+              )}
               {providerKind === "anthropic" && Number.isFinite(maxCalls) && (
                 <div>
                   <dt>剩餘呼叫</dt>

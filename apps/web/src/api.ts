@@ -1,6 +1,11 @@
 import type {
   ActionProposal,
   AdvanceResponse,
+  BudgetLimitsResponse,
+  BudgetPermitRequest,
+  BudgetPermitResponse,
+  BudgetReport,
+  BudgetSettlementResponse,
   CharacterProfile,
   ClaimResponse,
   CommitResult,
@@ -16,9 +21,15 @@ import type {
   RunSummary as ContractRunSummary,
   SaveSnapshot,
   UsageReport,
+  Sha256,
   WorldConfig,
   WorldState,
 } from "@cog/contracts";
+import { validatorFor, type ContractDefinitionName } from "@cog/contracts";
+import type {
+  AnthropicPermitRequest,
+  AnthropicSettlementReport,
+} from "@cog/provider-anthropic";
 
 export class HttpError extends Error {
   readonly response: ErrorResponse | null;
@@ -47,6 +58,15 @@ export interface SchedulerBackend {
   openDecision(pending: PendingDecision): Promise<DecisionContext | null>;
   submitProposal(context: DecisionContext, proposal: ActionProposal): Promise<CommitResult>;
   abandon(context: DecisionContext, reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget", attemptsUsed: number): Promise<CommitResult | null>;
+  paidDispatchAuthority?(context: DecisionContext): PaidDispatchAuthority | null;
+  acquireBudgetPermit?(request: AnthropicPermitRequest): Promise<BudgetPermitResponse>;
+  settleBudget?(runId: string, report: AnthropicSettlementReport): Promise<BudgetSettlementResponse>;
+  budgetReport?(): Promise<BudgetReport>;
+}
+
+export interface PaidDispatchAuthority {
+  readonly causeId: Sha256;
+  readonly semanticAttemptLimit: number;
 }
 
 async function jsonResponse<T>(request: Promise<Response>): Promise<T> {
@@ -69,11 +89,23 @@ async function jsonResponse<T>(request: Promise<Response>): Promise<T> {
   return await response.json() as T;
 }
 
+function contractValue<T>(definition: ContractDefinitionName, value: unknown): T {
+  const validator = validatorFor<T>(definition);
+  if (validator(value)) return value;
+  throw new Error(`遊戲後端回傳不符合 ${definition} 契約。`);
+}
+
 export class ApiClient implements SchedulerBackend {
   runId: string | null = null;
   lockEpoch: number | null = null;
+  readonly #paidDispatchAuthorities = new Map<string, PaidDispatchAuthority>();
+  #paidDispatchEnabled = false;
 
-  private headers(): HeadersInit {
+  enablePaidDispatch(): void {
+    this.#paidDispatchEnabled = true;
+  }
+
+  private headers(): Record<string, string> {
     return {
       "content-type": "application/json",
       ...(this.lockEpoch === null ? {} : { "X-Run-Lock-Epoch": String(this.lockEpoch) }),
@@ -168,15 +200,52 @@ export class ApiClient implements SchedulerBackend {
 
   async openDecision(pending: PendingDecision): Promise<DecisionContext | null> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    return await jsonResponse<DecisionContext | null>(fetch(`/v1/runs/${this.runId}/decisions`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        schema_version: "cog.v1",
-        actor_id: pending.actor_id,
-        kind: "character_action",
-      }),
-    }));
+    let response: Response;
+    try {
+      response = await fetch(`/v1/runs/${this.runId}/decisions`, {
+        method: "POST",
+        headers: {
+          ...this.headers(),
+          ...(this.#paidDispatchEnabled ? { "X-COG-Paid-Dispatch": "1" } : {}),
+        },
+        body: JSON.stringify({
+          schema_version: "cog.v1",
+          actor_id: pending.actor_id,
+          kind: "character_action",
+        }),
+      });
+    } catch {
+      throw new HttpError(0, null);
+    }
+    if (!response.ok) {
+      let body: ErrorResponse | null = null;
+      try {
+        body = await response.json() as ErrorResponse;
+      } catch {
+        body = null;
+      }
+      throw new HttpError(response.status, body);
+    }
+    if (response.status === 204) return null;
+    const context = await response.json() as DecisionContext;
+    const capability = response.headers.get("X-COG-Paid-Dispatch");
+    const causeId = response.headers.get("X-COG-Cause-Id");
+    if (capability === "1"
+      && causeId !== null
+      && /^sha256:[0-9a-f]{64}$/u.test(causeId)
+      && typeof context.semantic_attempt_limit === "number") {
+      this.#paidDispatchAuthorities.set(context.decision_id, {
+        causeId: causeId as Sha256,
+        semanticAttemptLimit: context.semantic_attempt_limit,
+      });
+    } else {
+      this.#paidDispatchAuthorities.delete(context.decision_id);
+    }
+    return context;
+  }
+
+  paidDispatchAuthority(context: DecisionContext): PaidDispatchAuthority | null {
+    return this.#paidDispatchAuthorities.get(context.decision_id) ?? null;
   }
 
   async submitProposal(context: DecisionContext, proposal: ActionProposal): Promise<CommitResult> {
@@ -236,6 +305,78 @@ export class ApiClient implements SchedulerBackend {
     this.runId = result.run_id;
     await this.claim();
     return result;
+  }
+
+  async budgetReport(): Promise<BudgetReport> {
+    if (this.runId === null) throw new Error("尚未選擇遊戲局。");
+    const value = await jsonResponse<unknown>(fetch(`/v1/runs/${this.runId}/budget`));
+    return contractValue<BudgetReport>("BudgetReport", value);
+  }
+
+  async setBudgetLimits(limits: {
+    readonly maxCalls: number;
+    readonly maxUsd: number;
+    readonly maxTokens: number;
+  }): Promise<BudgetLimitsResponse> {
+    if (this.runId === null) throw new Error("尚未選擇遊戲局。");
+    const body = contractValue("BudgetLimitsRequest", {
+      schema_version: "cog.v1",
+      max_calls: limits.maxCalls,
+      max_usd: limits.maxUsd,
+      max_tokens: limits.maxTokens,
+    });
+    const value = await jsonResponse<unknown>(fetch(`/v1/runs/${this.runId}/budget/limits`, {
+      method: "PUT",
+      headers: this.headers(),
+      body: JSON.stringify(body),
+    }));
+    return contractValue<BudgetLimitsResponse>("BudgetLimitsResponse", value);
+  }
+
+  async acquireBudgetPermit(request: AnthropicPermitRequest): Promise<BudgetPermitResponse> {
+    if (this.runId === null) throw new Error("尚未選擇遊戲局。");
+    const body: BudgetPermitRequest = contractValue("BudgetPermitRequest", {
+      schema_version: request.schema_version,
+      dispatch: {
+        cause_id: request.cause_id,
+        semantic_attempt: request.semantic_attempt,
+        transport_order: request.transport_order,
+        body_digest: request.body_digest,
+      },
+      decision_id: request.decision_id,
+      model: request.model,
+      price_table_version: request.price_table_version,
+      request_variant: request.request_variant,
+      retry_of_request_id: request.retry_of_request_id,
+      input_tokens_upper_bound: request.input_tokens_upper_bound,
+      max_output_tokens: request.max_tokens,
+    });
+    const value = await jsonResponse<unknown>(fetch(
+      `/v1/runs/${this.runId}/budget/requests/${encodeURIComponent(request.request_id)}`,
+      {
+        method: "PUT",
+        headers: this.headers(),
+        body: JSON.stringify(body),
+      },
+    ));
+    return contractValue<BudgetPermitResponse>("BudgetPermitResponse", value);
+  }
+
+  async settleBudget(
+    runId: string,
+    report: AnthropicSettlementReport,
+  ): Promise<BudgetSettlementResponse> {
+    const body = contractValue("BudgetSettlementRequest", report.settlement);
+    const value = await jsonResponse<unknown>(fetch(
+      `/v1/runs/${runId}/budget/requests/${encodeURIComponent(report.request_id)}/settlement`,
+      {
+        method: "PUT",
+        // Settlement is owner-only. It intentionally remains valid after another tab claims the run.
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ));
+    return contractValue<BudgetSettlementResponse>("BudgetSettlementResponse", value);
   }
 
   async reportUsage(

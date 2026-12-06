@@ -148,6 +148,17 @@ h3 {
   color: var(--color-danger);
 }
 
+.status-warning {
+  border-left-color: var(--color-warning);
+  color: var(--color-warning);
+}
+
+.budget-control-status {
+  display: block;
+  max-width: none;
+  margin-bottom: var(--space-4);
+}
+
 .control-bar,
 .button-row {
   display: flex;
