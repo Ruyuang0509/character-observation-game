@@ -1,6 +1,6 @@
 import type { CommittedEvent, PendingDecision } from "@cog/contracts";
 
-import { eventImportance } from "./mutations.js";
+import { isPerceivedEventStarter } from "./perception.js";
 import type { EngineState } from "./types.js";
 
 const PRIORITY: Record<PendingDecision["reason"], number> = {
@@ -60,16 +60,14 @@ export function computePendingDecisions(
         });
       }
     }
-    if (eventImportance(event) >= 6) {
-      for (const actorId of event.perceived_by) {
-        if (actorId !== event.actor_id) {
-          add({
-            actor_id: actorId,
-            reason: "perceived_event",
-            source_event_id: event.event_id,
-            not_before_tick: event.tick,
-          });
-        }
+    for (const actorId of event.perceived_by) {
+      if (isPerceivedEventStarter(event, actorId)) {
+        add({
+          actor_id: actorId,
+          reason: "perceived_event",
+          source_event_id: event.event_id,
+          not_before_tick: event.tick,
+        });
       }
     }
   }

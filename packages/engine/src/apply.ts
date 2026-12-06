@@ -32,6 +32,7 @@ import {
   staticGridFor,
 } from "./movement.js";
 import { SeededRng } from "./rng.js";
+import { runtimeWithCommittedPlanComplete } from "./plan-chain.js";
 import { characterById, locationAt, profileName } from "./state.js";
 import type {
   ApplyResult,
@@ -383,6 +384,11 @@ export function apply(
     : options.proposalId;
   const oldEventCount = state.events.length;
   const draft = beginBatch(state);
+  draft.runtime = runtimeWithCommittedPlanComplete(
+    draft,
+    validated.decision.trigger,
+    source,
+  );
 
   if (validated.actor.current_action?.interruptible === true) {
     releaseAction(

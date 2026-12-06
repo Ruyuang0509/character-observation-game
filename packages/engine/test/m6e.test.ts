@@ -415,6 +415,21 @@ describe("M6-E rules-only routine selection", () => {
       },
       runtime: {
         ...delivered.runtime,
+        planCompleteChains: {
+          ...(delivered.runtime.planCompleteChains ?? {}),
+          chr_xiaoqing: {
+            count: 0,
+            deadlineUsed: false,
+            lastResetEventSeq: delivered.events.find((event) =>
+              event.event_id === deliveryId)?.seq ?? 0,
+            starterEventId: deliveryId,
+            threadResetCauseEventIds: [],
+          },
+        },
+        planCompleteSourceOwners: {
+          ...(delivered.runtime.planCompleteSourceOwners ?? {}),
+          [deliveryId]: deliveryId,
+        },
         awaitingReply: urgent
           ? {}
           : {
@@ -894,6 +909,10 @@ describe("M6-E nod and deterministic stepping", () => {
       expect(path.world.rng_state).toBe(whole.world.rng_state);
       expect(path.runtime.entertainmentTolerance)
         .toEqual(whole.runtime.entertainmentTolerance);
+      expect(path.runtime.planCompleteChains)
+        .toEqual(whole.runtime.planCompleteChains);
+      expect(path.runtime.planCompleteBudget)
+        .toEqual(whole.runtime.planCompleteBudget);
       expect(path.pendingDecisions).toEqual(whole.pendingDecisions);
       expect(reservationAndHolderSnapshot(path))
         .toEqual(reservationAndHolderSnapshot(whole));
@@ -928,6 +947,7 @@ describe("M6-E nod and deterministic stepping", () => {
     expect(worldHash(single.world)).toBe(worldHash(whole.world));
     expect(single.world.rng_state).toBe(whole.world.rng_state);
     expect(single.pendingDecisions).toEqual(whole.pendingDecisions);
+    expect(single.runtime.planCompleteChains).toEqual(whole.runtime.planCompleteChains);
     expect(reservationAndHolderSnapshot(single)).toEqual(reservationAndHolderSnapshot(whole));
   });
 });

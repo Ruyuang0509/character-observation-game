@@ -8,6 +8,11 @@ import type {
 } from "@cog/contracts";
 
 import { nextEventChainHash, type CanonicalJsonValue } from "./hash.js";
+import { eventImportance, isPerceivedEventStarter } from "./perception.js";
+import {
+  planCompletePendingAllowed,
+  runtimeWithPlanCompleteReset,
+} from "./plan-chain.js";
 import { cloneState, profileName, stateHash } from "./state.js";
 import type { EngineState } from "./types.js";
 
@@ -81,37 +86,101 @@ export function replaceCharacter(
   };
 }
 
-export function addPending(draft: MutableEngineState, pending: PendingDecision): void {
-  const priorities: Record<PendingDecision["reason"], number> = {
-    addressed: 7,
-    interrupted: 6,
-    perceived_event: 5,
-    thread_beat: 4,
-    plan_complete: 3,
-    need_urgent: 2,
-    idle: 1,
+const PENDING_PRIORITY: Readonly<Record<PendingDecision["reason"], number>> = {
+  addressed: 7,
+  interrupted: 6,
+  perceived_event: 5,
+  thread_beat: 4,
+  plan_complete: 3,
+  need_urgent: 2,
+  idle: 1,
+};
+
+export interface EnqueuePendingDecisionOptions {
+  readonly busyUntil?: number | null;
+  /**
+   * Replay and save restoration temporarily put invalidated leases back beside
+   * queued work. A retained lease must not coalesce a later source.
+   */
+  readonly retainedLeasedSources?: ReadonlySet<string>;
+}
+
+function sortPendingDecisions(pending: readonly PendingDecision[]): PendingDecision[] {
+  return [...pending].sort((left, right) =>
+    PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+    left.not_before_tick - right.not_before_tick ||
+    left.actor_id.localeCompare(right.actor_id));
+}
+
+/**
+ * Applies the authoritative live enqueue order to an immutable state. Replay
+ * uses this too so superseded chain work is removed before duplicate checks.
+ */
+export function enqueuePendingDecision(
+  state: EngineState,
+  pending: PendingDecision,
+  options: EnqueuePendingDecisionOptions = {},
+): EngineState {
+  const runtime = runtimeWithPlanCompleteReset(state, pending);
+  const stateWithReset = runtime === state.runtime ? state : { ...state, runtime };
+  let queued = state.pendingDecisions.filter((candidate) =>
+    planCompletePendingAllowed(stateWithReset, candidate));
+  if (!planCompletePendingAllowed(stateWithReset, pending)) {
+    const pendingDecisions = sortPendingDecisions(queued);
+    return runtime === state.runtime &&
+        JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
+      ? state
+      : { ...state, runtime, pendingDecisions };
+  }
+
+  const busyUntil = options.busyUntil ?? null;
+  const deferred = busyUntil === null
+    ? pending
+    : { ...pending, not_before_tick: Math.max(pending.not_before_tick, busyUntil) };
+  const exactIndex = queued.findIndex((candidate) =>
+    candidate.actor_id === pending.actor_id &&
+    candidate.reason === pending.reason &&
+    candidate.source_event_id === pending.source_event_id);
+  if (exactIndex >= 0) {
+    const exact = queued[exactIndex];
+    if (exact !== undefined && busyUntil !== null && exact.not_before_tick < busyUntil) {
+      queued = queued.map((candidate, index) => index === exactIndex
+        ? { ...candidate, not_before_tick: busyUntil }
+        : candidate);
+    }
+  } else {
+    const duplicateIndex = queued.findIndex((candidate) =>
+      candidate.actor_id === pending.actor_id &&
+      candidate.reason === pending.reason &&
+      (candidate.source_event_id === null ||
+        !options.retainedLeasedSources?.has(candidate.source_event_id)));
+    if (duplicateIndex < 0) {
+      queued = [...queued, deferred];
+    } else {
+      const duplicate = queued[duplicateIndex];
+      if (duplicate !== undefined && busyUntil !== null && duplicate.not_before_tick < busyUntil) {
+        queued = queued.map((candidate, index) => index === duplicateIndex
+          ? { ...candidate, not_before_tick: busyUntil }
+          : candidate);
+      }
+    }
+  }
+
+  return {
+    ...state,
+    runtime,
+    pendingDecisions: sortPendingDecisions(queued),
   };
+}
+
+export function addPending(draft: MutableEngineState, pending: PendingDecision): void {
   const actor = draft.world.characters.find((entry) => entry.character_id === pending.actor_id);
   const busyUntil = actor?.current_action?.interruptible === false
     ? actor.current_action.end_tick
     : null;
-  const existingIndex = draft.pendingDecisions.findIndex((entry) =>
-    entry.actor_id === pending.actor_id && entry.reason === pending.reason);
-  const queued = existingIndex < 0
-    ? [
-        ...draft.pendingDecisions,
-        busyUntil === null
-          ? pending
-          : { ...pending, not_before_tick: Math.max(pending.not_before_tick, busyUntil) },
-      ]
-    : draft.pendingDecisions.map((entry, index) => index === existingIndex &&
-        busyUntil !== null && entry.not_before_tick < busyUntil
-      ? { ...entry, not_before_tick: busyUntil }
-      : entry);
-  draft.pendingDecisions = queued.sort((left, right) =>
-    priorities[right.reason] - priorities[left.reason] ||
-    left.not_before_tick - right.not_before_tick ||
-    left.actor_id.localeCompare(right.actor_id));
+  const enqueued = enqueuePendingDecision(draft, pending, { busyUntil });
+  draft.runtime = enqueued.runtime;
+  draft.pendingDecisions = enqueued.pendingDecisions;
 }
 
 /** Defers already-queued work when an actor starts a non-interruptible action. */
@@ -124,14 +193,6 @@ export function deferActorPendingDecisions(
     pending.actor_id === actorId && pending.not_before_tick < endTick
       ? { ...pending, not_before_tick: endTick }
       : pending);
-}
-
-export function eventImportance(event: CommittedEvent): number {
-  if (event.type === "knowledge_gained" || event.type === "relationship_changed") return 8;
-  if (event.type === "item_transferred" || event.type === "action_interrupted") return 6;
-  if (event.type === "utterance") return event.payload["shared_fact_id"] === null ? 4 : 8;
-  if (event.type === "environment_event") return 6;
-  return 3;
 }
 
 export function writeMemoriesForEvent(
@@ -169,9 +230,8 @@ export function writeMemoriesForEvent(
 }
 
 export function emitPerceivedTriggers(draft: MutableEngineState, event: CommittedEvent): void {
-  if (eventImportance(event) < 6) return;
   for (const characterId of event.perceived_by) {
-    if (characterId !== event.actor_id) {
+    if (isPerceivedEventStarter(event, characterId)) {
       addPending(draft, {
         actor_id: characterId,
         reason: "perceived_event",

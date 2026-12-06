@@ -423,11 +423,13 @@ async function resolveDecision(
   return fallback.newState;
 }
 
-function auditStateWithDistinctSources(): {
+function auditStateWithDistinctSources(
+  rulesetVersion: "rs_m6.3" | "rs_m6.2" = "rs_m6.3",
+): {
   readonly state: EngineState;
   readonly triggers: readonly [PendingDecision, PendingDecision];
 } {
-  const base = createBuiltInSample("audit-stale-lease");
+  const base = createBuiltInSample("audit-stale-lease", rulesetVersion);
   const sourceIds = ["evt_audit_000001", "evt_audit_000002"] as const;
   const events: CommittedEvent[] = sourceIds.map((eventId, index) => ({
     event_id: eventId,
@@ -510,140 +512,170 @@ describe("stale lease recovery audit", () => {
 
 describe("apt4.0 mock provider liveness", () => {
   it("advances a fixed-seed run without repeated NO_PATH or ILLEGAL_ACTION decisions", async () => {
-    const rawProvider = new MockProvider("normal");
-    const providerRequests: ProviderRequestRecord[] = [];
-    const provider: ProposalProvider & { readonly requestCount: number } = {
-      id: rawProvider.id,
-      get requestCount() {
-        return rawProvider.requestCount;
+    const trajectories = [
+      {
+        fixedSeed: "5f2c9a7e13b40d68",
+        rulesetVersion: "rs_m6.3",
+        runId: "run_builtinsample",
+        expectedStaleLeaseCounts: null,
       },
-      async request(context, repair) {
-        providerRequests.push({
-          decisionId: context.decision_id,
-          repairKind: repair?.kind ?? null,
-        });
-        return await rawProvider.request(context, repair);
+      {
+        fixedSeed: "5f2c9a7e13b40d68",
+        rulesetVersion: "rs_m6.2",
+        runId: "run_builtinsample",
+        expectedStaleLeaseCounts: null,
       },
-    };
-    const rejections: Rejection[] = [];
-    const staleLeaseAudits: StaleLeaseAudit[] = [];
-    let state = createBuiltInSample("5f2c9a7e13b40d68");
-    const initialTick = state.world.sim_tick;
-    const resumeTicks = [1086, 1092, 1487, 1610];
-    const resumeSnapshots = new Map<number, EngineState>();
-    let sequence = 0;
-    const nextSequence = (): number => {
-      sequence += 1;
-      return sequence;
-    };
-
-    while (state.world.sim_tick < initialTick + 600) {
-      if (resumeTicks.includes(state.world.sim_tick)) {
-        resumeSnapshots.set(state.world.sim_tick, structuredClone(state));
-      }
-      state = advance(state, 1, new SeededRng(state.world.rng_state)).newState;
-      const pending = state.pendingDecisions
-        .filter((entry) => entry.not_before_tick <= state.world.sim_tick)
-        .filter((entry) => state.world.characters.find((character) =>
-          character.character_id === entry.actor_id)?.current_action?.interruptible !== false)
-        .filter((entry, index, entries) =>
-          entries.findIndex((candidate) => candidate.actor_id === entry.actor_id) === index);
-      const opened: OpenDecision[] = [];
-      for (const next of pending) {
-        const issued = openDecision(state, next, nextSequence());
-        state = issued.state;
-        const result = await provider.request(issued.context);
-        if (result.kind !== "success") throw new Error(`mock request failed: ${result.kind}`);
-        const output = whitelistModelOutput(result.output);
-        if (output === null) throw new Error("mock request returned invalid output");
-        opened.push({ context: issued.context, pending: next, firstOutput: output });
-      }
-      for (const decision of opened) {
-        state = await resolveDecision(
-          state,
-          decision,
-          provider,
-          providerRequests,
-          rejections,
-          staleLeaseAudits,
-          nextSequence,
-        );
-      }
-    }
-
-    const repeatedRuleFailures = rejections.filter((rejection, index, entries) =>
-      (rejection.code === "NO_PATH" || rejection.code === "ILLEGAL_ACTION") &&
-      entries.some((candidate, candidateIndex) =>
-        candidateIndex < index &&
-        candidate.decisionId === rejection.decisionId &&
-        candidate.code === rejection.code));
-
-    expect(state.world.sim_tick - initialTick).toBe(600);
-    expect(state.events.length).toBeGreaterThan(100);
-    expect(state.events.some((event) => event.type === "utterance")).toBe(true);
-    expect(state.events.some((event) =>
-      event.type === "action_started" && event.payload["action_type"] === "move_to"),
-    ).toBe(true);
-    expect(provider.requestCount).toBeLessThan(900);
-    expect(rejections.length).toBeLessThanOrEqual(60);
-    expect(state.events.filter((event) =>
-      event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
-    ).toHaveLength(0);
-    expect(repeatedRuleFailures).toEqual([]);
-    const staleRejectionIndexes = rejections.flatMap((rejection, index) =>
-      rejection.code === "STALE_CONTEXT" ? [index] : []);
-    expect(staleLeaseAudits.map((audit) => audit.rejectionIndex)).toEqual(staleRejectionIndexes);
-    expect(new Set(staleLeaseAudits.map((audit) => audit.rejectionIndex)).size)
-      .toBe(staleLeaseAudits.length);
-    for (const audit of staleLeaseAudits) {
-      expect(audit.decisionId).toBe(rejections[audit.rejectionIndex]?.decisionId);
-    }
-    const staleLeaseCounts = {
-      retried: staleLeaseAudits.filter((audit) => audit.outcome === "retried").length,
-      superseded: staleLeaseAudits.filter((audit) => audit.outcome === "superseded").length,
-      dropped: staleLeaseAudits.filter((audit) => audit.outcome === "dropped").length,
-    };
-    expect(staleLeaseAudits.length).toBeGreaterThan(0);
-    expect(staleLeaseCounts.dropped).toBe(0);
-    expect(staleLeaseCounts.retried + staleLeaseCounts.superseded)
-      .toBe(staleLeaseAudits.length);
-    expect(staleLeaseCounts).toEqual({ retried: 5, superseded: 0, dropped: 0 });
-
-    expect([...resumeSnapshots.keys()]).toEqual(resumeTicks);
-    for (const [snapshotTick, snapshot] of resumeSnapshots) {
-      const originalActions = new Map(snapshot.world.characters.flatMap((entry) =>
-        entry.current_action === null
-          ? []
-          : [[entry.character_id, entry.current_action.started_event_id] as const]));
-      let resumed: EngineState = {
-        ...snapshot,
-        pendingDecisions: [
-          ...snapshot.pendingDecisions,
-          ...snapshot.world.characters.map((entry) => ({
-            actor_id: entry.character_id,
-            reason: "idle" as const,
-            source_event_id: null,
-            not_before_tick: snapshotTick + 500,
-          })),
-        ],
+      // Seed afd9d6906cdb1637040f89d14d363d08 under rs_m6.2 reaches a
+      // real shared-object conflict at tick 1316: Xiaoqing's fridge action
+      // commits before Wenwen's concurrently opened lease, which then retries.
+      // The map has no RNG tie in this window, while MockProvider hashes run_id
+      // through context_digest, so the run identity is pinned with the seed too.
+      {
+        fixedSeed: "afd9d6906cdb1637040f89d14d363d08",
+        rulesetVersion: "rs_m6.2",
+        runId: "run_afd9d6906cdb",
+        expectedStaleLeaseCounts: { retried: 1, superseded: 0, dropped: 0 },
+      },
+    ] as const;
+    for (const trajectory of trajectories) {
+      const { fixedSeed, rulesetVersion } = trajectory;
+      const rawProvider = new MockProvider("normal");
+      const providerRequests: ProviderRequestRecord[] = [];
+      const provider: ProposalProvider & { readonly requestCount: number } = {
+        id: rawProvider.id,
+        get requestCount() {
+          return rawProvider.requestCount;
+        },
+        async request(context, repair) {
+          providerRequests.push({
+            decisionId: context.decision_id,
+            repairKind: repair?.kind ?? null,
+          });
+          return await rawProvider.request(context, repair);
+        },
       };
-      let guard = 0;
-      while (guard < 240 && [...originalActions].some(([actorId, startedEventId]) =>
-        resumed.world.characters.find((entry) => entry.character_id === actorId)
-          ?.current_action?.started_event_id === startedEventId)) {
-        resumed = advance(resumed, 1, new SeededRng(resumed.world.rng_state)).newState;
-        guard += 1;
+      const rejections: Rejection[] = [];
+      const staleLeaseAudits: StaleLeaseAudit[] = [];
+      let state = createBuiltInSample(fixedSeed, rulesetVersion);
+      state = { ...state, world: { ...state.world, run_id: trajectory.runId } };
+      const initialTick = state.world.sim_tick;
+      const resumeTicks = [1086, 1092, 1487, 1610];
+      const resumeSnapshots = new Map<number, EngineState>();
+      let sequence = 0;
+      const nextSequence = (): number => {
+        sequence += 1;
+        return sequence;
+      };
+      while (state.world.sim_tick < initialTick + 600) {
+        if (resumeTicks.includes(state.world.sim_tick)) {
+          resumeSnapshots.set(state.world.sim_tick, structuredClone(state));
+        }
+        state = advance(state, 1, new SeededRng(state.world.rng_state)).newState;
+        const pending = state.pendingDecisions
+          .filter((entry) => entry.not_before_tick <= state.world.sim_tick)
+          .filter((entry) => state.world.characters.find((character) =>
+            character.character_id === entry.actor_id)?.current_action?.interruptible !== false)
+          .filter((entry, index, entries) =>
+            entries.findIndex((candidate) => candidate.actor_id === entry.actor_id) === index);
+        const opened: OpenDecision[] = [];
+        for (const next of pending) {
+          const issued = openDecision(state, next, nextSequence());
+          state = issued.state;
+          const result = await provider.request(issued.context);
+          if (result.kind !== "success") throw new Error(`mock request failed: ${result.kind}`);
+          const output = whitelistModelOutput(result.output);
+          if (output === null) throw new Error("mock request returned invalid output");
+          opened.push({ context: issued.context, pending: next, firstOutput: output });
+        }
+        for (const decision of opened) {
+          state = await resolveDecision(
+            state,
+            decision,
+            provider,
+            providerRequests,
+            rejections,
+            staleLeaseAudits,
+            nextSequence,
+          );
+        }
       }
-      expect(guard, `snapshot ${snapshotTick} did not settle`).toBeLessThan(240);
-      expect(resumed.events.slice(snapshot.events.length).filter((event) =>
+
+      const repeatedRuleFailures = rejections.filter((rejection, index, entries) =>
+        (rejection.code === "NO_PATH" || rejection.code === "ILLEGAL_ACTION") &&
+        entries.some((candidate, candidateIndex) =>
+          candidateIndex < index &&
+          candidate.decisionId === rejection.decisionId &&
+          candidate.code === rejection.code));
+
+      expect(state.world.sim_tick - initialTick).toBe(600);
+      expect(state.events.length).toBeGreaterThan(100);
+      expect(state.events.some((event) => event.type === "utterance")).toBe(true);
+      expect(state.events.some((event) =>
+        event.type === "action_started" && event.payload["action_type"] === "move_to"),
+      ).toBe(true);
+      expect(provider.requestCount).toBeLessThan(900);
+      expect(rejections.length).toBeLessThanOrEqual(60);
+      expect(state.events.filter((event) =>
         event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
-      ).toEqual([]);
-      const active = resumed.world.characters.filter((entry) => entry.status !== "away");
-      const grid = staticGridFor(resumed);
-      expect(active.every((entry) => isStaticWalkable(grid, entry.position)),
-        `snapshot ${snapshotTick} ended on a static blockage`).toBe(true);
-      expect(new Set(active.map((entry) => positionKey(entry.position))).size,
-        `snapshot ${snapshotTick} ended with a shared standing tile`).toBe(active.length);
+      ).toHaveLength(0);
+      expect(repeatedRuleFailures).toEqual([]);
+      const staleRejectionIndexes = rejections.flatMap((rejection, index) =>
+        rejection.code === "STALE_CONTEXT" ? [index] : []);
+      expect(staleLeaseAudits.map((audit) => audit.rejectionIndex)).toEqual(staleRejectionIndexes);
+      expect(new Set(staleLeaseAudits.map((audit) => audit.rejectionIndex)).size)
+        .toBe(staleLeaseAudits.length);
+      for (const audit of staleLeaseAudits) {
+        expect(audit.decisionId).toBe(rejections[audit.rejectionIndex]?.decisionId);
+      }
+      const staleLeaseCounts = {
+        retried: staleLeaseAudits.filter((audit) => audit.outcome === "retried").length,
+        superseded: staleLeaseAudits.filter((audit) => audit.outcome === "superseded").length,
+        dropped: staleLeaseAudits.filter((audit) => audit.outcome === "dropped").length,
+      };
+      expect(staleLeaseCounts.dropped).toBe(0);
+      expect(staleLeaseCounts.retried + staleLeaseCounts.superseded)
+        .toBe(staleLeaseAudits.length);
+      if (trajectory.expectedStaleLeaseCounts !== null) {
+        expect(staleLeaseAudits.length).toBeGreaterThan(0);
+        expect(staleLeaseCounts).toEqual(trajectory.expectedStaleLeaseCounts);
+      }
+
+      expect([...resumeSnapshots.keys()]).toEqual(resumeTicks);
+      for (const [snapshotTick, snapshot] of resumeSnapshots) {
+        const originalActions = new Map(snapshot.world.characters.flatMap((entry) =>
+          entry.current_action === null
+            ? []
+            : [[entry.character_id, entry.current_action.started_event_id] as const]));
+        let resumed: EngineState = {
+          ...snapshot,
+          pendingDecisions: [
+            ...snapshot.pendingDecisions,
+            ...snapshot.world.characters.map((entry) => ({
+              actor_id: entry.character_id,
+              reason: "idle" as const,
+              source_event_id: null,
+              not_before_tick: snapshotTick + 500,
+            })),
+          ],
+        };
+        let guard = 0;
+        while (guard < 240 && [...originalActions].some(([actorId, startedEventId]) =>
+          resumed.world.characters.find((entry) => entry.character_id === actorId)
+            ?.current_action?.started_event_id === startedEventId)) {
+          resumed = advance(resumed, 1, new SeededRng(resumed.world.rng_state)).newState;
+          guard += 1;
+        }
+        expect(guard, `snapshot ${snapshotTick} did not settle`).toBeLessThan(240);
+        expect(resumed.events.slice(snapshot.events.length).filter((event) =>
+          event.type === "action_interrupted" && event.payload["reason"] === "NO_PATH"),
+        ).toEqual([]);
+        const active = resumed.world.characters.filter((entry) => entry.status !== "away");
+        const grid = staticGridFor(resumed);
+        expect(active.every((entry) => isStaticWalkable(grid, entry.position)),
+          `snapshot ${snapshotTick} ended on a static blockage`).toBe(true);
+        expect(new Set(active.map((entry) => positionKey(entry.position))).size,
+          `snapshot ${snapshotTick} ended with a shared standing tile`).toBe(active.length);
+      }
     }
   }, 30_000);
 });

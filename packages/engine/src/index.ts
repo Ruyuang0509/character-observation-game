@@ -63,7 +63,49 @@ export {
   pathToRange,
   type GridMap,
 } from "./pathfinding.js";
+export {
+  eventImportance,
+  isPerceivedEventStarter,
+} from "./perception.js";
+export {
+  PLAN_COMPLETE_BUDGET_BURST,
+  PLAN_COMPLETE_BUDGET_CAPACITY_FIXED,
+  PLAN_COMPLETE_BUDGET_REFILL_PER_HOUR,
+  PLAN_COMPLETE_BUDGET_SCALE,
+  PLAN_COMPLETE_BUDGET_TICKS_PER_HOUR,
+  PLAN_COMPLETE_BUDGET_TOKEN_COST_FIXED,
+  PLAN_COMPLETE_CHAIN_LIMIT,
+  ensurePlanCompleteBudget,
+  initialPlanCompleteBudget,
+  isReplyDeadlineSource,
+  planCompleteChainFor,
+  planCompletePendingAllowed,
+  planCompleteSlotAvailable,
+  rebuildPlanCompleteBudget,
+  rebuildPlanCompleteChains,
+  replayPlanCompleteChains,
+  runtimeWithConsumedPlanCompleteBudget,
+  runtimeWithCommittedPlanComplete,
+  runtimeWithRefilledPlanCompleteBudget,
+  runtimeWithPlanCompleteReset,
+  runtimeWithPlanCompleteSourceOwner,
+  type PlanCompleteBudgetConsumption,
+  type PlanCompleteChainReplay,
+} from "./plan-chain.js";
+export {
+  CURRENT_RULESET_VERSION,
+  RULESETS,
+  isRulesetVersion,
+  rulesetParameters,
+  type PlanCompleteRules,
+  type RulesetParameters,
+  type RulesetVersion,
+} from "./rulesets.js";
 export { SeededRng } from "./rng.js";
+export {
+  enqueuePendingDecision,
+  type EnqueuePendingDecisionOptions,
+} from "./mutations.js";
 export {
   selectRoutine,
   type ProtectedRoutine,
@@ -104,6 +146,8 @@ export type {
   AdvanceResult,
   AppliedResult,
   ApplyResult,
+  ChainEndReason,
+  ChainEndReasonCounts,
   CreateStateOptions,
   ConversationSnapshot,
   DecisionRecord,
@@ -114,6 +158,9 @@ export type {
   EntertainmentToleranceState,
   InFlightAction,
   ItemRuntime,
+  PlanCompleteBudgetState,
+  PlanCompleteChainEntry,
+  PlanCompleteChainState,
   RejectedResult,
   RuleViolation,
 } from "./types.js";

@@ -35,6 +35,7 @@ import {
 import {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
+  CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
   advance,
@@ -45,14 +46,19 @@ import {
   createBuiltInSample,
   createEngineState,
   deferBusyPendingDecisions,
+  enqueuePendingDecision,
   entityVersion,
   isDecisionStale,
   isDramaticPendingDecision,
+  isPerceivedEventStarter,
   linesSinceSnapshot,
   issueDecision,
+  isRulesetVersion,
   nextEventChainHash,
+  planCompletePendingAllowed,
   readyPendingDecisions,
   rebuildEntertainmentTolerance,
+  replayPlanCompleteChains,
   sha256,
   stateHash,
   utf8Bytes,
@@ -61,6 +67,8 @@ import {
   type DecisionRecord,
   type EngineState,
   type InFlightAction,
+  type PlanCompleteChainReplay,
+  type RulesetVersion,
 } from "@cog/engine";
 
 import {
@@ -584,7 +592,10 @@ function normalizedDramaticPending(
   const seen = new Set<string>();
   const pending: PendingDecision[] = [];
   const legal = candidates
-    .filter((candidate) => isDramaticPendingDecision(candidate) && hasCommittedSource(state, candidate))
+    .filter((candidate) =>
+      isDramaticPendingDecision(candidate) &&
+      hasCommittedSource(state, candidate) &&
+      planCompletePendingAllowed(state, candidate))
     .sort((left, right) =>
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
       left.not_before_tick - right.not_before_tick ||
@@ -628,7 +639,9 @@ function storedDecisionHasCause(state: EngineState, decision: StoredDecision): b
     source_event_id: decision.context.trigger.source_event_id,
     not_before_tick: decision.issuedTick,
   };
-  return isDramaticPendingDecision(trigger) && hasCommittedSource(state, trigger);
+  return isDramaticPendingDecision(trigger) &&
+    hasCommittedSource(state, trigger) &&
+    planCompletePendingAllowed(state, trigger);
 }
 
 /** Put an invalidated lease's trigger back before removing its runtime record. */
@@ -725,7 +738,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     label,
     versions: {
       engine_version: "0.1.0",
-      ruleset_version: "rs_m6.1",
+      ruleset_version: run.state.runtime.rulesetVersion ?? CURRENT_RULESET_VERSION,
       content_version: run.state.worldConfig.content_version,
       prompt_template_version: "pt_char_action.1",
       log_template_version: "lt_zh_tw.1",
@@ -928,6 +941,7 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
 
 function rebuiltReplyWaits(
   snapshot: SaveSnapshot,
+  planReplay: PlanCompleteChainReplay,
 ): { readonly awaitingReply: NonNullable<EngineState["runtime"]["awaitingReply"]>; readonly due: PendingDecision[] } {
   const awaiting: Record<string, { untilTick: number; sourceEventId: string }> = {};
   for (const event of [...snapshot.events].sort((left, right) => left.seq - right.seq)) {
@@ -940,7 +954,8 @@ function rebuiltReplyWaits(
     }
     if (event.type === "action_completed" && event.actor_id !== null &&
         event.payload["action_type"] === "talk_to" &&
-        event.perceived_by.some((actorId) => actorId !== event.actor_id)) {
+        event.perceived_by.some((actorId) => actorId !== event.actor_id) &&
+        planReplay.continuationAllowedEventIds.has(event.event_id)) {
       awaiting[event.actor_id] = { untilTick: event.tick + 8, sourceEventId: event.event_id };
     }
   }
@@ -972,10 +987,25 @@ function eventActionIsInterruptible(snapshot: SaveSnapshot, event: CommittedEven
     ?.interruptible ?? true;
 }
 
-function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): PendingDecision[] {
-  const queue: PendingDecision[] = [];
+function rebuiltPendingFromEvents(
+  snapshot: SaveSnapshot,
+  state: EngineState,
+  planReplay: PlanCompleteChainReplay,
+  knownOpenLeaseSources: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
+): PendingDecision[] {
+  let queue: PendingDecision[] = [];
+  const inferredLeasedSources = new Set<string>();
+  const coalescedCandidates: Array<{
+    readonly blockedBySource: string;
+    readonly pending: PendingDecision;
+  }> = [];
   const busy = new Map<string, HistoricalBusyAction>();
   const events = [...state.events].sort((left, right) => left.seq - right.seq);
+  const eventsById = new Map(events.map((event) => [event.event_id, event]));
+  const eventuallyConsumedSources = new Set(events.flatMap((event) =>
+    event.type === "action_started" || event.type === "decision_fallback"
+      ? event.cause_event_ids
+      : []));
   const sortQueue = (): void => {
     queue.sort((left, right) =>
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
@@ -983,18 +1013,54 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
       left.actor_id.localeCompare(right.actor_id));
   };
   const add = (pending: PendingDecision): void => {
-    const existing = queue.find((entry) =>
-      entry.actor_id === pending.actor_id && entry.reason === pending.reason);
     const actorBusy = busy.get(pending.actor_id);
-    const deferred = actorBusy?.interruptible === false
-      ? { ...pending, not_before_tick: Math.max(pending.not_before_tick, actorBusy.endTick) }
-      : pending;
-    if (existing === undefined) queue.push(deferred);
-    else if (actorBusy?.interruptible === false && existing.not_before_tick < actorBusy.endTick) {
-      const index = queue.indexOf(existing);
-      queue[index] = { ...existing, not_before_tick: actorBusy.endTick };
+    const queuedForReason = queue.find((entry) =>
+      entry.actor_id === pending.actor_id &&
+      entry.reason === pending.reason &&
+      entry.source_event_id !== pending.source_event_id &&
+      (entry.source_event_id === null || !inferredLeasedSources.has(entry.source_event_id)));
+    const queuedSource = queuedForReason?.source_event_id;
+    const queuedEvent = queuedSource === null || queuedSource === undefined
+      ? undefined
+      : eventsById.get(queuedSource);
+    const pendingEvent = pending.source_event_id === null
+      ? undefined
+      : eventsById.get(pending.source_event_id);
+    // Portable history has no lease-open event. A later commit therefore does
+    // not prove that the first of two identical flickers was leased when the
+    // second arrived: live enqueue coalesces them if both were still queued.
+    // An exact local save can supply private evidence that the blocker was an
+    // open lease. A generic portable file cannot distinguish that boundary
+    // from two never-leased flickers, so its observable queued copy wins.
+    const coalescedPowerFlickers = pending.reason === "perceived_event" &&
+      queuedEvent?.type === "environment_event" &&
+      queuedEvent.payload["kind"] === "env_power_flicker" &&
+      pendingEvent?.type === "environment_event" &&
+      pendingEvent.payload["kind"] === "env_power_flicker";
+    const firstWasLeased = actorBusy?.interruptible !== false &&
+      queuedSource !== null &&
+      queuedSource !== undefined &&
+      eventuallyConsumedSources.has(queuedSource) &&
+      !coalescedPowerFlickers;
+    if (firstWasLeased) {
+      inferredLeasedSources.add(queuedSource);
     }
-    sortQueue();
+    queue = enqueuePendingDecision(
+      { ...state, pendingDecisions: queue },
+      pending,
+      {
+        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
+        retainedLeasedSources: inferredLeasedSources,
+      },
+    ).pendingDecisions;
+    if (queuedSource !== null &&
+        queuedSource !== undefined &&
+        !queue.some((candidate) =>
+          candidate.actor_id === pending.actor_id &&
+          candidate.reason === pending.reason &&
+          candidate.source_event_id === pending.source_event_id)) {
+      coalescedCandidates.push({ blockedBySource: queuedSource, pending });
+    }
   };
   const consume = (event: CommittedEvent): void => {
     if (event.actor_id === null || event.decision_id === null) return;
@@ -1010,7 +1076,12 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
         PENDING_PRIORITY[right.pending.reason] - PENDING_PRIORITY[left.pending.reason] ||
         left.pending.not_before_tick - right.pending.not_before_tick);
     const consumed = candidates[0];
-    if (consumed !== undefined) queue.splice(consumed.index, 1);
+    if (consumed !== undefined) {
+      if (consumed.pending.source_event_id !== null) {
+        inferredLeasedSources.delete(consumed.pending.source_event_id);
+      }
+      queue.splice(consumed.index, 1);
+    }
   };
 
   events.forEach((event, index) => {
@@ -1055,7 +1126,9 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
       busy.delete(event.actor_id);
       const spokeToSomeone = event.payload["action_type"] === "talk_to" &&
         event.perceived_by.some((actorId) => actorId !== event.actor_id);
-      if (event.payload["plan_completed"] === true && !spokeToSomeone) {
+      if (event.payload["plan_completed"] === true &&
+          !spokeToSomeone &&
+          planReplay.continuationAllowedEventIds.has(event.event_id)) {
         add({
           actor_id: event.actor_id,
           reason: "plan_complete",
@@ -1090,30 +1163,21 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
       }
     }
 
-    if (event.type === "item_transferred") {
-      for (const actorId of event.perceived_by) {
-        if (actorId !== event.actor_id) {
-          add({
-            actor_id: actorId,
-            reason: "perceived_event",
-            source_event_id: event.event_id,
-            not_before_tick: event.tick,
-          });
-        }
-      }
-    }
-
-    if (event.type === "environment_event" && event.source === "director" &&
-        event.payload["kind"] === "env_package_arrives") {
-      [...event.perceived_by]
-        .sort((left, right) => left.localeCompare(right))
-        .forEach((actorId, witnessIndex) => add({
+    const perceivedActors = [...event.perceived_by]
+      .filter((actorId) => isPerceivedEventStarter(event, actorId))
+      .sort((left, right) => left.localeCompare(right));
+    perceivedActors.forEach((actorId, witnessIndex) => {
+      add({
           actor_id: actorId,
           reason: "perceived_event",
           source_event_id: event.event_id,
-          not_before_tick: event.tick + witnessIndex,
-        }));
-    }
+          not_before_tick: event.tick +
+            (event.type === "environment_event" &&
+              event.payload["kind"] === "env_package_arrives"
+              ? witnessIndex
+              : 0),
+        });
+    });
 
     if (event.type === "thread_opened" || event.type === "thread_progressed") {
       const threadId = event.payload["thread_id"];
@@ -1128,28 +1192,46 @@ function rebuiltPendingFromEvents(snapshot: SaveSnapshot, state: EngineState): P
       }
     }
   });
-  return normalizedDramaticPending(state, queue);
+  for (const candidate of coalescedCandidates) {
+    if (!knownOpenLeaseSources.get(candidate.pending.actor_id)?.has(candidate.blockedBySource)) continue;
+    const blocker = queue.find((pending) =>
+      pending.actor_id === candidate.pending.actor_id &&
+      pending.source_event_id === candidate.blockedBySource);
+    if (blocker === undefined) continue;
+    inferredLeasedSources.add(candidate.blockedBySource);
+    const actorBusy = busy.get(candidate.pending.actor_id);
+    queue = enqueuePendingDecision(
+      { ...state, pendingDecisions: queue },
+      candidate.pending,
+      {
+        busyUntil: actorBusy?.interruptible === false ? actorBusy.endTick : null,
+        retainedLeasedSources: inferredLeasedSources,
+      },
+    ).pendingDecisions;
+  }
+  return normalizedDramaticPending(state, queue, inferredLeasedSources);
 }
 
 interface PortableRestoreRules {
   readonly restoreInFlight: typeof restoredInFlight;
   readonly rebuildPending: typeof rebuiltPendingFromEvents;
+  readonly rulesetVersion: RulesetVersion;
 }
 
 function portableRestoreRules(version: string): PortableRestoreRules {
-  switch (version) {
-    case "rs_m6.1":
-    case "rs_core.1": // Read compatibility for saves written before M6 got its own identifier.
-      return { restoreInFlight: restoredInFlight, rebuildPending: rebuiltPendingFromEvents };
-    default:
-      throw new AppError("VERSION_UNSUPPORTED");
-  }
+  if (!isRulesetVersion(version)) throw new AppError("VERSION_UNSUPPORTED");
+  return {
+    restoreInFlight: restoredInFlight,
+    rebuildPending: rebuiltPendingFromEvents,
+    rulesetVersion: version,
+  };
 }
 
 function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
   savedState?: EngineState,
+  knownOpenLeaseSources?: ReadonlyMap<string, ReadonlySet<string>>,
 ): EngineState {
   const rules = portableRestoreRules(snapshot.versions.ruleset_version);
   const privateState = savedStateMatchesSnapshot(savedState, snapshot) ? savedState : undefined;
@@ -1164,6 +1246,12 @@ function stateFromSnapshot(
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
+  const planReplay = replayPlanCompleteChains(
+    events,
+    snapshot.state.threads,
+    snapshot.state.sim_tick,
+    rules.rulesetVersion,
+  );
   const lastModelDecisionTick = Object.fromEntries(snapshot.profiles.flatMap((profile) => {
     const modelTicks = events
       .filter((event) => event.actor_id === profile.character_id && event.source === "model")
@@ -1186,7 +1274,7 @@ function stateFromSnapshot(
     ];
   }));
   const replyWaits = privateState === undefined
-    ? rebuiltReplyWaits(snapshot)
+    ? rebuiltReplyWaits(snapshot, planReplay)
     : { awaitingReply: privateState.runtime.awaitingReply ?? {}, due: [] };
   const restored: EngineState = {
     worldConfig: snapshot.world_config,
@@ -1204,17 +1292,34 @@ function stateFromSnapshot(
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
       entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
         rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      rulesetVersion: rules.rulesetVersion,
+      // Private saves persist the cache, but both same-run load and portable
+      // import deliberately verify it from committed action causes in order.
+      planCompleteChains: planReplay.state,
+      ...(planReplay.budget === undefined ? {} : { planCompleteBudget: planReplay.budget }),
+      planCompleteSourceOwners: planReplay.sourceOwnerByEventId,
+      ...(process.env["COG_DEBUG_CHAIN"] === "1" &&
+          privateState?.runtime.chainEndReasonCounts !== undefined
+        ? { chainEndReasonCounts: { ...privateState.runtime.chainEndReasonCounts } }
+        : {}),
       awaitingReply: replyWaits.awaitingReply,
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored), ...replyWaits.due]
+    ? [...rules.rebuildPending(snapshot, restored, planReplay, knownOpenLeaseSources), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
       ];
   const previouslyLeasedSources = new Set(privateState === undefined
-    ? []
+    ? pendingCandidates.flatMap((candidate, index) =>
+        candidate.source_event_id !== null &&
+          pendingCandidates.some((later, laterIndex) =>
+            laterIndex > index &&
+            later.actor_id === candidate.actor_id &&
+            later.reason === candidate.reason)
+          ? [candidate.source_event_id]
+          : [])
     : Object.values(privateState.runtime.decisions).flatMap((decision) =>
         decision.trigger.source_event_id === null ? [] : [decision.trigger.source_event_id]));
   return deferBusyPendingDecisions({
@@ -1233,6 +1338,15 @@ function selfCheckFailure(contract: string, errors: unknown): AppError {
     console.error("[cog-server] response failed its contract", contract, paths.slice(0, 10));
   }
   return new AppError("INTERNAL");
+}
+
+function printChainEndReasons(state: Pick<EngineState, "runtime">): void {
+  if (process.env["COG_DEBUG_CHAIN"] !== "1") return;
+  const counts = Object.fromEntries(
+    Object.entries(state.runtime.chainEndReasonCounts ?? {})
+      .sort(([left], [right]) => left.localeCompare(right)),
+  );
+  console.log("[chain-end] " + JSON.stringify(counts));
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
@@ -1499,6 +1613,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             { expiredDecisionIds },
           );
         }
+        printChainEndReasons(reconciledState);
         return response;
       }
       const advanced = advance(
@@ -1529,6 +1644,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         run.state.memories.length,
         { expiredDecisionIds },
       );
+      printChainEndReasons(advanced.newState);
       return response;
     }));
 
@@ -1670,6 +1786,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
+        });
+      }
+      if (!storedDecisionHasCause(run.state, decision)) {
+        throw new AppError("DECISION_EXPIRED", {
+          details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
       }
       if (
@@ -1849,10 +1970,28 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   app.post("/v1/saves/import", async (request, reply) => {
     const snapshot = validateBody<SaveSnapshot>("SaveSnapshot", request.body);
     if (!snapshotHistoryIsValid(snapshot)) throw new AppError("SCHEMA_INVALID");
+    const ownerId = playerId(request);
+    const localSnapshot = database.getSave(snapshot.save_id, ownerId);
+    const exactLocalExport = localSnapshot !== undefined &&
+      canonicalJson(localSnapshot as unknown as CanonicalJsonValue) ===
+        canonicalJson(snapshot as unknown as CanonicalJsonValue);
+    const localState = exactLocalExport
+      ? database.getSaveState(snapshot.save_id, ownerId)
+      : undefined;
+    const knownOpenLeaseSources = new Map<string, Set<string>>();
+    if (savedStateMatchesSnapshot(localState, snapshot)) {
+      for (const decision of Object.values(localState.runtime.decisions)) {
+        const sourceEventId = decision.trigger.source_event_id;
+        if (sourceEventId === null) continue;
+        const sources = knownOpenLeaseSources.get(decision.actorId) ?? new Set<string>();
+        sources.add(sourceEventId);
+        knownOpenLeaseSources.set(decision.actorId, sources);
+      }
+    }
     const runId = id("run");
     const saveId = id("sav");
     const createdAt = clock.now().toISOString();
-    const state = stateFromSnapshot(snapshot, runId);
+    const state = stateFromSnapshot(snapshot, runId, undefined, knownOpenLeaseSources);
     const importedSnapshot: SaveSnapshot = {
       ...snapshot,
       save_id: saveId,
@@ -1865,7 +2004,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (!saveSnapshotValidator(importedSnapshot) || !snapshotHistoryIsValid(importedSnapshot)) {
       throw new AppError("INTERNAL");
     }
-    database.importRun(runId, playerId(request), snapshot.seed, state, importedSnapshot, createdAt);
+    database.importRun(runId, ownerId, snapshot.seed, state, importedSnapshot, createdAt);
     reply.status(201);
     return { schema_version: "cog.v1", run_id: runId, save_id: saveId, state_hash: state.world.state_hash };
   });
@@ -1993,6 +2132,19 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         if (result.reason === "pending") {
           throw new AppError("RATE_LIMITED", {
             details: { run_id: run.runId, decision_id: decision.decisionId },
+          });
+        }
+        if (result.reason === "rate_cap") {
+          throw new AppError("RATE_LIMITED", {
+            details: { run_id: run.runId, decision_id: decision.decisionId },
+            ...(result.retryAfterMs === undefined
+              ? {}
+              : { retryAfterMs: result.retryAfterMs }),
+            violations: [{
+              code: "FIELD_COMBINATION",
+              path: "/budget/rate_cap",
+              detail: "model_call_rate_cap_400_per_30_minutes",
+            }],
           });
         }
         throw new AppError("RUN_BUDGET_EXHAUSTED", {

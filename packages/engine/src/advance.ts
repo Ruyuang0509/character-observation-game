@@ -3,11 +3,17 @@ import type {
   CommittedEvent,
   CurrentAction,
   NeedEffects,
+  PendingDecision,
   Position,
   WorldState,
 } from "@cog/contracts";
 
-import { actionCompletedText, movementTimingText } from "./activity-text.js";
+import {
+  actionCompletedText,
+  movementTimingText,
+  participantNames,
+  sharedMealCompanionIds,
+} from "./activity-text.js";
 import { isDramaticPendingDecision } from "./decision-reasons.js";
 import {
   ACTION_COMPLETED_PAYLOAD_VERSION,
@@ -31,6 +37,14 @@ import {
 } from "./movement.js";
 import { findPath } from "./pathfinding.js";
 import {
+  ensurePlanCompleteBudget,
+  planCompleteChainFor,
+  planCompletePendingAllowed,
+  runtimeWithConsumedPlanCompleteBudget,
+  runtimeWithRefilledPlanCompleteBudget,
+  runtimeWithPlanCompleteSourceOwner,
+} from "./plan-chain.js";
+import {
   addPending,
   beginBatch,
   clearAwaitingReply,
@@ -45,6 +59,7 @@ import {
   type MutableEngineState,
 } from "./mutations.js";
 import { SeededRng } from "./rng.js";
+import { CURRENT_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
 import {
   selectRoutine,
   selectRoutineToLocation,
@@ -60,9 +75,32 @@ import {
 import type {
   AdvanceOptions,
   AdvanceResult,
+  ChainEndReason,
   EngineState,
   InFlightAction,
 } from "./types.js";
+
+function chainDebugEnabled(): boolean {
+  const host = globalThis as {
+    readonly process?: { readonly env?: Readonly<Record<string, string | undefined>> };
+  };
+  return host.process?.env?.["COG_DEBUG_CHAIN"] === "1";
+}
+
+function recordChainEndReason(
+  draft: MutableEngineState,
+  reason: ChainEndReason,
+): void {
+  if (!chainDebugEnabled()) return;
+  const counts = draft.runtime.chainEndReasonCounts ?? {};
+  draft.runtime = {
+    ...draft.runtime,
+    chainEndReasonCounts: {
+      ...counts,
+      [reason]: (counts[reason] ?? 0) + 1,
+    },
+  };
+}
 
 function clampNeed(value: number): number {
   return Math.min(100, Math.max(0, value));
@@ -492,7 +530,8 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   const action = draft.runtime.inFlight[actorId];
   if (character === undefined || character.current_action === null || action === undefined) return null;
   const output = action.output;
-  const hadIntent = character.short_term_intent !== null;
+  const hadIntent = character.short_term_intent?.set_by_event_id ===
+    character.current_action.started_event_id;
   const perceivedBy = charactersInLocation(draft, character.location_id);
   let extraCause: string[] = [];
   let entertainmentKind: EntertainmentKind | null = null;
@@ -644,18 +683,79 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   clearAction(draft, actorId);
   const spokeToSomeone = output.action_type === "talk_to" &&
     perceivedBy.some((id) => id !== actorId);
-  if (spokeToSomeone) {
+  const continuation: PendingDecision = {
+    actor_id: actorId,
+    reason: "plan_complete",
+    source_event_id: completion.event_id,
+    not_before_tick: draft.world.sim_tick,
+  };
+  let continuationAvailable = false;
+  let unavailableReason: ChainEndReason | null = null;
+  if (spokeToSomeone || hadIntent) {
+    const chain = planCompleteChainFor(draft, actorId);
+    const rules = rulesetParameters(
+      draft.runtime.rulesetVersion ?? CURRENT_RULESET_VERSION,
+    ).planComplete;
+    const runtimeWithOwner = runtimeWithPlanCompleteSourceOwner(
+      draft,
+      actorId,
+      completion.event_id,
+    );
+    if (planCompletePendingAllowed({ runtime: runtimeWithOwner }, continuation)) {
+      const consumption = runtimeWithConsumedPlanCompleteBudget({
+        runtime: runtimeWithOwner,
+        world: draft.world,
+      });
+      if (consumption.consumed) {
+        draft.runtime = consumption.runtime;
+        continuationAvailable = true;
+      } else {
+        unavailableReason = "bucket_empty";
+      }
+    } else if (chain.starterEventId === null) {
+      unavailableReason = "no_starter";
+    } else if (chain.count >= rules.chainLimit) {
+      unavailableReason = "chain_limit";
+    } else if (rules.deadlineEndsChain && chain.deadlineUsed) {
+      unavailableReason = "deadline_used";
+    } else {
+      unavailableReason = "other";
+    }
+  }
+  let chainEndReason: ChainEndReason;
+  if (spokeToSomeone && continuationAvailable) {
     // Finishing a line is not finishing the plan: the speaker now waits for the
     // answer instead of racing the addressee for the next line (spec 5.2).
     setAwaitingReply(draft, actorId, completion.event_id);
+    chainEndReason = "awaiting_reply";
   } else if (hadIntent) {
     replaceCharacter(draft, actorId, (entry) => ({ ...entry, short_term_intent: null }));
-    addPending(draft, {
-      actor_id: actorId,
-      reason: "plan_complete",
-      source_event_id: completion.event_id,
-      not_before_tick: draft.world.sim_tick,
-    });
+    if (continuationAvailable) {
+      addPending(draft, continuation);
+      const queued = draft.pendingDecisions.some((pending) =>
+        pending.actor_id === actorId &&
+        pending.reason === "plan_complete" &&
+        pending.source_event_id === completion.event_id);
+      if (queued) {
+        chainEndReason = "queued";
+      } else {
+        const actor = characterById(draft, actorId);
+        chainEndReason = actor?.status !== "active" || actor.current_action !== null
+          ? "actor_busy_or_asleep"
+          : "other";
+      }
+    } else {
+      chainEndReason = unavailableReason ?? "other";
+    }
+  } else if (spokeToSomeone) {
+    chainEndReason = unavailableReason ?? "other";
+  } else {
+    chainEndReason = character.short_term_intent === null
+      ? "no_intent"
+      : "stale_intent_not_set_by_this_action";
+  }
+  if (action.source === "model") {
+    recordChainEndReason(draft, chainEndReason);
   }
   return completion;
 }
@@ -674,8 +774,20 @@ function routineLogText(
           character.status === "active" &&
           character.location_id === actor.location_id)
         .sort((left, right) => left.character_id.localeCompare(right.character_id))[0];
-  const activity = profileName(draft, actorId) + "開始" + selected.activityLabel +
-    "，目標是" + selected.targetLabel + "。";
+  const sharedMealCompanions = selected.output.action_type === "interact_with" &&
+      selected.output.affordance_id === "aff_share_table"
+    ? sharedMealCompanionIds(draft, actorId, selected.output)
+    : null;
+  const activity = sharedMealCompanions === null
+    ? profileName(draft, actorId) + "開始" + selected.activityLabel +
+      "，目標是" + selected.targetLabel + "。"
+    : (sharedMealCompanions.length === 0
+        ? profileName(draft, actorId)
+        : participantNames(draft, actorId, sharedMealCompanions)) +
+      "開始" +
+      (selected.path.length <= 1 ? "" : "前往") +
+      (sharedMealCompanions.length === 0 ? "吃東西" : "一起吃東西") +
+      "，目標是" + selected.targetLabel + "。";
   return nodTarget === undefined
     ? activity
     : activity + "途中向" + profileName(draft, nodTarget.character_id) + "點了點頭。";
@@ -1023,11 +1135,14 @@ export function advance(
   if (!Number.isInteger(ticks) || ticks < 0) throw new Error("ticks must be a non-negative integer.");
   if (ticks === 0) return { events: [], newState: deferBusyPendingDecisions(state) };
   const oldEventCount = state.events.length;
-  const prepared = ensureEntertainmentTolerance(deferBusyPendingDecisions(state));
+  const prepared = ensurePlanCompleteBudget(
+    ensureEntertainmentTolerance(deferBusyPendingDecisions(state)),
+  );
   const draft = beginBatch(prepared);
   let currentRng = rng;
   for (let count = 0; count < ticks; count += 1) {
     draft.world = { ...draft.world, sim_tick: draft.world.sim_tick + 1 };
+    draft.runtime = runtimeWithRefilledPlanCompleteBudget(draft, draft.world.sim_tick);
     decayEntertainmentTolerance(draft, draft.world.sim_tick);
     updateNeeds(draft);
     reconcileReservations(draft);
@@ -1056,18 +1171,26 @@ export function advance(
       const awaiting = draft.runtime.awaitingReply?.[character.character_id];
       if (awaiting !== undefined) {
         if (draft.world.sim_tick < awaiting.untilTick) continue;
-        // Nobody answered: let the speaker decide again (say more, or move on).
+        // Nobody answered. A deadline may consume one remaining slot, but it
+        // never reopens a capped chain.
         clearAwaitingReply(draft, character.character_id);
-        if (character.short_term_intent !== null) {
+        const sourceCompletion = draft.events.find((event) =>
+          event.event_id === awaiting.sourceEventId && event.type === "action_completed");
+        if (character.short_term_intent !== null && sourceCompletion?.cause_event_ids.some(
+          (eventId) => eventId === character.short_term_intent?.set_by_event_id,
+        ) === true) {
           replaceCharacter(draft, character.character_id, (entry) => ({ ...entry, short_term_intent: null }));
         }
-        addPending(draft, {
+        const deadline: PendingDecision = {
           actor_id: character.character_id,
           reason: "plan_complete",
           source_event_id: awaiting.sourceEventId,
           not_before_tick: draft.world.sim_tick,
-        });
-        continue;
+        };
+        if (planCompletePendingAllowed(draft, deadline)) {
+          addPending(draft, deadline);
+          continue;
+        }
       }
       // A waiting co-witness is below reply deadlines and urgent needs in the
       // behaviour tree. It may hold only otherwise-scheduled routine work.

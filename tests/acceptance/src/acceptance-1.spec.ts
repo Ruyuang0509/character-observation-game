@@ -39,6 +39,19 @@ interface RunSummary {
   sim_tick: number;
   state_hash: string;
   event_count: number;
+  state: SnapshotShape["state"];
+}
+
+interface DiagnosticEvent extends EventShape {
+  readonly source: string;
+  readonly decision_id: string | null;
+  readonly perceived_by: string[];
+}
+
+interface LeaseTrigger {
+  readonly actorId: string;
+  readonly reason: string;
+  readonly sourceEventId: string | null;
 }
 
 interface ConsoleError {
@@ -74,22 +87,145 @@ async function runSummary(page: Page): Promise<RunSummary> {
   });
 }
 
-async function committedEvents(page: Page): Promise<EventShape[]> {
+async function committedEvents(page: Page): Promise<DiagnosticEvent[]> {
   return await page.evaluate(async () => {
     const runId = window.__cog?.currentRunId;
     if (runId === undefined || runId === null) throw new Error("目前沒有遊戲局。");
-    const committed: EventShape[] = [];
+    const committed: DiagnosticEvent[] = [];
     let afterSeq = 0;
     while (true) {
       const response = await fetch(`/v1/runs/${runId}/events?after_seq=${afterSeq}&limit=500`);
       if (!response.ok) throw new Error(`讀取事件失敗：HTTP ${response.status}`);
-      const body = await response.json() as { events: EventShape[]; next_after_seq: number };
+      const body = await response.json() as { events: DiagnosticEvent[]; next_after_seq: number };
       committed.push(...body.events);
       if (body.events.length < 500) return committed;
       if (body.next_after_seq <= afterSeq) throw new Error("事件分頁沒有向前推進。");
       afterSeq = body.next_after_seq;
     }
   });
+}
+
+const MOVEMENT_TELEMETRY_KINDS = new Set([
+  "movement_timing",
+  "movement_waited",
+  "path_rerouted",
+]);
+
+function isPerceivedReset(event: DiagnosticEvent, actorId: string): boolean {
+  if (!event.perceived_by.includes(actorId) || event.actor_id === actorId) return false;
+  if (event.type === "item_transferred") return true;
+  if (event.type !== "environment_event") return false;
+  const kind = event.payload["kind"];
+  return typeof kind !== "string" || !MOVEMENT_TELEMETRY_KINDS.has(kind);
+}
+
+function committedPlanDiagnostics(
+  events: readonly DiagnosticEvent[],
+  leaseTriggers: ReadonlyMap<string, LeaseTrigger>,
+  threads: SnapshotShape["state"]["threads"],
+): {
+  readonly longestByActor: ReadonlyMap<string, number>;
+  readonly planCompleteBySource: ReadonlyMap<string, number>;
+} {
+  const ordered = [...events].sort((left, right) => left.seq - right.seq);
+  const byId = new Map(ordered.map((event) => [event.event_id, event]));
+  const replacementInterruptions = new Set<string>();
+  for (const interrupted of ordered) {
+    if (interrupted.type !== "action_interrupted" ||
+        interrupted.actor_id === null ||
+        interrupted.decision_id === null) continue;
+    if (ordered.some((later) =>
+      later.seq > interrupted.seq &&
+      later.state_version === interrupted.state_version &&
+      later.type === "action_started" &&
+      later.actor_id === interrupted.actor_id &&
+      later.decision_id === interrupted.decision_id)) {
+      replacementInterruptions.add(interrupted.event_id);
+    }
+  }
+  const externalThreadCause = (threadEvent: DiagnosticEvent): DiagnosticEvent | undefined => {
+    const visited = new Set<string>();
+    const candidates: DiagnosticEvent[] = [];
+    const visit = (event: DiagnosticEvent): void => {
+      if (visited.has(event.event_id)) return;
+      visited.add(event.event_id);
+      for (const causeId of event.cause_event_ids) {
+        const cause = byId.get(causeId);
+        if (cause === undefined) continue;
+        if (cause.type === "thread_opened" || cause.type === "thread_progressed") visit(cause);
+        else candidates.push(cause);
+      }
+    };
+    visit(threadEvent);
+    return candidates.sort((left, right) => right.seq - left.seq)[0];
+  };
+
+  const currentByActor = new Map<string, number>();
+  const longestByActor = new Map<string, number>();
+  const planCompleteBySource = new Map<string, number>();
+  const seenThreadCauses = new Map<string, Set<string>>();
+  const reset = (actorId: string): void => {
+    currentByActor.set(actorId, 0);
+  };
+
+  for (const event of ordered) {
+    if (event.type === "utterance") {
+      const addressees = event.payload["addressee_ids"];
+      if (Array.isArray(addressees)) {
+        for (const actorId of addressees) if (typeof actorId === "string") reset(actorId);
+      }
+    }
+    if (event.type === "action_interrupted" &&
+        event.actor_id !== null &&
+        !replacementInterruptions.has(event.event_id)) {
+      reset(event.actor_id);
+    }
+    for (const actorId of event.perceived_by) {
+      if (isPerceivedReset(event, actorId)) reset(actorId);
+    }
+    if (event.type === "thread_opened" || event.type === "thread_progressed") {
+      const threadId = event.payload["thread_id"];
+      const thread = typeof threadId === "string"
+        ? threads.find((candidate) => candidate.thread_id === threadId)
+        : undefined;
+      const external = externalThreadCause(event);
+      if (thread !== undefined && external !== undefined) {
+        for (const actorId of thread.participant_ids) {
+          const seen = seenThreadCauses.get(actorId) ?? new Set<string>();
+          if (seen.has(external.event_id)) continue;
+          seen.add(external.event_id);
+          seenThreadCauses.set(actorId, seen);
+          reset(actorId);
+        }
+      }
+    }
+
+    if (event.type !== "action_started" ||
+        event.source !== "model" ||
+        event.actor_id === null ||
+        event.decision_id === null) continue;
+    const trigger = leaseTriggers.get(event.decision_id);
+    if (trigger?.reason !== "plan_complete" || trigger.actorId !== event.actor_id) continue;
+    const next = (currentByActor.get(event.actor_id) ?? 0) + 1;
+    currentByActor.set(event.actor_id, next);
+    longestByActor.set(event.actor_id, Math.max(longestByActor.get(event.actor_id) ?? 0, next));
+
+    const completion = trigger.sourceEventId === null
+      ? undefined
+      : byId.get(trigger.sourceEventId);
+    const witnessedTalkCompletion = completion?.type === "action_completed" &&
+      completion.actor_id !== null &&
+      completion.payload["action_type"] === "talk_to" &&
+      completion.perceived_by.some((actorId) => actorId !== completion.actor_id);
+    const sourceKind = witnessedTalkCompletion
+      ? "候答逾時"
+      : completion?.type === "action_completed" &&
+          completion.payload["plan_completed"] === true
+        ? "完成本次打算"
+        : "無法分類";
+    planCompleteBySource.set(sourceKind, (planCompleteBySource.get(sourceKind) ?? 0) + 1);
+  }
+  return { longestByActor, planCompleteBySource };
 }
 
 test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", async ({ page, context }) => {
@@ -103,7 +239,7 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   const handled4xxResponses = new Map<string, number>();
   const responseInspections: Array<Promise<void>> = [];
   // decision_id -> the trigger the server recorded when it issued the lease.
-  const leaseTriggers = new Map<string, { reason: string; sourceEventId: string | null }>();
+  const leaseTriggers = new Map<string, LeaseTrigger>();
   // One entry per proposal POST, i.e. per provider request whose output reached the server.
   const proposalDecisionIds: string[] = [];
 
@@ -139,6 +275,7 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
           if (!isRecord(body) || typeof body["decision_id"] !== "string") return;
           const trigger = isRecord(body["trigger"]) ? body["trigger"] : null;
           leaseTriggers.set(body["decision_id"], {
+            actorId: typeof body["actor_id"] === "string" ? body["actor_id"] : "(unknown)",
             reason: typeof trigger?.["reason"] === "string" ? trigger["reason"] : "(none)",
             sourceEventId: typeof trigger?.["source_event_id"] === "string" ? trigger["source_event_id"] : null,
           });
@@ -246,6 +383,18 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   }
   const reasonCounts = Object.fromEntries([...byReason.entries()].sort(([left], [right]) => left.localeCompare(right)));
   console.info(`[驗收 1] 提案 ${proposalDecisionIds.length} 筆（供應商請求 ${providerCalls} 次），依租約起因：${JSON.stringify(reasonCounts)}，無法對應租約 ${unattributed} 筆`);
+  const planDiagnostics = committedPlanDiagnostics(events, leaseTriggers, progressed.state.threads);
+  console.info(`[驗收 1] plan_complete 依來源：${JSON.stringify(Object.fromEntries(
+    [...planDiagnostics.planCompleteBySource.entries()]
+      .sort(([left], [right]) => left.localeCompare(right)),
+  ))}`);
+  console.info(`[驗收 1] 每位角色最長 plan_complete 鏈：${JSON.stringify(Object.fromEntries(
+    [...planDiagnostics.longestByActor.entries()]
+      .sort(([left], [right]) => left.localeCompare(right)),
+  ))}`);
+  const advancedGameHours = (progressed.sim_tick - initial.sim_tick) / 60;
+  const requestsPerGameHour = advancedGameHours === 0 ? 0 : providerCalls / advancedGameHours;
+  console.info(`[驗收 1] 每遊戲小時模型請求：${requestsPerGameHour.toFixed(2)}`);
   console.info(`[驗收 1] 有已提交來源事件的戲劇起因請求：${dramaticWithCommittedSource}`);
   expect(dramaticWithCommittedSource).toBeGreaterThanOrEqual(MIN_DRAMATIC_REQUESTS);
 

@@ -8,7 +8,9 @@ import type {
 } from "@cog/contracts";
 
 import { canonicalJson, EMPTY_EVENT_CHAIN_HASH, sha256, type CanonicalJsonValue } from "./hash.js";
+import { initialPlanCompleteBudget } from "./plan-chain.js";
 import { SeededRng } from "./rng.js";
+import { CURRENT_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
 import type { CreateStateOptions, EngineState } from "./types.js";
 
 export function cloneState(state: EngineState): EngineState {
@@ -27,6 +29,7 @@ export function withStateHash(state: EngineState): EngineState {
 }
 
 export function createEngineState(options: CreateStateOptions): EngineState {
+  const rulesetVersion = options.rulesetVersion ?? CURRENT_RULESET_VERSION;
   const rng = new SeededRng(options.seed);
   const relationships = options.worldConfig.initial_relationships.map((entry) => ({ ...entry })) as Relationship[];
   const objects = options.worldConfig.scene.objects.map((object) => ({
@@ -99,6 +102,11 @@ export function createEngineState(options: CreateStateOptions): EngineState {
       // uses a model-decision cooldown.
       lastModelDecisionTick: {},
       entertainmentTolerance: {},
+      rulesetVersion,
+      planCompleteChains: {},
+      ...(rulesetParameters(rulesetVersion).planComplete.bucketBurst > 0
+        ? { planCompleteBudget: initialPlanCompleteBudget(options.worldConfig.time.start_tick, rulesetVersion) }
+        : {}),
       awaitingReply: {},
     },
   };

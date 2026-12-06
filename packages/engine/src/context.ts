@@ -11,6 +11,10 @@ import { canonicalJson, sha256, type CanonicalJsonValue } from "./hash.js";
 import { selectMemories } from "./memory.js";
 import { pathToRange } from "./pathfinding.js";
 import {
+  planCompletePendingAllowed,
+  runtimeWithPlanCompleteReset,
+} from "./plan-chain.js";
+import {
   canActorDecideNow,
   characterById,
   computeReadSet,
@@ -54,6 +58,9 @@ function requiredDramaticTrigger(
     pending.not_before_tick === trigger.not_before_tick);
   if (!isPending) {
     throw new Error("The dramatic decision trigger does not match pending work.");
+  }
+  if (!planCompletePendingAllowed(state, trigger)) {
+    throw new Error("The plan_complete chain has no remaining model-decision slot.");
   }
   return trigger;
 }
@@ -413,13 +420,14 @@ export function issueDecision(
       state.world.characters.map((character) => [character.character_id, { ...character.position }]),
     ),
   };
+  const runtime = runtimeWithPlanCompleteReset(state, trigger);
   return {
     context,
     newState: {
       ...state,
       runtime: {
-        ...state.runtime,
-        decisions: { ...state.runtime.decisions, [context.decision_id]: record },
+        ...runtime,
+        decisions: { ...runtime.decisions, [context.decision_id]: record },
       },
       pendingDecisions: state.pendingDecisions.filter((pending) =>
         pending.actor_id !== trigger.actor_id ||

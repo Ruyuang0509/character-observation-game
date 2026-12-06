@@ -23,7 +23,7 @@ function affordanceLabel(state: EngineState, output: ModelOutput): string {
 
 const SHARED_MEAL_AFFORDANCE_ID = "aff_share_table";
 
-function sharedMealCompanionIds(
+export function sharedMealCompanionIds(
   state: EngineState,
   actorId: string,
   output: ModelOutput,
@@ -40,7 +40,7 @@ function sharedMealCompanionIds(
     .sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
 }
 
-function participantNames(
+export function participantNames(
   state: EngineState,
   actorId: string,
   companionIds: readonly string[],
