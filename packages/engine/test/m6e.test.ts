@@ -911,6 +911,8 @@ describe("M6-E nod and deterministic stepping", () => {
         .toEqual(whole.runtime.entertainmentTolerance);
       expect(path.runtime.planCompleteChains)
         .toEqual(whole.runtime.planCompleteChains);
+      expect(path.runtime.planCompleteBudget)
+        .toEqual(whole.runtime.planCompleteBudget);
       expect(path.pendingDecisions).toEqual(whole.pendingDecisions);
       expect(reservationAndHolderSnapshot(path))
         .toEqual(reservationAndHolderSnapshot(whole));

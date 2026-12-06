@@ -169,6 +169,9 @@ export interface BudgetStatus {
   readonly availableTokens: number;
 }
 
+export const MODEL_CALL_RATE_CAP = 400;
+export const MODEL_CALL_RATE_WINDOW_MS = 30 * 60 * 1_000;
+
 export interface BudgetReservationRecord {
   readonly runId: string;
   readonly requestId: string;
@@ -229,9 +232,11 @@ export type ReserveBudgetResult =
         | "pending"
         | "insufficient_balance"
         | "exhausted"
+        | "rate_cap"
         | "decision_allowance"
         | "transport_retry";
       readonly status: BudgetStatus;
+      readonly retryAfterMs?: number;
     };
 
 export interface BudgetActualUsage {
@@ -292,12 +297,20 @@ function monotonicUsage(previous: UsageReport, reported: UsageReport): UsageRepo
 }
 
 function parseRun(row: RunRow): StoredRun {
+  const parsedState = JSON.parse(row.state_json) as EngineState;
+  // A persisted state without a private ruleset marker predates rs_m6.3.
+  const state = parsedState.runtime.rulesetVersion === undefined
+    ? {
+        ...parsedState,
+        runtime: { ...parsedState.runtime, rulesetVersion: "rs_m6.2" as const },
+      }
+    : parsedState;
   return {
     runId: row.run_id,
     playerId: row.player_id,
     seed: row.seed,
     lockEpoch: row.lock_epoch,
-    state: JSON.parse(row.state_json) as EngineState,
+    state,
     usage: JSON.parse(row.usage_json) as UsageReport,
     createdAt: row.created_at,
     timelineId: row.timeline_id,
@@ -528,6 +541,8 @@ export class GameDatabase {
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
         FOREIGN KEY (decision_id) REFERENCES decisions(decision_id)
       );
+      CREATE INDEX IF NOT EXISTS budget_requests_run_created
+        ON budget_requests(run_id, created_at);
     `);
     this.ensureColumn("decisions", "reason", "TEXT");
     this.ensureColumn("decisions", "source_event_id", "TEXT");
@@ -879,6 +894,32 @@ export class GameDatabase {
     return Math.max(initial.count, this.decisionFailureAttempts(runId, decisionId));
   }
 
+  private rollingPermitStatusUnsafe(
+    runId: string,
+    createdAt: string,
+  ): { readonly reached: boolean; readonly retryAfterMs: number } {
+    const nowMs = Date.parse(createdAt);
+    if (!Number.isFinite(nowMs)) throw new RangeError("Budget reservation time must be ISO-8601.");
+    const cutoff = new Date(nowMs - MODEL_CALL_RATE_WINDOW_MS).toISOString();
+    const row = this.raw.prepare(
+      "SELECT COUNT(*) AS permit_count, MIN(created_at) AS oldest_created_at " +
+      "FROM budget_requests WHERE run_id = ? AND created_at > ?",
+    ).get(runId, cutoff) as {
+      permit_count: number;
+      oldest_created_at: string | null;
+    };
+    if (row.permit_count < MODEL_CALL_RATE_CAP) {
+      return { reached: false, retryAfterMs: 0 };
+    }
+    const oldestMs = row.oldest_created_at === null ? nowMs : Date.parse(row.oldest_created_at);
+    return {
+      reached: true,
+      retryAfterMs: Number.isFinite(oldestMs)
+        ? Math.max(1, oldestMs + MODEL_CALL_RATE_WINDOW_MS - nowMs)
+        : MODEL_CALL_RATE_WINDOW_MS,
+    };
+  }
+
   reserveBudget(
     reservation: NewBudgetReservation,
     maxDecisionCalls: number,
@@ -912,6 +953,18 @@ export class GameDatabase {
             existingRetry.count > 0) {
           return { kind: "unavailable", reason: "transport_retry", status: before };
         }
+      }
+      const rolling = this.rollingPermitStatusUnsafe(
+        reservation.runId,
+        reservation.createdAt,
+      );
+      if (rolling.reached) {
+        return {
+          kind: "unavailable",
+          reason: "rate_cap",
+          status: before,
+          retryAfterMs: rolling.retryAfterMs,
+        };
       }
       if (before.availableCalls < 1 ||
           before.availableUsdNanos < reservation.reservedUsdNanos ||

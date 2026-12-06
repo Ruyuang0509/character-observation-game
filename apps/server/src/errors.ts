@@ -44,6 +44,7 @@ export class AppError extends Error {
   readonly violations: ContractRuleViolation[];
   readonly details: ErrorDetails;
   readonly attemptsLeft: number;
+  readonly retryAfterMs: number | undefined;
 
   constructor(
     code: ErrorCode,
@@ -51,6 +52,7 @@ export class AppError extends Error {
       readonly violations?: readonly ContractRuleViolation[];
       readonly details?: ErrorDetails;
       readonly attemptsLeft?: number;
+      readonly retryAfterMs?: number;
     } = {},
   ) {
     super(POLICIES[code].message);
@@ -58,6 +60,7 @@ export class AppError extends Error {
     this.violations = [...(options.violations ?? [])];
     this.details = options.details ?? {};
     this.attemptsLeft = options.attemptsLeft ?? 0;
+    this.retryAfterMs = options.retryAfterMs;
   }
 }
 
@@ -85,7 +88,11 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
       http_status: policy.status,
       message: policy.message,
       retryable: policy.retryable,
-      retry_hint: { kind: policy.hint, attempts_left: error.attemptsLeft },
+      retry_hint: {
+        kind: policy.hint,
+        attempts_left: error.attemptsLeft,
+        ...(error.retryAfterMs === undefined ? {} : { retry_after_ms: error.retryAfterMs }),
+      },
       violations: error.violations.slice(0, 20) as ErrorResponse["error"]["violations"],
       ...details,
     },

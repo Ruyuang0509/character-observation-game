@@ -35,6 +35,7 @@ import {
 import {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
+  CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
   advance,
@@ -51,6 +52,7 @@ import {
   isPerceivedEventStarter,
   linesSinceSnapshot,
   issueDecision,
+  isRulesetVersion,
   nextEventChainHash,
   planCompletePendingAllowed,
   readyPendingDecisions,
@@ -65,6 +67,7 @@ import {
   type EngineState,
   type InFlightAction,
   type PlanCompleteChainReplay,
+  type RulesetVersion,
 } from "@cog/engine";
 
 import {
@@ -734,7 +737,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     label,
     versions: {
       engine_version: "0.1.0",
-      ruleset_version: "rs_m6.2",
+      ruleset_version: run.state.runtime.rulesetVersion ?? CURRENT_RULESET_VERSION,
       content_version: run.state.worldConfig.content_version,
       prompt_template_version: "pt_char_action.1",
       log_template_version: "lt_zh_tw.1",
@@ -1144,17 +1147,16 @@ function rebuiltPendingFromEvents(
 interface PortableRestoreRules {
   readonly restoreInFlight: typeof restoredInFlight;
   readonly rebuildPending: typeof rebuiltPendingFromEvents;
+  readonly rulesetVersion: RulesetVersion;
 }
 
 function portableRestoreRules(version: string): PortableRestoreRules {
-  switch (version) {
-    case "rs_m6.2":
-    case "rs_m6.1":
-    case "rs_core.1": // Read compatibility for saves written before M6 got its own identifier.
-      return { restoreInFlight: restoredInFlight, rebuildPending: rebuiltPendingFromEvents };
-    default:
-      throw new AppError("VERSION_UNSUPPORTED");
-  }
+  if (!isRulesetVersion(version)) throw new AppError("VERSION_UNSUPPORTED");
+  return {
+    restoreInFlight: restoredInFlight,
+    rebuildPending: rebuiltPendingFromEvents,
+    rulesetVersion: version,
+  };
 }
 
 function stateFromSnapshot(
@@ -1175,7 +1177,12 @@ function stateFromSnapshot(
       knownFactIds.has(factId))),
   };
   const events = snapshot.events.map((event) => ({ ...event, run_id: runId }));
-  const planReplay = replayPlanCompleteChains(events, snapshot.state.threads);
+  const planReplay = replayPlanCompleteChains(
+    events,
+    snapshot.state.threads,
+    snapshot.state.sim_tick,
+    rules.rulesetVersion,
+  );
   const lastModelDecisionTick = Object.fromEntries(snapshot.profiles.flatMap((profile) => {
     const modelTicks = events
       .filter((event) => event.actor_id === profile.character_id && event.source === "model")
@@ -1216,10 +1223,16 @@ function stateFromSnapshot(
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
       entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
         rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      rulesetVersion: rules.rulesetVersion,
       // Private saves persist the cache, but both same-run load and portable
       // import deliberately verify it from committed action causes in order.
       planCompleteChains: planReplay.state,
+      ...(planReplay.budget === undefined ? {} : { planCompleteBudget: planReplay.budget }),
       planCompleteSourceOwners: planReplay.sourceOwnerByEventId,
+      ...(process.env["COG_DEBUG_CHAIN"] === "1" &&
+          privateState?.runtime.chainEndReasonCounts !== undefined
+        ? { chainEndReasonCounts: { ...privateState.runtime.chainEndReasonCounts } }
+        : {}),
       awaitingReply: replyWaits.awaitingReply,
     },
   };
@@ -1249,6 +1262,15 @@ function selfCheckFailure(contract: string, errors: unknown): AppError {
     console.error("[cog-server] response failed its contract", contract, paths.slice(0, 10));
   }
   return new AppError("INTERNAL");
+}
+
+function printChainEndReasons(state: Pick<EngineState, "runtime">): void {
+  if (process.env["COG_DEBUG_CHAIN"] !== "1") return;
+  const counts = Object.fromEntries(
+    Object.entries(state.runtime.chainEndReasonCounts ?? {})
+      .sort(([left], [right]) => left.localeCompare(right)),
+  );
+  console.log("[chain-end] " + JSON.stringify(counts));
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
@@ -1515,6 +1537,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             { expiredDecisionIds },
           );
         }
+        printChainEndReasons(reconciledState);
         return response;
       }
       const advanced = advance(
@@ -1545,6 +1568,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         run.state.memories.length,
         { expiredDecisionIds },
       );
+      printChainEndReasons(advanced.newState);
       return response;
     }));
 
@@ -2014,6 +2038,19 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         if (result.reason === "pending") {
           throw new AppError("RATE_LIMITED", {
             details: { run_id: run.runId, decision_id: decision.decisionId },
+          });
+        }
+        if (result.reason === "rate_cap") {
+          throw new AppError("RATE_LIMITED", {
+            details: { run_id: run.runId, decision_id: decision.decisionId },
+            ...(result.retryAfterMs === undefined
+              ? {}
+              : { retryAfterMs: result.retryAfterMs }),
+            violations: [{
+              code: "FIELD_COMBINATION",
+              path: "/budget/rate_cap",
+              detail: "model_call_rate_cap_400_per_30_minutes",
+            }],
           });
         }
         throw new AppError("RUN_BUDGET_EXHAUSTED", {
