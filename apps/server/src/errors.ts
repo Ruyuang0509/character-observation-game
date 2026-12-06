@@ -8,7 +8,7 @@ type ContractRuleViolation = ErrorResponse["error"]["violations"][number];
 export type ErrorDetails = Partial<Pick<
   ErrorResponse["error"],
   "run_id" | "decision_id" | "proposal_id" | "current_state_version" |
-  "request_issue" | "restore_issues"
+  "request_issue" | "budget_failure" | "restore_issues"
 >>;
 
 interface ErrorPolicy {
@@ -93,6 +93,10 @@ export function errorResponse(error: AppError, requestId: string): ErrorResponse
         error.details.request_issue.code === "FIELD_COMBINATION" &&
         error.details.request_issue.request_pointer.startsWith("/")
       ? { request_issue: error.details.request_issue }
+      : {}),
+    ...(error.details.budget_failure !== undefined &&
+        error.details.budget_failure.blocked_by.length > 0
+      ? { budget_failure: error.details.budget_failure }
       : {}),
     ...(error.details.restore_issues !== undefined && error.details.restore_issues.length > 0
       ? { restore_issues: error.details.restore_issues }

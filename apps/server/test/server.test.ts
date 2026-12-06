@@ -5,8 +5,14 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { validateContract } from "@cog/contracts";
 import type {
   ActionProposal,
+  AdvanceResponse,
+  BudgetLimitsResponse,
+  BudgetPermitResponse,
+  BudgetReport,
+  BudgetSettlementResponse,
   CommittedEvent,
   CommitResult,
   CreateRunRequest,
@@ -36,6 +42,7 @@ import {
   issueDecision,
   nextEventChainHash,
   runtimeWithPlanCompleteReset,
+  sha256,
   stateHash,
   utf8Bytes,
   withStateHash,
@@ -369,6 +376,33 @@ function authoritativeReservation(
     maxOutputTokens,
     // Reservation uses the most expensive possible input path (cache write).
     reservedUsdNanos: inputTokensUpperBound * 125 + maxOutputTokens * 500,
+  };
+}
+
+function negotiatedPermitBody(
+  context: DecisionContext,
+  bodyDigest = "sha256:" + "b".repeat(64),
+): Record<string, unknown> {
+  const bodyByteLength = utf8Bytes(canonicalJson(
+    context as unknown as CanonicalJsonValue,
+  )).length;
+  return {
+    schema_version: "cog.v1",
+    dispatch: {
+      cause_id: "sha256:" + sha256(canonicalJson(
+        context.trigger as unknown as CanonicalJsonValue,
+      )),
+      semantic_attempt: 1,
+      transport_order: 1,
+      body_digest: bodyDigest,
+    },
+    decision_id: context.decision_id,
+    model: "claude-haiku-5-5",
+    price_table_version: "anthropic-2026-12-05",
+    request_variant: "initial",
+    retry_of_request_id: null,
+    input_tokens_upper_bound: bodyByteLength + 4_096,
+    max_output_tokens: context.trigger.reason === "thread_beat" ? 1_500 : 400,
   };
 }
 
@@ -5392,6 +5426,416 @@ describe("Milestone 3 HTTP API", () => {
     },
   );
 
+  it("validates the paid decision negotiation request and response with generated contracts", async () => {
+    const { app, client } = await startServer({ semanticAttemptLimit: 3 });
+    const { runId, epoch } = await createRun(client, "wld_contract_decision");
+    queueDramatic(app, runId, "chr_xiaoqing");
+    const request = {
+      schema_version: "cog.v1",
+      actor_id: "chr_xiaoqing",
+      kind: "character_action",
+    };
+    expect(validateContract("DecisionRequest", request)).toBe(true);
+    const opened = await client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      request,
+      epoch,
+    );
+    expect(opened.response.status).toBe(201);
+    expect(opened.response.headers.get("x-cog-paid-dispatch")).toBe("1");
+    expect(opened.response.headers.get("x-cog-cause-id")).toBe(
+      "sha256:" + sha256(canonicalJson(opened.body.trigger as unknown as CanonicalJsonValue)),
+    );
+    expect(validateContract("DecisionContext", opened.body)).toBe(true);
+  });
+
+  it("validates GET budget as a generated BudgetReport", async () => {
+    const { client } = await startServer();
+    const { runId } = await createRun(client, "wld_contract_budget_get");
+    const report = await client.json<BudgetReport>("/v1/runs/" + runId + "/budget");
+    expect(report.response.status).toBe(200);
+    expect(validateContract("BudgetReport", report.body)).toBe(true);
+    expect(report.body.thresholds).toEqual({
+      warning_limits: [],
+      exhausted_limits: [],
+      hard_stopped: false,
+      awaiting_resume: false,
+      waiting_for_settlement: false,
+    });
+  });
+
+  it("validates budget limits PUT request and response with generated contracts", async () => {
+    const { client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_contract_budget_limits");
+    const request = {
+      schema_version: "cog.v1",
+      max_calls: 5,
+      max_usd: 0.5,
+      max_tokens: 2_000_000,
+    };
+    expect(validateContract("BudgetLimitsRequest", request)).toBe(true);
+    const response = await client.put<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/limits",
+      request,
+      epoch,
+    );
+    expect(response.response.status).toBe(200);
+    expect(validateContract("BudgetLimitsResponse", response.body)).toBe(true);
+  });
+
+  it("validates paid permit PUT request and response with generated contracts", async () => {
+    const { client } = await startServer({
+      semanticAttemptLimit: 3,
+      leaseSeconds: 3_600,
+    });
+    const { runId, epoch } = await createRun(client, "wld_contract_budget_permit");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const request = negotiatedPermitBody(context);
+    expect(validateContract("BudgetPermitRequest", request)).toBe(true);
+    const response = await client.put<BudgetPermitResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-contract-permit",
+      request,
+      epoch,
+    );
+    expect(response.response.status).toBe(200);
+    expect(response.body.dispatch_authorized).toBe(true);
+    expect(validateContract("BudgetPermitResponse", response.body)).toBe(true);
+  });
+
+  it("validates owner-only settlement PUT request and response with generated contracts", async () => {
+    const { client } = await startServer({
+      semanticAttemptLimit: 3,
+      leaseSeconds: 3_600,
+    });
+    const { runId, epoch } = await createRun(client, "wld_contract_budget_settlement");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const digest = "sha256:" + "d".repeat(64);
+    const permitRequest = negotiatedPermitBody(context, digest);
+    const permit = await client.put<BudgetPermitResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-contract-settle",
+      permitRequest,
+      epoch,
+    );
+    expect(permit.response.status).toBe(200);
+    const request = {
+      schema_version: "cog.v1",
+      status: "settled",
+      receipt: {
+        body_digest: digest,
+        provider_response_id: "msg_contract_settle",
+        outcome: "complete",
+      },
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+    };
+    expect(validateContract("BudgetSettlementRequest", request)).toBe(true);
+    const takeover = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + runId + "/claim",
+      {},
+    );
+    expect(takeover.response.status).toBe(200);
+    const response = await client.put<BudgetSettlementResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-contract-settle/settlement",
+      request,
+    );
+    expect(response.response.status).toBe(200);
+    expect(validateContract("BudgetSettlementResponse", response.body)).toBe(true);
+  });
+
+  it("validates budget resume response with the generated BudgetLimitsResponse", async () => {
+    const { client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_contract_budget_resume");
+    const zero = await client.put<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/limits",
+      {
+        schema_version: "cog.v1",
+        max_calls: 0,
+        max_usd: 0.5,
+        max_tokens: 2_000_000,
+      },
+      epoch,
+    );
+    expect(zero.body.thresholds?.hard_stopped).toBe(true);
+    const raised = await client.put<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/limits",
+      {
+        schema_version: "cog.v1",
+        max_calls: 5,
+        max_usd: 0.5,
+        max_tokens: 2_000_000,
+      },
+      epoch,
+    );
+    expect(raised.body.thresholds).toMatchObject({
+      hard_stopped: false,
+      awaiting_resume: true,
+    });
+    const resumed = await client.post<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/resume",
+      {},
+      epoch,
+    );
+    expect(resumed.response.status).toBe(200);
+    expect(validateContract("BudgetLimitsResponse", resumed.body)).toBe(true);
+    expect(resumed.body.thresholds).toMatchObject({
+      hard_stopped: false,
+      awaiting_resume: false,
+      waiting_for_settlement: false,
+    });
+  });
+
+  it("warns on the fourth of five calls, sends the fifth, and refuses the sixth", async () => {
+    const { app, client } = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 5, maxUsd: 10, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_budget_five_calls");
+    const contexts = [
+      await decision(client, runId, epoch, "chr_xiaoqing"),
+      await decision(client, runId, epoch, "chr_azhe"),
+    ];
+    const requestFor = (call: number) => ({
+      schema_version: "cog.v1" as const,
+      decision_id: contexts[call <= 3 ? 0 : 1]!.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+    });
+    let fourth: BudgetPermitResponse | undefined;
+    let fifth: BudgetPermitResponse | undefined;
+    for (let call = 1; call <= 5; call += 1) {
+      const response = await client.put<BudgetPermitResponse>(
+        "/v1/runs/" + runId + "/budget/requests/req-five-" + String(call).padStart(3, "0"),
+        requestFor(call),
+        epoch,
+      );
+      expect(response.response.status).toBe(200);
+      expect(response.body.dispatch_authorized).toBe(true);
+      if (call === 4) fourth = response.body;
+      if (call === 5) fifth = response.body;
+    }
+    expect(fourth?.budget.thresholds?.warning_limits).toContain("calls");
+    expect(fourth?.budget.thresholds?.hard_stopped).toBe(false);
+    expect(fifth?.budget.thresholds).toMatchObject({
+      exhausted_limits: ["calls"],
+      hard_stopped: true,
+      awaiting_resume: true,
+    });
+    const sixth = await client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-five-006",
+      requestFor(6),
+      epoch,
+    );
+    expectError(sixth, "RUN_BUDGET_EXHAUSTED", 429);
+    expect(sixth.body.error.budget_failure).toEqual({
+      reason: "exhausted",
+      blocked_by: ["calls"],
+    });
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(5);
+  });
+
+  it("warns at 80% USD using settled plus reserved spend", async () => {
+    const { app, client } = await startServer({ leaseSeconds: 3_600 });
+    const { runId, epoch } = await createRun(client, "wld_budget_usd_warning");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const authorization = authoritativeReservation(context);
+    app.gameDatabase.raw.prepare(
+      "UPDATE run_budgets SET max_usd_nanos = ? WHERE run_id = ?",
+    ).run(Math.floor(authorization.reservedUsdNanos * 5 / 4), runId);
+    const permit = await client.put<BudgetPermitResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-usd-warning",
+      {
+        schema_version: "cog.v1",
+        decision_id: context.decision_id,
+        model: "claude-haiku-5-5",
+        price_table_version: "anthropic-2026-12-05",
+        input_tokens_upper_bound: 1,
+        max_output_tokens: 1,
+      },
+      epoch,
+    );
+    expect(permit.response.status).toBe(200);
+    expect(permit.body.budget.used).toMatchObject({
+      settled_usd: 0,
+      reserved_usd: authorization.reservedUsdNanos / 1_000_000_000,
+    });
+    expect(permit.body.budget.thresholds?.warning_limits).toContain("usd");
+    expect(permit.body.budget.thresholds?.hard_stopped).toBe(false);
+  });
+
+  it.each([
+    {
+      label: "USD",
+      dimension: "usd" as const,
+      limits: { maxUsdNanos: 20_000, maxTokens: 1_000_000 },
+    },
+    {
+      label: "token",
+      dimension: "tokens" as const,
+      limits: { maxUsdNanos: 1_000_000_000, maxTokens: 120 },
+    },
+  ])("hard-stops with the named $label dimension before other limits", async ({ dimension, limits }) => {
+    const { app, client } = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 10, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_budget_first_" + dimension);
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const permitBody = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+    };
+    const path = "/v1/runs/" + runId + "/budget/requests/req-first-" + dimension;
+    expect((await client.put(path, permitBody, epoch)).response.status).toBe(200);
+    app.gameDatabase.raw.prepare(
+      "UPDATE run_budgets SET max_usd_nanos = ?, max_tokens = ? WHERE run_id = ?",
+    ).run(limits.maxUsdNanos, limits.maxTokens, runId);
+    const settled = await client.put<BudgetSettlementResponse>(
+      path + "/settlement",
+      {
+        schema_version: "cog.v1",
+        status: "settled",
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 0,
+        cache_write_input_tokens: 0,
+      },
+    );
+    expect(settled.response.status).toBe(200);
+    expect(settled.body.budget.thresholds).toMatchObject({
+      exhausted_limits: [dimension],
+      hard_stopped: true,
+      awaiting_resume: true,
+    });
+    const refused = await client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-after-" + dimension,
+      permitBody,
+      epoch,
+    );
+    expectError(refused, "RUN_BUDGET_EXHAUSTED", 429);
+    expect(refused.body.error.budget_failure).toEqual({
+      reason: "exhausted",
+      blocked_by: [dimension],
+    });
+  });
+
+  it("freezes a hard-stopped run while save/export work, then resumes only after an explicit resume", async () => {
+    const { client } = await startServer();
+    const { runId, epoch } = await createRun(client, "wld_budget_hard_stop_resume");
+    const before = await client.json<{ sim_tick: number; state_version: number; state_hash: string }>(
+      "/v1/runs/" + runId,
+    );
+    const zero = await client.put<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/limits",
+      {
+        schema_version: "cog.v1",
+        max_calls: 0,
+        max_usd: 0.5,
+        max_tokens: 2_000_000,
+      },
+      epoch,
+    );
+    expect(zero.body.thresholds).toMatchObject({
+      exhausted_limits: ["calls"],
+      hard_stopped: true,
+      awaiting_resume: true,
+    });
+    const stopped = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(stopped.body).toMatchObject({
+      stopped_by: "budget",
+      sim_tick: before.body.sim_tick,
+      state_version: before.body.state_version,
+      state_hash: before.body.state_hash,
+      events: [],
+    });
+    const save = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "hard stop remains saveable" },
+      epoch,
+    );
+    expect(save.response.status).toBe(201);
+    const exported = await client.json<SaveSnapshot>(
+      "/v1/saves/" + save.body.save_id + "/export?format=portable",
+    );
+    expect(exported.response.status).toBe(200);
+    expect(exported.body.run_id).toBe(runId);
+
+    const raised = await client.put<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/limits",
+      {
+        schema_version: "cog.v1",
+        max_calls: 5,
+        max_usd: 0.5,
+        max_tokens: 2_000_000,
+      },
+      epoch,
+    );
+    expect(raised.body.thresholds).toMatchObject({
+      hard_stopped: false,
+      awaiting_resume: true,
+    });
+    const stillStopped = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(stillStopped.body.stopped_by).toBe("budget");
+    const resumed = await client.post<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/resume",
+      {},
+      epoch,
+    );
+    expect(resumed.body.thresholds?.awaiting_resume).toBe(false);
+    const advanced = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    expect(advanced.body.stopped_by).not.toBe("budget");
+    expect(advanced.body.sim_tick).toBeGreaterThan(before.body.sim_tick);
+  });
+
+  it("revokes an existing paid lease with 204 when the budget becomes zero", async () => {
+    const { app, client } = await startServer({ leaseSeconds: 3_600 });
+    const { runId, epoch } = await createRun(client, "wld_budget_zero_revokes");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    expect(app.gameDatabase.getOpenDecision(runId, context.actor_id)).toBeDefined();
+    await client.put(
+      "/v1/runs/" + runId + "/budget/limits",
+      {
+        schema_version: "cog.v1",
+        max_calls: 0,
+        max_usd: 0.5,
+        max_tokens: 2_000_000,
+      },
+      epoch,
+    );
+    const revoked = await client.post(
+      "/v1/runs/" + runId + "/decisions",
+      {
+        schema_version: "cog.v1",
+        actor_id: context.actor_id,
+        kind: "character_action",
+      },
+      epoch,
+    );
+    expect(revoked.response.status).toBe(204);
+    expect(app.gameDatabase.getOpenDecision(runId, context.actor_id)).toBeUndefined();
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(0);
+  });
+
   it("atomically caps a run at 400 permits per rolling 30 minutes", async () => {
     let now = Date.parse("2026-12-06T00:00:00.000Z");
     const clock: ServerClock = { now: () => new Date(now) };
@@ -5487,6 +5931,78 @@ describe("Milestone 3 HTTP API", () => {
     expect(afterBoundary.response.status).toBe(200);
     expect(afterBoundary.body["dispatch_authorized"]).toBe(true);
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(401);
+  });
+
+  it("applies the rolling 400-permit cap across runs owned by the same player", async () => {
+    let now = Date.parse("2026-12-06T00:00:00.000Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({
+      clock,
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 600, maxUsd: 1_000, maxTokens: 100_000_000 },
+    });
+    const firstRun = await createRun(client, "wld_household_cap_first");
+    const firstContext = await decision(
+      client,
+      firstRun.runId,
+      firstRun.epoch,
+      "chr_xiaoqing",
+    );
+    const bodyFor = (decisionId: string) => ({
+      schema_version: "cog.v1",
+      decision_id: decisionId,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+    });
+    const firstRequestId = "req-household-cap-base";
+    expect((await client.put(
+      "/v1/runs/" + firstRun.runId + "/budget/requests/" + firstRequestId,
+      bodyFor(firstContext.decision_id),
+      firstRun.epoch,
+    )).response.status).toBe(200);
+    seedHistoricalPermits(
+      app,
+      firstRun.runId,
+      firstContext.decision_id,
+      firstRequestId,
+      399,
+      new Date(now).toISOString(),
+      "household",
+    );
+
+    const secondRun = await createRun(client, "wld_household_cap_second");
+    const secondContext = await decision(
+      client,
+      secondRun.runId,
+      secondRun.epoch,
+      "chr_azhe",
+    );
+    const secondPath =
+      "/v1/runs/" + secondRun.runId + "/budget/requests/req-household-cap-second";
+    const capped = await client.put<ErrorResponse>(
+      secondPath,
+      bodyFor(secondContext.decision_id),
+      secondRun.epoch,
+    );
+    expectError(capped, "RATE_LIMITED", 429);
+    expect(capped.body.error.retry_hint).toEqual({
+      kind: "wait_and_retry",
+      retry_after_ms: 30 * 60 * 1_000,
+      attempts_left: 0,
+    });
+    expect(app.gameDatabase.budgetRequests(secondRun.runId)).toHaveLength(0);
+
+    now += 30 * 60 * 1_000;
+    const admitted = await client.put<BudgetPermitResponse>(
+      secondPath,
+      bodyFor(secondContext.decision_id),
+      secondRun.epoch,
+    );
+    expect(admitted.response.status).toBe(200);
+    expect(admitted.body.dispatch_authorized).toBe(true);
+    expect(app.gameDatabase.budgetRequests(secondRun.runId)).toHaveLength(1);
   });
 
   it("computes retry_after_ms from the 400th newest permit in an overfull ledger", async () => {
@@ -5804,6 +6320,12 @@ describe("Milestone 3 HTTP API", () => {
         retry_of_request_id: null,
         state: "usage_unknown",
         reserved_usd: reservedUsd,
+        reserved_tokens: authorization.inputTokensUpperBound + authorization.maxOutputTokens,
+        pricing_evidence: {
+          price_table_version: "anthropic-2026-12-05",
+          rate_source: "pinned",
+          token_source: "unknown",
+        },
         actual_usd: null,
       },
     ]);
@@ -5991,6 +6513,77 @@ describe("Milestone 3 HTTP API", () => {
     expect(app.gameDatabase.budgetStatus(keyRun.runId).usedCalls).toBe(2);
   });
 
+  it("requires a separate chained permit for a provider transport retry", async () => {
+    const { app, client } = await startServer({
+      semanticAttemptLimit: 3,
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 1_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_provider_retry_chain");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const bodyDigest = "sha256:" + "7".repeat(64);
+    const initialBody = negotiatedPermitBody(context, bodyDigest);
+    const initialRequestId = "req-provider-retry-initial";
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/" + initialRequestId;
+    const initial = await client.put<BudgetPermitResponse>(initialPath, initialBody, epoch);
+    expect(initial.response.status).toBe(200);
+    expect(initial.body.dispatch_authorized).toBe(true);
+
+    const limited = await client.put<BudgetSettlementResponse>(
+      initialPath + "/settlement",
+      {
+        schema_version: "cog.v1",
+        status: "usage_unknown",
+        receipt: {
+          body_digest: bodyDigest,
+          provider_response_id: "msg_provider_retry_limited",
+          outcome: "rate_limited",
+        },
+      },
+    );
+    expect(limited.response.status).toBe(200);
+    expect(limited.body.status).toBe("usage_unknown");
+
+    const initialDispatch = initialBody["dispatch"] as Record<string, unknown>;
+    const retryBody = {
+      ...initialBody,
+      dispatch: { ...initialDispatch, transport_order: 2 },
+      request_variant: "provider_retry",
+      retry_of_request_id: initialRequestId,
+    };
+    expect(validateContract("BudgetPermitRequest", retryBody)).toBe(true);
+    const retryPath =
+      "/v1/runs/" + runId + "/budget/requests/req-provider-retry-transport";
+    const retry = await client.put<BudgetPermitResponse>(retryPath, retryBody, epoch);
+    expect(retry.response.status).toBe(200);
+    expect(retry.body).toMatchObject({
+      dispatch_authorized: true,
+      authorization: {
+        request_variant: "provider_retry",
+        retry_of_request_id: initialRequestId,
+        dispatch: {
+          semantic_attempt: 1,
+          transport_order: 2,
+          body_digest: bodyDigest,
+        },
+      },
+    });
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(2);
+
+    const replay = await client.put<BudgetPermitResponse>(retryPath, retryBody, epoch);
+    expect(replay.response.status).toBe(200);
+    expect(replay.body.dispatch_authorized).toBe(false);
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(2);
+
+    const sibling = await client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-provider-retry-sibling",
+      retryBody,
+      epoch,
+    );
+    expectError(sibling, "ATTEMPTS_EXHAUSTED", 409);
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(2);
+  });
+
   it("atomically distinguishes a pending last-dollar hold from exhausted spend", async () => {
     const { app, client } = await startServer({
       leaseSeconds: 3_600,
@@ -6029,11 +6622,16 @@ describe("Milestone 3 HTTP API", () => {
     expect([left.response.status, right.response.status].sort()).toEqual([200, 429]);
     const refused = left.response.status === 429 ? left : right;
     expect((refused.body as ErrorResponse).error.code).toBe("RATE_LIMITED");
+    expect((refused.body as ErrorResponse).error.budget_failure).toEqual({
+      reason: "pending",
+      blocked_by: ["usd"],
+    });
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
     const status = app.gameDatabase.budgetStatus(runId);
     expect(status.usedCalls).toBe(1);
     expect(status.settledUsdNanos + status.reservedUsdNanos).toBe(authorization.reservedUsdNanos);
     expect(status.settledUsdNanos + status.reservedUsdNanos).toBeLessThanOrEqual(status.maxUsdNanos);
+    expect(status.waitingForSettlement).toBe(true);
     const winningRequest = left.response.status === 200 ? "req-m6-race-a" : "req-m6-race-b";
     const refusedRequest = left.response.status === 429 ? "req-m6-race-a" : "req-m6-race-b";
     const settlement = await client.put<Record<string, unknown>>(
@@ -6056,6 +6654,10 @@ describe("Milestone 3 HTTP API", () => {
     );
     expectError(exhausted, "RUN_BUDGET_EXHAUSTED", 429);
     expect(exhausted.body.error.violations).toContainEqual(expect.objectContaining({ detail: "exhausted" }));
+    expect(exhausted.body.error.budget_failure).toEqual({
+      reason: "exhausted",
+      blocked_by: ["usd"],
+    });
 
     const tokenOnly = await createRun(client, "wld_m6_budget_token_race");
     const tokenContext = await decision(client, tokenOnly.runId, tokenOnly.epoch, "chr_xiaoqing");
@@ -6083,6 +6685,10 @@ describe("Milestone 3 HTTP API", () => {
     expect([tokenLeft.response.status, tokenRight.response.status].sort()).toEqual([200, 429]);
     const tokenRefused = tokenLeft.response.status === 429 ? tokenLeft : tokenRight;
     expect((tokenRefused.body as ErrorResponse).error.code).toBe("RATE_LIMITED");
+    expect((tokenRefused.body as ErrorResponse).error.budget_failure).toEqual({
+      reason: "pending",
+      blocked_by: ["tokens"],
+    });
     expect(app.gameDatabase.budgetRequests(tokenOnly.runId)).toHaveLength(1);
     const tokenStatus = app.gameDatabase.budgetStatus(tokenOnly.runId);
     expect(tokenStatus.usedCalls).toBe(1);
@@ -6119,6 +6725,81 @@ describe("Milestone 3 HTTP API", () => {
     expect(tokenExhausted.body.error.violations).toContainEqual(
       expect.objectContaining({ detail: "exhausted" }),
     );
+  });
+
+  it("settles the 0.50 / 0.30 / 0.10 worked example to 0.34 / 0 / 0.16 once", async () => {
+    const { app, client } = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 0.5, maxTokens: 1_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_budget_worked_example");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const permitBody = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+    };
+    const path = "/v1/runs/" + runId + "/budget/requests/req-worked-example";
+    expect((await client.put(path, permitBody, epoch)).response.status).toBe(200);
+    app.gameDatabase.raw.prepare(
+      "UPDATE run_budgets SET max_usd_nanos = 500000000, baseline_usd_nanos = 300000000 " +
+      "WHERE run_id = ?",
+    ).run(runId);
+    app.gameDatabase.raw.prepare(
+      "UPDATE budget_requests SET reserved_usd_nanos = 100000000, " +
+      "input_price_nanos = 1000000, output_price_nanos = 2000000, " +
+      "cache_read_price_nanos = 3000000, cache_write_price_nanos = 4000000 " +
+      "WHERE run_id = ? AND request_id = ?",
+    ).run(runId, "req-worked-example");
+    const authorized = await client.json<BudgetReport>("/v1/runs/" + runId + "/budget");
+    expect(authorized.body.used).toMatchObject({
+      settled_usd: 0.3,
+      reserved_usd: 0.1,
+    });
+    expect(authorized.body.available.usd).toBe(0.1);
+
+    const settlementBody = {
+      schema_version: "cog.v1",
+      status: "settled",
+      input_tokens: 40,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+    };
+    const first = await client.put<BudgetSettlementResponse>(
+      path + "/settlement",
+      settlementBody,
+    );
+    expect(first.response.status).toBe(200);
+    expect(first.body).toMatchObject({
+      reserved_usd: 0.1,
+      actual_usd: 0.04,
+      released_usd: 0.06,
+      overrun_usd: 0,
+      budget: {
+        used: {
+          calls: 1,
+          settled_usd: 0.34,
+          reserved_usd: 0,
+        },
+        available: { usd: 0.16 },
+      },
+    });
+    const duplicate = await client.put<BudgetSettlementResponse>(
+      path + "/settlement",
+      settlementBody,
+    );
+    expect(duplicate.response.status).toBe(200);
+    expect(duplicate.body).toEqual(first.body);
+    expect(app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      usedCalls: 1,
+      settledUsdNanos: 340_000_000,
+      reservedUsdNanos: 0,
+      availableUsdNanos: 160_000_000,
+    });
   });
 
   it("uses server-computed ceilings, books overruns, and enforces dispatch eligibility", async () => {
@@ -6390,6 +7071,67 @@ describe("Milestone 3 HTTP API", () => {
     });
   });
 
+  it("pauses new permits when legacy cumulative usage overlaps the ledger ambiguously", async () => {
+    const { app, client } = await startServer({ leaseSeconds: 3_600 });
+    const { runId, epoch } = await createRun(client, "wld_legacy_usage_overlap");
+    const context = await decision(client, runId, epoch, "chr_xiaoqing");
+    const permitBody = {
+      schema_version: "cog.v1",
+      decision_id: context.decision_id,
+      model: "claude-haiku-5-5",
+      price_table_version: "anthropic-2026-12-05",
+      input_tokens_upper_bound: 1,
+      max_output_tokens: 1,
+    };
+    const firstPath = "/v1/runs/" + runId + "/budget/requests/req-legacy-overlap-first";
+    expect((await client.put(firstPath, permitBody, epoch)).response.status).toBe(200);
+
+    const usage = {
+      schema_version: "cog.v1",
+      calls: 2,
+      input_tokens: 1,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+    };
+    expect(validateContract("UsageReport", usage)).toBe(true);
+    const mirrored = await client.post(
+      "/v1/runs/" + runId + "/usage",
+      usage,
+      epoch,
+    );
+    expect(mirrored.response.status).toBe(204);
+
+    const paused = await client.put<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/requests/req-legacy-overlap-second",
+      permitBody,
+      epoch,
+    );
+    expectError(paused, "RATE_LIMITED", 429);
+    expect(paused.body.error.budget_failure).toEqual({
+      reason: "pending",
+      blocked_by: ["calls", "usd", "tokens"],
+    });
+    expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(1);
+
+    const visible = await client.json<BudgetReport>("/v1/runs/" + runId + "/budget");
+    expect(visible.response.status).toBe(200);
+    expect(validateContract("BudgetReport", visible.body)).toBe(true);
+    const lateSettlement = await client.put<BudgetSettlementResponse>(
+      firstPath + "/settlement",
+      {
+        schema_version: "cog.v1",
+        status: "settled",
+        input_tokens: 1,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_write_input_tokens: 0,
+      },
+    );
+    expect(lateSettlement.response.status).toBe(200);
+    expect(lateSettlement.body.status).toBe("settled");
+  });
+
   it("migrates historical usage into the ledger exactly once", async () => {
     const first = await startServer({
       leaseSeconds: 3_600,
@@ -6510,10 +7252,11 @@ describe("Milestone 3 HTTP API", () => {
       "req-m6-legacy-tariff",
     )).toMatchObject({
       priceTableVersion: "legacy-private-table",
-      inputPriceNanos: 100,
-      outputPriceNanos: 500,
-      cacheReadPriceNanos: 10,
-      cacheWritePriceNanos: 125,
+      inputPriceNanos: 0,
+      outputPriceNanos: 0,
+      cacheReadPriceNanos: 0,
+      cacheWritePriceNanos: 0,
+      pricingRateSource: "unverified",
     });
     const claimed = await upgraded.client.post<{ run_lock_epoch: number }>(
       "/v1/runs/" + legacyPermit.runId + "/claim",
@@ -6527,8 +7270,15 @@ describe("Milestone 3 HTTP API", () => {
     );
     expect(legacySettlement.response.status).toBe(200);
     expect(legacySettlement.body).toMatchObject({
-      status: "settled",
-      actual_usd: 0.00002,
+      status: "usage_unknown",
+      actual_usd: null,
+      released_usd: 0,
+      overrun_usd: 0,
+      pricing_evidence: {
+        price_table_version: "legacy-private-table",
+        rate_source: "unverified",
+        token_source: "reported",
+      },
     });
 
     await upgraded.app.close();
@@ -6543,11 +7293,97 @@ describe("Milestone 3 HTTP API", () => {
       settledUsdNanos: 20_000,
       settledTokens: 120,
     });
+    const legacyAuthorization = authoritativeReservation(legacyContext);
     expect(reopened.app.gameDatabase.budgetStatus(legacyPermit.runId)).toMatchObject({
       maxTokens: 1_000,
       usedCalls: 1,
-      settledUsdNanos: 20_000,
-      settledTokens: 120,
+      settledUsdNanos: 0,
+      reservedUsdNanos: legacyAuthorization.reservedUsdNanos,
+      settledTokens: 0,
+      reservedTokens: legacyAuthorization.inputTokensUpperBound +
+        legacyAuthorization.maxOutputTokens,
+    });
+    expect(reopened.app.gameDatabase.getBudgetRequest(
+      legacyPermit.runId,
+      "req-m6-legacy-tariff",
+    )).toMatchObject({
+      state: "usage_unknown",
+      actualUsdNanos: null,
+      pricingRateSource: "unverified",
+    });
+  });
+
+  it("backfills provable historical rates and settles with that pinned table", async () => {
+    const first = await startServer({
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 1_000_000 },
+    });
+    const { runId, epoch } = await createRun(first.client, "wld_historical_rate_backfill");
+    const context = await decision(first.client, runId, epoch, "chr_xiaoqing");
+    const requestId = "req-historical-rate-backfill";
+    const requestPath = "/v1/runs/" + runId + "/budget/requests/" + requestId;
+    expect((await first.client.put(
+      requestPath,
+      {
+        schema_version: "cog.v1",
+        decision_id: context.decision_id,
+        model: "claude-haiku-5-5",
+        price_table_version: "anthropic-2026-12-05",
+        input_tokens_upper_bound: 1,
+        max_output_tokens: 1,
+      },
+      epoch,
+    )).response.status).toBe(200);
+    first.app.gameDatabase.raw.prepare(
+      "UPDATE budget_requests SET price_table_version = ? WHERE run_id = ? AND request_id = ?",
+    ).run("anthropic-2026-11-01", runId, requestId);
+    downgradeBudgetSchemaTo6465577(first.app);
+
+    const session = first.client.sessionCookie();
+    if (session === undefined) throw new Error("Expected the player session cookie.");
+    const databasePath = first.databasePath;
+    await first.app.close();
+    const upgraded = await startServer({}, databasePath);
+    upgraded.client.useSessionCookie(session);
+
+    expect(upgraded.app.gameDatabase.getBudgetRequest(runId, requestId)).toMatchObject({
+      priceTableVersion: "anthropic-2026-11-01",
+      inputPriceNanos: 80,
+      outputPriceNanos: 400,
+      cacheReadPriceNanos: 8,
+      cacheWritePriceNanos: 100,
+      pricingRateSource: "historical_table",
+    });
+    const claimed = await upgraded.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + runId + "/claim",
+      {},
+    );
+    expect(claimed.response.status).toBe(200);
+    const settled = await upgraded.client.put<BudgetSettlementResponse>(
+      requestPath + "/settlement",
+      {
+        schema_version: "cog.v1",
+        status: "settled",
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 10,
+        cache_write_input_tokens: 5,
+      },
+    );
+    expect(settled.response.status).toBe(200);
+    expect(settled.body).toMatchObject({
+      status: "settled",
+      actual_usd: 0.00001658,
+      pricing_evidence: {
+        price_table_version: "anthropic-2026-11-01",
+        rate_source: "historical_table",
+        token_source: "reported",
+      },
+    });
+    expect(upgraded.app.gameDatabase.getBudgetRequest(runId, requestId)).toMatchObject({
+      state: "settled",
+      actualUsdNanos: 16_580,
+      pricingRateSource: "historical_table",
     });
   });
 
