@@ -2,20 +2,33 @@ import { ulid } from "ulid";
 
 import type {
   ActionProposal,
+  BudgetDimension as ContractBudgetDimension,
+  BudgetLimitsResponse,
+  BudgetPermitResponse,
+  BudgetReport,
+  BudgetSettlementResponse,
   CommitResult,
   CommittedEvent,
   DecisionContext,
   ErrorResponse,
   PendingDecision,
+  RequestVariant,
 } from "@cog/contracts";
+import type {
+  AnthropicPermitRequest,
+  AnthropicSettlementReport,
+  PermitAttempt,
+} from "@cog/provider-anthropic";
 
-import { HttpError, type SchedulerBackend } from "./api.js";
+import { HttpError, type PaidDispatchAuthority, type SchedulerBackend } from "./api.js";
 import {
   BudgetGuard,
   type BudgetDimension,
   type BudgetLimits,
   type BudgetUsage,
+  type BudgetView,
 } from "./budget-guard.js";
+import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import type {
   ProposalProvider,
   ProviderErrorCategory,
@@ -33,7 +46,7 @@ export interface SchedulerCallbacks {
   readonly onRunLocked?: () => void;
   readonly onPauseChange?: (paused: boolean) => void;
   readonly onStopChange?: (stop: SchedulerStopState | null) => void;
-  readonly onBudgetChange?: (usage: BudgetUsage) => void;
+  readonly onBudgetChange?: (usage: BudgetUsage, view: BudgetView) => void;
   readonly beforeProviderRequest?: () => boolean | Promise<boolean>;
 }
 
@@ -43,6 +56,7 @@ export interface SchedulerOptions {
   readonly now?: () => number;
   readonly budgetGuard?: BudgetGuard;
   readonly canStart?: () => boolean;
+  readonly paidDispatchStore?: PaidDispatchStore;
 }
 
 export type SchedulerStopReason =
@@ -51,12 +65,17 @@ export type SchedulerStopReason =
   | "refusal"
   | "circuit_breaker"
   | "usage_sync"
+  | "paid_dispatch"
+  | "budget_insufficient_balance"
+  | "budget_pending"
+  | "budget_hard_stop"
   | `budget_${BudgetDimension}`;
 
 export interface SchedulerStopState {
   readonly kind: "stopped" | "paused";
   readonly reason: SchedulerStopReason;
   readonly message: string;
+  readonly exhaustedLimits?: readonly ContractBudgetDimension[];
 }
 
 interface QueuedDecision {
@@ -68,6 +87,32 @@ interface ProviderDispatchResult {
   readonly result: ProviderResult;
   readonly provider: ActionProposal["client_meta"]["provider"];
   readonly model: string;
+  readonly lastPermitRequestId?: string;
+  readonly lastTransportOrder?: number;
+  readonly truncationAlreadyUsed?: boolean;
+  readonly permitFailure?: PaidPermitFailure;
+}
+
+type PaidPermitFailureKind =
+  | "household_cap"
+  | "claimed"
+  | "pending"
+  | "insufficient_balance"
+  | "exhausted"
+  | "unavailable";
+
+interface PaidPermitFailure {
+  readonly kind: PaidPermitFailureKind;
+  readonly retryAfterMs: number | null;
+  readonly blockedBy: readonly BudgetDimension[];
+  readonly error: unknown;
+}
+
+interface ProviderRetryState {
+  readonly requestVariant: RequestVariant;
+  readonly retryOfRequestId: string;
+  readonly baseTransportOrder: number;
+  readonly truncationAlreadyUsed: boolean;
 }
 
 function proposalId(): string {
@@ -81,6 +126,31 @@ function errorBody(error: unknown): ErrorResponse["error"] | null {
 function codeOf(error: unknown): ErrorResponse["error"]["code"] | "NETWORK" {
   if (error instanceof HttpError) return error.code;
   return "NETWORK";
+}
+
+function classifyPaidPermitFailure(error: unknown): PaidPermitFailure {
+  if (!(error instanceof HttpError) || error.response === null) {
+    return { kind: "unavailable", retryAfterMs: null, blockedBy: [], error };
+  }
+  const body = error.response.error;
+  const retryAfterMs = body.retry_hint.retry_after_ms ?? null;
+  const blockedBy = body.budget_failure?.blocked_by ?? [];
+  if (body.budget_failure?.reason === "pending") {
+    return { kind: "pending", retryAfterMs, blockedBy, error };
+  }
+  if (body.budget_failure?.reason === "insufficient_balance") {
+    return { kind: "insufficient_balance", retryAfterMs, blockedBy, error };
+  }
+  if (body.budget_failure?.reason === "exhausted" || body.code === "RUN_BUDGET_EXHAUSTED") {
+    return { kind: "exhausted", retryAfterMs, blockedBy, error };
+  }
+  const householdCap = body.code === "RATE_LIMITED" && body.violations.some((violation) =>
+    violation.path.includes("rate_cap")
+    || violation.detail.includes("400_per_30")
+    || violation.detail.toLowerCase().includes("household"));
+  return householdCap
+    ? { kind: "household_cap", retryAfterMs, blockedBy, error }
+    : { kind: "unavailable", retryAfterMs, blockedBy, error };
 }
 
 function proposalProviderId(id: string): ActionProposal["client_meta"]["provider"] {
@@ -127,6 +197,7 @@ export class SimulationScheduler {
   private readonly delay: (milliseconds: number) => Promise<void>;
   private readonly now: () => number;
   private readonly canStart: () => boolean;
+  private readonly paidDispatchStore: PaidDispatchStore | undefined;
   private mutationTail: Promise<void> = Promise.resolve();
   private providerReservationTail: Promise<void> = Promise.resolve();
   private enqueueOrder = 0;
@@ -154,6 +225,7 @@ export class SimulationScheduler {
       new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.now = options.now ?? (() => Date.now());
     this.canStart = options.canStart ?? (() => true);
+    this.paidDispatchStore = options.paidDispatchStore;
     this.budgetGuard = options.budgetGuard ?? new BudgetGuard();
   }
 
@@ -207,7 +279,7 @@ export class SimulationScheduler {
   updateBudgetLimits(limits: Partial<BudgetLimits>): void {
     this.budgetGuard.updateLimits(limits);
     this.syncBudgetStop();
-    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+    this.notifyBudgetChange();
   }
 
   /**
@@ -221,13 +293,51 @@ export class SimulationScheduler {
     if (this.stopState?.reason.startsWith("budget_") === true) this.stopState = null;
     this.syncBudgetStop();
     this.callbacks.onStopChange?.(this.stopState);
-    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+    this.notifyBudgetChange();
   }
 
   resetBudgetUsage(usage: Partial<BudgetUsage> = {}): void {
     this.budgetGuard.resetUsage(usage);
     this.syncBudgetStop();
-    this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+    this.notifyBudgetChange();
+  }
+
+  applyAuthoritativeBudget(state: BudgetPermitResponse["budget"]): void {
+    this.budgetGuard.applyAuthoritativeState(state);
+    this.syncBudgetStop();
+    this.notifyBudgetChange();
+  }
+
+  applyAuthoritativeBudgetReport(report: BudgetReport): void {
+    this.budgetGuard.applyAuthoritativeReport(report);
+    this.syncBudgetStop();
+    this.notifyBudgetChange();
+  }
+
+  async synchronizePaidBudget(runId: string): Promise<void> {
+    const store = this.paidDispatchStore;
+    const settle = this.backend.settleBudget;
+    if (store !== undefined && settle !== undefined) {
+      for (const report of store.pendingSettlements(runId)) {
+        try {
+          const response = await settle.call(this.backend, runId, report);
+          store.forgetSettlement(runId, report);
+          this.applyAuthoritativeBudget(response.budget);
+        } catch {
+          // The durable report remains queued for a later load or reconnect.
+        }
+      }
+      this.budgetGuard.setLocalPendingSettlementCount(store.pendingSettlementCount(runId));
+    }
+    if (this.backend.budgetReport !== undefined) {
+      try {
+        this.applyAuthoritativeBudgetReport(await this.backend.budgetReport());
+      } catch {
+        this.notifyBudgetChange();
+      }
+    } else {
+      this.notifyBudgetChange();
+    }
   }
 
   stopForUsageSyncFailure(): void {
@@ -239,6 +349,10 @@ export class SimulationScheduler {
   }
 
   clearStop(): void {
+    if (this.budgetGuard.view.authoritative && this.budgetGuard.view.awaitingResume) {
+      this.syncBudgetStop();
+      return;
+    }
     this.budgetGuard.clearStop();
     if (this.budgetGuard.stopReason !== null) {
       this.stopState = null;
@@ -255,6 +369,16 @@ export class SimulationScheduler {
     this.callbacks.onStopChange?.(null);
   }
 
+  async resumeBudget(): Promise<BudgetLimitsResponse> {
+    if (this.backend.resumeBudget === undefined) {
+      throw new Error("遊戲後端不支援預算恢復。");
+    }
+    const response = await this.backend.resumeBudget();
+    this.applyAuthoritativeBudget(response);
+    this.clearStop();
+    return response;
+  }
+
   enqueuePending(pending: readonly PendingDecision[]): void {
     for (const decision of pending) {
       if (
@@ -268,7 +392,7 @@ export class SimulationScheduler {
   }
 
   async tickNow(maxTicks: number): Promise<void> {
-    if (this.paused || this.advanceBusy) return;
+    if (this.paused || this.advanceBusy || this.worldAdvanceFrozen()) return;
     this.advanceBusy = true;
     try {
       const response = await this.withMutation(async () => {
@@ -306,7 +430,7 @@ export class SimulationScheduler {
   }
 
   private async clockPulse(): Promise<void> {
-    if (this.paused) return;
+    if (this.paused || this.worldAdvanceFrozen()) return;
     this.tickRemainder += this.speed * (this.intervalMs / 1000);
     const ticks = Math.floor(this.tickRemainder);
     if (ticks < 1) return;
@@ -347,14 +471,14 @@ export class SimulationScheduler {
 
     while (modelCalls < context.max_model_calls) {
       if (!await this.waitForRunning()) {
-        if (this.stopState?.reason.startsWith("budget_") === true) {
+        if (this.shouldAbandonForBudgetStop()) {
           await this.abandonFresh(pending, "budget", modelCalls);
         }
         return;
       }
-      const dispatch = await this.requestProviderWithRecovery(context, repair);
+      const dispatch = await this.requestProviderWithRecovery(context, repair, modelCalls + 1);
       if (dispatch === null) {
-        if (this.stopState?.reason.startsWith("budget_") === true) {
+        if (this.shouldAbandonForBudgetStop()) {
           await this.abandonFresh(pending, "budget", modelCalls);
         }
         return;
@@ -541,18 +665,90 @@ export class SimulationScheduler {
   private async requestProviderWithRecovery(
     context: DecisionContext,
     repair: RepairInstruction | undefined,
+    semanticAttempt: number,
   ): Promise<ProviderDispatchResult | null> {
     let networkFailures = 0;
     let rateLimitFallbackMs = 5000;
+    let pendingWaitMs = 0;
+    let providerRetries = 0;
+    let retryState: ProviderRetryState | undefined;
     while (true) {
-      const dispatch = await this.requestProvider(context, repair);
+      const dispatch = await this.requestProvider(context, repair, semanticAttempt, retryState);
       if (dispatch === null) return null;
+      const permitFailure = dispatch.permitFailure;
+      if (permitFailure !== undefined) {
+        if (permitFailure.kind === "household_cap") {
+          await this.delay(Math.max(0, permitFailure.retryAfterMs ?? 5000));
+          continue;
+        }
+        if (permitFailure.kind === "claimed") {
+          this.setProviderStop(
+            "paused",
+            "budget_pending",
+            "這次付費請求已由另一個分頁取得；為避免重複送件，已暫停並等待既有結果。",
+          );
+          return null;
+        }
+        if (permitFailure.kind === "pending") {
+          const waitMs = Math.max(0, permitFailure.retryAfterMs ?? 500);
+          pendingWaitMs += waitMs;
+          if (pendingWaitMs > 60_000) {
+            this.setProviderStop(
+              "paused",
+              "budget_pending",
+              "等待結算中的預留額釋出後才能送出下一次請求。",
+            );
+            return null;
+          }
+          await this.delay(waitMs);
+          continue;
+        }
+        if (permitFailure.kind === "insufficient_balance") {
+          this.setProviderStop(
+            "paused",
+            "budget_insufficient_balance",
+            "可用餘額不足以涵蓋下一次請求的最高可能費用。",
+          );
+          return null;
+        }
+        if (permitFailure.kind === "exhausted") {
+          this.syncBudgetStop();
+          if (this.stopState === null) {
+            this.setBudgetHardStop(permitFailure.blockedBy);
+          }
+          return null;
+        }
+        this.setProviderStop(
+          "stopped",
+          "paid_dispatch",
+          "無法取得可驗證的付費送件許可，未向供應商送出請求。",
+        );
+        return null;
+      }
       const result = dispatch.result;
       if (result.kind !== "provider_error") {
         this.resetRateLimitStreak();
         return dispatch;
       }
+      const paidTransport = dispatch.lastPermitRequestId !== undefined;
+      const retryablePaidChain = paidTransport
+        && dispatch.lastTransportOrder !== undefined
+        && result.providerRequestId !== null
+        && dispatch.lastTransportOrder < 4;
       if (result.category === "rate_limited") {
+        if (paidTransport && (!retryablePaidChain || providerRetries >= 2)) {
+          const reason = result.providerRequestId === null
+            ? "供應商限流回應缺少請求識別碼，無法安全重送"
+            : dispatch.lastTransportOrder === undefined || dispatch.lastTransportOrder >= 4
+              ? "供應商限流的送件鏈已無可用傳輸次序"
+              : "供應商限流已用完兩次安全重試";
+          this.setProviderStop(
+            "paused",
+            "rate_limited",
+            `${reason}，已暫停。請稍後手動解除。`,
+          );
+          return null;
+        }
         const waitMs = result.retryAfterMs ?? rateLimitFallbackMs;
         if (result.retryAfterMs === null) rateLimitFallbackMs *= 2;
         this.consecutiveRateLimits += 1;
@@ -569,13 +765,34 @@ export class SimulationScheduler {
           return null;
         }
         await this.delay(waitMs);
+        if (retryablePaidChain) {
+          providerRetries += 1;
+          retryState = {
+            requestVariant: "provider_retry",
+            retryOfRequestId: dispatch.lastPermitRequestId as string,
+            baseTransportOrder: (dispatch.lastTransportOrder as number) + 1,
+            truncationAlreadyUsed: dispatch.truncationAlreadyUsed === true,
+          };
+        }
         continue;
       }
       this.resetRateLimitStreak();
       if (result.category === "network" || result.category === "overloaded") {
         if (networkFailures < 2) {
+          if (paidTransport && !retryablePaidChain) {
+            return dispatch;
+          }
           await this.delay(1000 * (2 ** networkFailures));
           networkFailures += 1;
+          if (retryablePaidChain) {
+            providerRetries += 1;
+            retryState = {
+              requestVariant: "provider_retry",
+              retryOfRequestId: dispatch.lastPermitRequestId as string,
+              baseTransportOrder: (dispatch.lastTransportOrder as number) + 1,
+              truncationAlreadyUsed: dispatch.truncationAlreadyUsed === true,
+            };
+          }
           continue;
         }
       }
@@ -586,12 +803,51 @@ export class SimulationScheduler {
   private async requestProvider(
     context: DecisionContext,
     repair: RepairInstruction | undefined,
+    semanticAttempt: number,
+    retryState: ProviderRetryState | undefined,
   ): Promise<ProviderDispatchResult | null> {
-    if (!await this.reserveProviderCall()) return null;
-    let initialPermitAvailable = true;
+    const providerId = this.provider.id;
+    const store = this.paidDispatchStore;
+    const authority = this.backend.paidDispatchAuthority?.(context) ?? null;
+    const modernPaidDispatch = providerId === "anthropic"
+      && store !== undefined
+      && this.backend.acquireBudgetPermit !== undefined
+      && this.backend.settleBudget !== undefined;
+    if (modernPaidDispatch && authority === null) {
+      this.setProviderStop(
+        "stopped",
+        "paid_dispatch",
+        "遊戲後端未確認付費送件能力，未向供應商送出請求。",
+      );
+      return null;
+    }
+    if (authority !== null && semanticAttempt > authority.semanticAttemptLimit) {
+      this.setProviderStop(
+        "stopped",
+        "paid_dispatch",
+        "本次決策的付費語義嘗試次數已用完。",
+      );
+      return null;
+    }
+    if (!await this.reserveProviderCall(!modernPaidDispatch)) return null;
     this.providerCallsInFlight += 1;
     try {
-      const providerId = this.provider.id;
+      if (modernPaidDispatch && authority !== null && store !== undefined) {
+        const dispatch = await this.requestPaidProvider(
+          context,
+          repair,
+          authority,
+          store,
+          semanticAttempt,
+          retryState,
+        );
+        return {
+          ...dispatch,
+          provider: proposalProviderId(providerId),
+          model: proposalModel(providerId),
+        };
+      }
+      let initialPermitAvailable = true;
       const result = await this.provider.request(context, repair, {
         acquireCallPermit: async () => {
           if (initialPermitAvailable) {
@@ -603,7 +859,7 @@ export class SimulationScheduler {
         onUsage: (usage) => {
           this.budgetGuard.recordUsage(usage);
           this.syncBudgetStop();
-          this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
+          this.notifyBudgetChange();
         },
       });
       return {
@@ -616,7 +872,122 @@ export class SimulationScheduler {
     }
   }
 
-  private async reserveProviderCall(): Promise<boolean> {
+  private async requestPaidProvider(
+    context: DecisionContext,
+    repair: RepairInstruction | undefined,
+    authority: PaidDispatchAuthority,
+    store: PaidDispatchStore,
+    semanticAttempt: number,
+    retryState: ProviderRetryState | undefined,
+  ): Promise<Omit<ProviderDispatchResult, "provider" | "model">> {
+    let permitFailure: PaidPermitFailure | undefined;
+    let lastPermitRequestId: string | undefined;
+    let lastTransportOrder: number | undefined;
+    let truncationAlreadyUsed = retryState?.truncationAlreadyUsed ?? false;
+    const baseTransportOrder = retryState?.baseTransportOrder ?? 1;
+    const result = await this.provider.request(context, repair, {
+      ...(retryState === undefined ? {} : {
+        requestVariant: retryState.requestVariant,
+        retryOfRequestId: retryState.retryOfRequestId,
+        requestChain: { truncationAlreadyUsed: retryState.truncationAlreadyUsed },
+      }),
+      permitIdentity: async (attempt: PermitAttempt) => {
+        if (attempt.attempt > 0 && !await this.reserveProviderCall(false)) {
+          throw new Error("排程已停止，不能取得下一個傳輸許可。");
+        }
+        return store.identityFor({
+          runId: context.run_id,
+          decisionId: context.decision_id,
+          causeId: authority.causeId,
+          semanticAttempt,
+          baseTransportOrder,
+          attempt,
+        });
+      },
+      acquireCallPermit: async (request?: AnthropicPermitRequest) => {
+        try {
+          if (request === undefined) throw new Error("付費送件許可缺少請求內容。");
+          const envelope = store.rememberPermit(context.run_id, request);
+          const response = await this.backend.acquireBudgetPermit!(request, envelope);
+          this.applyAuthoritativeBudget(response.budget);
+          lastPermitRequestId = request.request_id;
+          lastTransportOrder = request.transport_order;
+          if (request.request_variant === "truncation_retry") truncationAlreadyUsed = true;
+          if (!response.dispatch_authorized || response.status !== "reserved") {
+            permitFailure = {
+              kind: response.status === "reserved" ? "pending" : "claimed",
+              retryAfterMs: null,
+              blockedBy: [],
+              error: response,
+            };
+            return false;
+          }
+          return response;
+        } catch (error) {
+          permitFailure = classifyPaidPermitFailure(error);
+          await this.refreshAuthoritativeBudget();
+          throw error;
+        }
+      },
+      settleCallPermit: async (report: AnthropicSettlementReport) => {
+        try {
+          store.rememberSettlement(context.run_id, report);
+        } catch {
+          return false;
+        }
+        this.budgetGuard.setLocalPendingSettlementCount(
+          store.pendingSettlementCount(context.run_id),
+        );
+        this.notifyBudgetChange();
+        try {
+          const response = await this.backend.settleBudget!(context.run_id, report);
+          store.forgetSettlement(context.run_id, report);
+          this.budgetGuard.setLocalPendingSettlementCount(
+            store.pendingSettlementCount(context.run_id),
+          );
+          this.applyAuthoritativeBudget(response.budget);
+          if (response.status === "usage_unknown") await this.refreshAuthoritativeBudget();
+          return true;
+        } catch {
+          this.budgetGuard.setLocalPendingSettlementCount(
+            store.pendingSettlementCount(context.run_id),
+          );
+          this.notifyBudgetChange();
+          return false;
+        }
+      },
+    });
+    for (const report of result.pending_settlements ?? (
+      result.pending_settlement === undefined ? [] : [result.pending_settlement]
+    )) {
+      try {
+        store.rememberSettlement(context.run_id, report);
+      } catch {
+        // The sink already failed closed; keep the provider result as the visible failure.
+      }
+    }
+    if (permitFailure === undefined
+      && result.kind === "bad_output"
+      && result.permitRefusal !== undefined) {
+      permitFailure = {
+        kind: "unavailable",
+        retryAfterMs: null,
+        blockedBy: [],
+        error: result.permitRefusal,
+      };
+    }
+    this.budgetGuard.setLocalPendingSettlementCount(store.pendingSettlementCount(context.run_id));
+    this.notifyBudgetChange();
+    return {
+      result,
+      ...(lastPermitRequestId === undefined ? {} : { lastPermitRequestId }),
+      ...(lastTransportOrder === undefined ? {} : { lastTransportOrder }),
+      truncationAlreadyUsed,
+      ...(permitFailure === undefined ? {} : { permitFailure }),
+    };
+  }
+
+  private async reserveProviderCall(useLocalBudget = true): Promise<boolean> {
     const previous = this.providerReservationTail;
     let release = (): void => undefined;
     this.providerReservationTail = new Promise<void>((resolve) => { release = resolve; });
@@ -647,21 +1018,23 @@ export class SimulationScheduler {
             continue;
           }
         }
-        let usageSynchronized = false;
-        try {
-          usageSynchronized = await (this.callbacks.beforeProviderRequest?.() ?? true);
-        } catch {
-          usageSynchronized = false;
+        if (useLocalBudget) {
+          let usageSynchronized = false;
+          try {
+            usageSynchronized = await (this.callbacks.beforeProviderRequest?.() ?? true);
+          } catch {
+            usageSynchronized = false;
+          }
+          if (!usageSynchronized) {
+            this.stopForUsageSyncFailure();
+            return false;
+          }
+          if (!this.budgetGuard.tryStartCall()) {
+            this.syncBudgetStop();
+            return false;
+          }
+          this.notifyBudgetChange();
         }
-        if (!usageSynchronized) {
-          this.stopForUsageSyncFailure();
-          return false;
-        }
-        if (!this.budgetGuard.tryStartCall()) {
-          this.syncBudgetStop();
-          return false;
-        }
-        this.callbacks.onBudgetChange?.(this.budgetGuard.usage);
         if (limits !== undefined) {
           const reservedAt = this.now();
           this.callTokens = (this.callTokens ?? 1) - 1;
@@ -778,14 +1151,54 @@ export class SimulationScheduler {
     this.consecutiveRateLimitWaitMs = 0;
   }
 
+  private async refreshAuthoritativeBudget(): Promise<void> {
+    if (this.backend.budgetReport === undefined) return;
+    try {
+      this.applyAuthoritativeBudgetReport(await this.backend.budgetReport());
+    } catch {
+      // The permit or settlement result remains authoritative until a later refresh succeeds.
+    }
+  }
+
+  private notifyBudgetChange(): void {
+    this.callbacks.onBudgetChange?.(this.budgetGuard.usage, this.budgetGuard.view);
+  }
+
+  private worldAdvanceFrozen(): boolean {
+    const view = this.budgetGuard.view;
+    return view.hardStopped || view.awaitingResume || view.waitingForSettlement;
+  }
+
+  private shouldAbandonForBudgetStop(): boolean {
+    const reason = this.stopState?.reason;
+    return reason === "budget_calls"
+      || reason === "budget_usd"
+      || reason === "budget_tokens"
+      || reason === "budget_hard_stop"
+      || reason === "budget_insufficient_balance";
+  }
+
   private syncBudgetStop(): void {
+    const view = this.budgetGuard.view;
     const dimension = this.budgetGuard.stopReason;
-    if (dimension === null) return;
     const labels: Record<BudgetDimension, string> = {
       calls: "呼叫次數",
       tokens: "token 數",
       usd: "美元金額",
     };
+    if (view.authoritative && view.hardStopped) {
+      this.setBudgetHardStop(view.exhaustedLimits);
+      return;
+    }
+    if (view.authoritative && view.awaitingResume) {
+      this.setProviderStop(
+        "stopped",
+        "budget_hard_stop",
+        "本局曾達預算硬停；調高上限後仍須向伺服器明確恢復。",
+      );
+      return;
+    }
+    if (dimension === null) return;
     this.setProviderStop(
       "stopped",
       `budget_${dimension}`,
@@ -793,13 +1206,35 @@ export class SimulationScheduler {
     );
   }
 
+  private setBudgetHardStop(dimensions: readonly BudgetDimension[]): void {
+    const exhausted = dimensions.length > 0 ? dimensions : this.budgetGuard.stopReasons;
+    const labels: Record<BudgetDimension, string> = {
+      calls: "呼叫次數",
+      tokens: "token 數",
+      usd: "美元",
+    };
+    const primary = exhausted[0] ?? "calls";
+    this.setProviderStop(
+      "stopped",
+      `budget_${primary}`,
+      `額度已耗盡：${exhausted.map((dimension) => labels[dimension]).join("、")}。世界時鐘已凍結；儲存與回放仍可使用。`,
+      exhausted,
+    );
+  }
+
   private setProviderStop(
     kind: SchedulerStopState["kind"],
     reason: SchedulerStopReason,
     message: string,
+    exhaustedLimits?: readonly BudgetDimension[],
   ): void {
     if (this.stopState !== null) return;
-    this.stopState = { kind, reason, message };
+    this.stopState = {
+      kind,
+      reason,
+      message,
+      ...(exhaustedLimits === undefined ? {} : { exhaustedLimits: [...exhaustedLimits] }),
+    };
     this.paused = true;
     this.stepping = false;
     this.callbacks.onPauseChange?.(true);
