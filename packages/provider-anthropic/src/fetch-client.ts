@@ -29,8 +29,9 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
   readonly messages = {
     create: (
       params: Record<string, unknown>,
-      options?: { readonly signal?: AbortSignal },
-    ): Promise<AnthropicMessageLike> => this.#create(params, options?.signal),
+      options?: { readonly signal?: AbortSignal; readonly frozenBody?: string },
+    ): Promise<AnthropicMessageLike> =>
+      this.#create(params, options?.signal, options?.frozenBody),
   };
 
   constructor(options: AnthropicFetchClientOptions) {
@@ -46,6 +47,7 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
   async #create(
     params: Record<string, unknown>,
     signal: AbortSignal | undefined,
+    frozenBody: string | undefined,
   ): Promise<AnthropicMessageLike> {
     let response: Response;
     try {
@@ -57,7 +59,7 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
           "anthropic-version": ANTHROPIC_VERSION,
           "anthropic-dangerous-direct-browser-access": "true",
         },
-        body: JSON.stringify(params),
+        body: frozenBody ?? JSON.stringify(params),
         ...(signal === undefined ? {} : { signal }),
       });
     } catch {
@@ -89,7 +91,7 @@ export class AnthropicFetchClient implements AnthropicMessagesClient {
       );
     }
 
-    const message = sanitizeMessage(body);
+    const message = sanitizeMessage(body, providerRequestId);
     if (message === undefined) {
       throw clientError(null, status, retryAfterMs, providerRequestId);
     }
@@ -137,14 +139,36 @@ function clientError(
   return Object.freeze({ category, status, retryAfterMs, providerRequestId });
 }
 
-function sanitizeMessage(value: unknown): AnthropicMessageLike | undefined {
+function sanitizeMessage(
+  value: unknown,
+  providerRequestId: string | null,
+): AnthropicMessageLike | undefined {
   if (!isRecord(value)) return undefined;
   const stopReason = value["stop_reason"];
   const content = value["content"];
   const usage = value["usage"];
   if ((typeof stopReason !== "string" && stopReason !== null)
-    || !Array.isArray(content)
-    || !isRecord(usage)) return undefined;
+    || !Array.isArray(content)) return undefined;
+
+  const id = typeof value["id"] === "string" && value["id"].length > 0
+    ? value["id"]
+    : providerRequestId ?? undefined;
+  const safeContent = content.flatMap((block): readonly unknown[] => {
+    if (!isRecord(block) || block["type"] !== "text" || typeof block["text"] !== "string") {
+      return [];
+    }
+    return [{ type: "text", text: block["text"] }];
+  });
+  if (usage === undefined) {
+    return {
+      ...(id === undefined ? {} : { id }),
+      stop_reason: stopReason,
+      content: safeContent,
+      usageComplete: false,
+      usage: {},
+    };
+  }
+  if (!isRecord(usage)) return undefined;
 
   const inputTokens = nonNegativeInteger(usage["input_tokens"]);
   const outputTokens = nonNegativeInteger(usage["output_tokens"]);
@@ -161,15 +185,12 @@ function sanitizeMessage(value: unknown): AnthropicMessageLike | undefined {
     || cacheCreationInputTokens === undefined
     || cacheReadInputTokens === undefined) return undefined;
 
-  const safeContent = content.flatMap((block): readonly unknown[] => {
-    if (!isRecord(block) || block["type"] !== "text" || typeof block["text"] !== "string") {
-      return [];
-    }
-    return [{ type: "text", text: block["text"] }];
-  });
   return {
+    ...(id === undefined ? {} : { id }),
     stop_reason: stopReason,
     content: safeContent,
+    usageComplete: Object.hasOwn(usage, "cache_creation_input_tokens")
+      && Object.hasOwn(usage, "cache_read_input_tokens"),
     usage: {
       input_tokens: inputTokens,
       cache_creation_input_tokens: cacheCreationInputTokens,
