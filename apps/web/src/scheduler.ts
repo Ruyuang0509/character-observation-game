@@ -3,6 +3,7 @@ import { ulid } from "ulid";
 import type {
   ActionProposal,
   BudgetDimension as ContractBudgetDimension,
+  BudgetLimitsResponse,
   BudgetPermitResponse,
   BudgetReport,
   BudgetSettlementResponse,
@@ -348,6 +349,10 @@ export class SimulationScheduler {
   }
 
   clearStop(): void {
+    if (this.budgetGuard.view.authoritative && this.budgetGuard.view.awaitingResume) {
+      this.syncBudgetStop();
+      return;
+    }
     this.budgetGuard.clearStop();
     if (this.budgetGuard.stopReason !== null) {
       this.stopState = null;
@@ -364,6 +369,16 @@ export class SimulationScheduler {
     this.callbacks.onStopChange?.(null);
   }
 
+  async resumeBudget(): Promise<BudgetLimitsResponse> {
+    if (this.backend.resumeBudget === undefined) {
+      throw new Error("遊戲後端不支援預算恢復。");
+    }
+    const response = await this.backend.resumeBudget();
+    this.applyAuthoritativeBudget(response);
+    this.clearStop();
+    return response;
+  }
+
   enqueuePending(pending: readonly PendingDecision[]): void {
     for (const decision of pending) {
       if (
@@ -377,7 +392,7 @@ export class SimulationScheduler {
   }
 
   async tickNow(maxTicks: number): Promise<void> {
-    if (this.paused || this.advanceBusy || this.budgetGuard.view.hardStopped) return;
+    if (this.paused || this.advanceBusy || this.worldAdvanceFrozen()) return;
     this.advanceBusy = true;
     try {
       const response = await this.withMutation(async () => {
@@ -415,7 +430,7 @@ export class SimulationScheduler {
   }
 
   private async clockPulse(): Promise<void> {
-    if (this.paused || this.budgetGuard.view.hardStopped) return;
+    if (this.paused || this.worldAdvanceFrozen()) return;
     this.tickRemainder += this.speed * (this.intervalMs / 1000);
     const ticks = Math.floor(this.tickRemainder);
     if (ticks < 1) return;
@@ -655,6 +670,7 @@ export class SimulationScheduler {
     let networkFailures = 0;
     let rateLimitFallbackMs = 5000;
     let pendingWaitMs = 0;
+    let providerRetries = 0;
     let retryState: ProviderRetryState | undefined;
     while (true) {
       const dispatch = await this.requestProvider(context, repair, semanticAttempt, retryState);
@@ -714,13 +730,24 @@ export class SimulationScheduler {
         this.resetRateLimitStreak();
         return dispatch;
       }
-      const canRetryPaidTransport = dispatch.lastPermitRequestId !== undefined
+      const paidTransport = dispatch.lastPermitRequestId !== undefined;
+      const retryablePaidChain = paidTransport
         && dispatch.lastTransportOrder !== undefined
         && result.providerRequestId !== null
         && dispatch.lastTransportOrder < 4;
       if (result.category === "rate_limited") {
-        if (dispatch.lastPermitRequestId !== undefined && !canRetryPaidTransport) {
-          return dispatch;
+        if (paidTransport && (!retryablePaidChain || providerRetries >= 2)) {
+          const reason = result.providerRequestId === null
+            ? "供應商限流回應缺少請求識別碼，無法安全重送"
+            : dispatch.lastTransportOrder === undefined || dispatch.lastTransportOrder >= 4
+              ? "供應商限流的送件鏈已無可用傳輸次序"
+              : "供應商限流已用完兩次安全重試";
+          this.setProviderStop(
+            "paused",
+            "rate_limited",
+            `${reason}，已暫停。請稍後手動解除。`,
+          );
+          return null;
         }
         const waitMs = result.retryAfterMs ?? rateLimitFallbackMs;
         if (result.retryAfterMs === null) rateLimitFallbackMs *= 2;
@@ -738,7 +765,8 @@ export class SimulationScheduler {
           return null;
         }
         await this.delay(waitMs);
-        if (canRetryPaidTransport) {
+        if (retryablePaidChain) {
+          providerRetries += 1;
           retryState = {
             requestVariant: "provider_retry",
             retryOfRequestId: dispatch.lastPermitRequestId as string,
@@ -751,12 +779,13 @@ export class SimulationScheduler {
       this.resetRateLimitStreak();
       if (result.category === "network" || result.category === "overloaded") {
         if (networkFailures < 2) {
-          if (dispatch.lastPermitRequestId !== undefined && !canRetryPaidTransport) {
+          if (paidTransport && !retryablePaidChain) {
             return dispatch;
           }
           await this.delay(1000 * (2 ** networkFailures));
           networkFailures += 1;
-          if (canRetryPaidTransport) {
+          if (retryablePaidChain) {
+            providerRetries += 1;
             retryState = {
               requestVariant: "provider_retry",
               retryOfRequestId: dispatch.lastPermitRequestId as string,
@@ -878,8 +907,8 @@ export class SimulationScheduler {
       acquireCallPermit: async (request?: AnthropicPermitRequest) => {
         try {
           if (request === undefined) throw new Error("付費送件許可缺少請求內容。");
-          store.rememberPermit(context.run_id, request);
-          const response = await this.backend.acquireBudgetPermit!(request);
+          const envelope = store.rememberPermit(context.run_id, request);
+          const response = await this.backend.acquireBudgetPermit!(request, envelope);
           this.applyAuthoritativeBudget(response.budget);
           lastPermitRequestId = request.request_id;
           lastTransportOrder = request.transport_order;
@@ -1135,6 +1164,11 @@ export class SimulationScheduler {
     this.callbacks.onBudgetChange?.(this.budgetGuard.usage, this.budgetGuard.view);
   }
 
+  private worldAdvanceFrozen(): boolean {
+    const view = this.budgetGuard.view;
+    return view.hardStopped || view.awaitingResume || view.waitingForSettlement;
+  }
+
   private shouldAbandonForBudgetStop(): boolean {
     const reason = this.stopState?.reason;
     return reason === "budget_calls"
@@ -1147,7 +1181,6 @@ export class SimulationScheduler {
   private syncBudgetStop(): void {
     const view = this.budgetGuard.view;
     const dimension = this.budgetGuard.stopReason;
-    if (dimension === null) return;
     const labels: Record<BudgetDimension, string> = {
       calls: "呼叫次數",
       tokens: "token 數",
@@ -1157,6 +1190,15 @@ export class SimulationScheduler {
       this.setBudgetHardStop(view.exhaustedLimits);
       return;
     }
+    if (view.authoritative && view.awaitingResume) {
+      this.setProviderStop(
+        "stopped",
+        "budget_hard_stop",
+        "本局曾達預算硬停；調高上限後仍須向伺服器明確恢復。",
+      );
+      return;
+    }
+    if (dimension === null) return;
     this.setProviderStop(
       "stopped",
       `budget_${dimension}`,

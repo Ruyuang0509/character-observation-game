@@ -9,6 +9,38 @@ import type {
 
 import type { BudgetLimits, BudgetUsage } from "./budget-guard.js";
 
+export type ProviderKind = "mock" | "anthropic";
+
+export interface ProviderModeControl {
+  readonly locked: boolean;
+  readonly switchTarget: ProviderKind | null;
+  readonly explanation: string | null;
+  readonly switchActionLabel: string | null;
+}
+
+export function providerModeControl(
+  current: ProviderKind,
+  runLoaded: boolean,
+): ProviderModeControl {
+  if (!runLoaded) {
+    return {
+      locked: false,
+      switchTarget: null,
+      explanation: null,
+      switchActionLabel: null,
+    };
+  }
+  const currentLabel = current === "anthropic" ? "Claude" : "模擬";
+  const target: ProviderKind = current === "anthropic" ? "mock" : "anthropic";
+  const targetLabel = target === "anthropic" ? "Claude" : "模擬";
+  return {
+    locked: true,
+    switchTarget: target,
+    explanation: `此遊戲局固定使用${currentLabel}供應商。要改用${targetLabel}，請建立新的遊戲局。`,
+    switchActionLabel: `改用${targetLabel}並建立新遊戲局`,
+  };
+}
+
 const ACTION_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
   move_to: "移動",
   talk_to: "交談",

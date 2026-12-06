@@ -31,6 +31,12 @@ import type {
   AnthropicSettlementReport,
 } from "@cog/provider-anthropic";
 
+import {
+  assertBudgetPermitEnvelopeIdentity,
+  createBudgetPermitEnvelope,
+  type BudgetPermitEnvelope,
+} from "./paid-dispatch-envelope.js";
+
 export class HttpError extends Error {
   readonly response: ErrorResponse | null;
   readonly status: number;
@@ -59,9 +65,13 @@ export interface SchedulerBackend {
   submitProposal(context: DecisionContext, proposal: ActionProposal): Promise<CommitResult>;
   abandon(context: DecisionContext, reason: "aborted" | "timeout" | "refused" | "parse_failed" | "budget", attemptsUsed: number): Promise<CommitResult | null>;
   paidDispatchAuthority?(context: DecisionContext): PaidDispatchAuthority | null;
-  acquireBudgetPermit?(request: AnthropicPermitRequest): Promise<BudgetPermitResponse>;
+  acquireBudgetPermit?(
+    request: AnthropicPermitRequest,
+    persistedEnvelope?: BudgetPermitEnvelope,
+  ): Promise<BudgetPermitResponse>;
   settleBudget?(runId: string, report: AnthropicSettlementReport): Promise<BudgetSettlementResponse>;
   budgetReport?(): Promise<BudgetReport>;
+  resumeBudget?(): Promise<BudgetLimitsResponse>;
 }
 
 export interface PaidDispatchAuthority {
@@ -333,30 +343,30 @@ export class ApiClient implements SchedulerBackend {
     return contractValue<BudgetLimitsResponse>("BudgetLimitsResponse", value);
   }
 
-  async acquireBudgetPermit(request: AnthropicPermitRequest): Promise<BudgetPermitResponse> {
+  async resumeBudget(): Promise<BudgetLimitsResponse> {
     if (this.runId === null) throw new Error("尚未選擇遊戲局。");
-    const body: BudgetPermitRequest = contractValue("BudgetPermitRequest", {
-      schema_version: request.schema_version,
-      dispatch: {
-        cause_id: request.cause_id,
-        semantic_attempt: request.semantic_attempt,
-        transport_order: request.transport_order,
-        body_digest: request.body_digest,
-      },
-      decision_id: request.decision_id,
-      model: request.model,
-      price_table_version: request.price_table_version,
-      request_variant: request.request_variant,
-      retry_of_request_id: request.retry_of_request_id,
-      input_tokens_upper_bound: request.input_tokens_upper_bound,
-      max_output_tokens: request.max_tokens,
-    });
+    const value = await jsonResponse<unknown>(fetch(`/v1/runs/${this.runId}/budget/resume`, {
+      method: "POST",
+      headers: this.headers(),
+      body: "{}",
+    }));
+    return contractValue<BudgetLimitsResponse>("BudgetLimitsResponse", value);
+  }
+
+  async acquireBudgetPermit(
+    request: AnthropicPermitRequest,
+    persistedEnvelope?: BudgetPermitEnvelope,
+  ): Promise<BudgetPermitResponse> {
+    if (this.runId === null) throw new Error("尚未選擇遊戲局。");
+    const envelope = persistedEnvelope ?? createBudgetPermitEnvelope(request);
+    const body: BudgetPermitRequest = assertBudgetPermitEnvelopeIdentity(envelope, request);
+    contractValue("BudgetPermitRequest", body);
     const value = await jsonResponse<unknown>(fetch(
       `/v1/runs/${this.runId}/budget/requests/${encodeURIComponent(request.request_id)}`,
       {
         method: "PUT",
         headers: this.headers(),
-        body: JSON.stringify(body),
+        body: envelope.bodyBytes,
       },
     ));
     return contractValue<BudgetPermitResponse>("BudgetPermitResponse", value);

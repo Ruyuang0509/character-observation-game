@@ -32,11 +32,13 @@ import {
   isObservationStartEligible,
   playbackStatusTransition,
   presentRestoreIssue,
+  providerModeControl,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
   textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
   type EventLogFollower,
+  type ProviderKind,
 } from "./app-ui.js";
 import {
   BudgetGuard,
@@ -69,7 +71,6 @@ import {
 } from "./world-compatibility.js";
 
 const RUN_STORAGE = "cog.current-run";
-type ProviderKind = "mock" | "anthropic";
 
 interface SceneFixtureForTest {
   readonly simTick: number;
@@ -596,12 +597,13 @@ export function App(): React.JSX.Element {
     syncDebug();
   }, [mode, syncDebug]);
 
-  useEffect(() => {
-    activeProvider.select(providerKind === "anthropic"
+  const configureProvider = useCallback((next: ProviderKind): void => {
+    activeProvider.select(next === "anthropic"
       ? anthropicProvider.current as AnthropicProvider
       : mockProvider.current);
-    providerKindRef.current = providerKind;
-    const guard = providerKind === "anthropic" ? budgetGuard.current : mockBudgetGuard.current;
+    providerKindRef.current = next;
+    setProviderKind(next);
+    const guard = next === "anthropic" ? budgetGuard.current : mockBudgetGuard.current;
     if (guard !== null) {
       scheduler.current?.setBudgetGuard(guard);
       setMaxCalls(guard.limits.maxCalls);
@@ -611,7 +613,11 @@ export function App(): React.JSX.Element {
       setBudgetView(guard.view);
     }
     scheduler.current?.pause();
-  }, [activeProvider, providerKind]);
+  }, [activeProvider]);
+
+  useEffect(() => {
+    configureProvider(providerKind);
+  }, [configureProvider, providerKind]);
 
   useEffect(() => {
     scheduler.current?.setSpeed(speed);
@@ -701,16 +707,18 @@ export function App(): React.JSX.Element {
 
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
-  const loadExample = useCallback(async () => {
+  const loadExample = useCallback(async (requestedProvider?: ProviderKind) => {
     clearRestoreNotice();
+    const selectedProvider = requestedProvider ?? providerKindRef.current;
     try {
       assertWorldAssetsAvailable(builtInWorldConfig);
       scheduler.current?.pause();
       const created = await api.current.createRun(builtInWorldConfig, profiles, {
-        scheduler_mode: providerKindRef.current === "anthropic" ? "paid" : "mock",
+        scheduler_mode: selectedProvider === "anthropic" ? "paid" : "mock",
       });
+      configureProvider(selectedProvider);
       resetRunUsage();
-      if (providerKindRef.current === "anthropic") {
+      if (selectedProvider === "anthropic") {
         const configured = budgetGuard.current?.limits;
         if (configured !== undefined) {
           const response = await api.current.setBudgetLimits(configured);
@@ -740,7 +748,14 @@ export function App(): React.JSX.Element {
     } catch (error) {
       setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
     }
-  }, [builtInWorldConfig, clearRestoreNotice, profiles, resetRunUsage, syncDebug]);
+  }, [
+    builtInWorldConfig,
+    clearRestoreNotice,
+    configureProvider,
+    profiles,
+    resetRunUsage,
+    syncDebug,
+  ]);
 
   const save = useCallback(async () => {
     if (api.current.runId === null) return;
@@ -931,11 +946,13 @@ export function App(): React.JSX.Element {
         ? maxCalls > budgetUsage.calls
         : schedulerStop.reason === "budget_tokens"
           ? maxTokens > budgetUsage.tokens
-          : schedulerStop.reason === "budget_usd"
-            ? maxUsd > budgetUsage.usd
+        : schedulerStop.reason === "budget_usd"
+          ? maxUsd > budgetUsage.usd
+          : schedulerStop.reason === "budget_hard_stop"
+            ? !budgetView.hardStopped
             : true);
 
-  const clearSchedulerStop = (): void => {
+  const clearSchedulerStop = async (): Promise<void> => {
     if (!stopCanBeCleared) {
       setStatus(appStatus(
         schedulerStop?.reason === "auth"
@@ -945,8 +962,24 @@ export function App(): React.JSX.Element {
       ));
       return;
     }
-    scheduler.current?.clearStop();
-    const remainingStop = scheduler.current?.stopState ?? null;
+    const currentScheduler = scheduler.current;
+    if (currentScheduler === null) return;
+    try {
+      if (providerKind === "anthropic"
+        && budgetView.authoritative
+        && budgetView.awaitingResume) {
+        await currentScheduler.resumeBudget();
+      } else {
+        currentScheduler.clearStop();
+      }
+    } catch (error) {
+      setStatus(appStatus(
+        error instanceof Error ? error.message : "伺服器拒絕恢復預算。",
+        "warning",
+      ));
+      return;
+    }
+    const remainingStop = currentScheduler.stopState;
     setStatus(appStatus(
       remainingStop === null
         ? "已解除停止；按「開始」後繼續。"
@@ -1008,6 +1041,10 @@ export function App(): React.JSX.Element {
                   text: `預算已達八成警告。剩餘呼叫 ${budgetView.available.calls} 次；剩餘美元 US$${budgetView.available.usd.toFixed(4)}。美元已結算 US$${budgetView.settledUsd.toFixed(4)}，預留 US$${budgetView.reservedUsd.toFixed(4)}。`,
                 }
               : null;
+  const providerControl = providerModeControl(
+    providerKind,
+    world !== null && api.current.runId !== null,
+  );
 
   return (
     <main className="app-shell">
@@ -1231,6 +1268,8 @@ export function App(): React.JSX.Element {
               供應商
               <select
                 value={providerKind}
+                disabled={providerControl.locked}
+                aria-describedby={providerControl.locked ? "provider-mode-lock-note" : undefined}
                 onChange={(event) => {
                   const next = event.target.value as ProviderKind;
                   setProviderKind(next);
@@ -1243,6 +1282,23 @@ export function App(): React.JSX.Element {
                 <option value="anthropic">Claude</option>
               </select>
             </label>
+            {providerControl.locked && (
+              <>
+                <p id="provider-mode-lock-note" className="settings-note">
+                  {providerControl.explanation}
+                </p>
+                {providerControl.switchTarget !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void loadExample(providerControl.switchTarget ?? providerKind);
+                    }}
+                  >
+                    {providerControl.switchActionLabel}
+                  </button>
+                )}
+              </>
+            )}
 
             {providerKind === "mock" ? (
               <>
@@ -1357,7 +1413,11 @@ export function App(): React.JSX.Element {
             {schedulerStop !== null && (
               <div className="scheduler-stop" role="alert">
                 <p><strong>{schedulerStop.kind === "stopped" ? "已停止" : "已暫停"}</strong>：{schedulerStop.message}</p>
-                <button type="button" onClick={clearSchedulerStop} disabled={!stopCanBeCleared}>解除停止</button>
+                <button
+                  type="button"
+                  onClick={() => { void clearSchedulerStop(); }}
+                  disabled={!stopCanBeCleared}
+                >解除停止</button>
                 {!stopCanBeCleared && (
                   <p>{schedulerStop.reason === "auth"
                     ? "請先更正金鑰。"

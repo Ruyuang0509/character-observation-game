@@ -8,6 +8,12 @@ import type {
   PermitRequestIdentity,
 } from "@cog/provider-anthropic";
 
+import {
+  createBudgetPermitEnvelope,
+  isBudgetPermitEnvelope,
+  type BudgetPermitEnvelope,
+} from "./paid-dispatch-envelope.js";
+
 const STORAGE_KEY = "cog.paid-dispatch.v1";
 const STORAGE_VERSION = 1;
 const MAX_ATTEMPTS = 2_000;
@@ -21,6 +27,8 @@ interface StoredAttempt {
   readonly requestVariant: RequestVariant;
   readonly retryOfRequestId: BudgetRequestId | null;
   readonly requestId: BudgetRequestId;
+  readonly permitEnvelope?: BudgetPermitEnvelope;
+  /** Version-one records written before complete envelopes were persisted. */
   readonly bodyDigest?: Sha256;
 }
 
@@ -78,6 +86,7 @@ function isAttempt(value: unknown): value is StoredAttempt {
       || value["requestVariant"] === "provider_retry")
     && (value["retryOfRequestId"] === null || isRequestId(value["retryOfRequestId"]))
     && isRequestId(value["requestId"])
+    && (value["permitEnvelope"] === undefined || isBudgetPermitEnvelope(value["permitEnvelope"]))
     && (value["bodyDigest"] === undefined || isSha256(value["bodyDigest"]));
 }
 
@@ -118,7 +127,8 @@ function sameSettlement(
 
 /**
  * Durable, origin-local handoff for paid request identities and settlements.
- * It stores protocol metadata only; provider credentials and request bodies are never accepted.
+ * It stores protocol metadata and the sanitized BudgetPermitRequest bytes only;
+ * provider credentials and Anthropic message bodies are never accepted.
  */
 export class PaidDispatchStore {
   readonly #storage: Storage;
@@ -180,7 +190,7 @@ export class PaidDispatchStore {
     };
   }
 
-  rememberPermit(runId: string, request: AnthropicPermitRequest): void {
+  rememberPermit(runId: string, request: AnthropicPermitRequest): BudgetPermitEnvelope {
     const state = this.read();
     const index = state.attempts.findIndex((entry) =>
       entry.runId === runId && entry.requestId === request.request_id);
@@ -194,12 +204,21 @@ export class PaidDispatchStore {
       || existing.retryOfRequestId !== request.retry_of_request_id) {
       throw new Error("付費送件許可未對應到已持久化的請求身分。");
     }
+    if (existing.permitEnvelope !== undefined) {
+      if (existing.permitEnvelope.bodyDigest !== request.body_digest) {
+        throw new Error("同一付費送件身分不可改變凍結本文摘要。");
+      }
+      return structuredClone(existing.permitEnvelope);
+    }
     if (existing.bodyDigest !== undefined && existing.bodyDigest !== request.body_digest) {
       throw new Error("同一付費送件身分不可改變凍結本文摘要。");
     }
+    const permitEnvelope = createBudgetPermitEnvelope(request);
     const attempts = [...state.attempts];
-    attempts[index] = { ...existing, bodyDigest: request.body_digest };
+    const { bodyDigest: _legacyDigest, ...identity } = existing;
+    attempts[index] = { ...identity, permitEnvelope };
     this.write({ ...state, attempts });
+    return structuredClone(permitEnvelope);
   }
 
   rememberSettlement(runId: string, report: AnthropicSettlementReport): void {

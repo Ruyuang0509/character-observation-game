@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   validatorFor,
+  type BudgetLimitsResponse,
   type BudgetPermitResponse,
   type BudgetReport,
   type BudgetSettlementResponse,
@@ -14,6 +15,7 @@ import type {
 } from "@cog/provider-anthropic";
 
 import { ApiClient } from "./api.js";
+import { createBudgetPermitEnvelope } from "./paid-dispatch-envelope.js";
 
 const DIGEST = `sha256:${"1".repeat(64)}` as Sha256;
 const CAUSE = `sha256:${"2".repeat(64)}` as Sha256;
@@ -174,6 +176,38 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
     expect(JSON.parse(init.body as string)).not.toHaveProperty("rates");
   });
 
+  it("permit recovery sends the persisted contract bytes despite later pricing changes", async () => {
+    const original = permitRequest();
+    const envelope = createBudgetPermitEnvelope(original);
+    const response = permitResponse();
+    const fetchMock = vi.fn(async () => Response.json(response));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient();
+    client.runId = "run_paidapi0001";
+    client.lockEpoch = 7;
+
+    await client.acquireBudgetPermit({
+      ...original,
+      price_table_version: "anthropic-2027-01-01",
+      input_tokens_upper_bound: 700,
+      max_tokens: 800,
+      output_tokens_upper_bound: 800,
+      total_tokens_upper_bound: 1_500,
+      cost_upper_bound_usd: 0.003,
+      cost_upper_bound_nanos: 3_000_000,
+      rates: { input: 2, output: 3, cacheRead: 1, cacheWrite: 2 },
+    }, envelope);
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.body).toBe(envelope.bodyBytes);
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      price_table_version: original.price_table_version,
+      input_tokens_upper_bound: original.input_tokens_upper_bound,
+      max_output_tokens: original.max_tokens,
+    });
+    expect(validatorFor("BudgetPermitRequest")(JSON.parse(init.body as string))).toBe(true);
+  });
+
   it("遲到與重複 settlement 不帶 epoch，且兩次送出完全相同的契約本文", async () => {
     const response = settlementResponse();
     const fetchMock = vi.fn(async () => Response.json(response));
@@ -226,5 +260,32 @@ describe("ApiClient paid-dispatch 1.1 contracts", () => {
       maxUsd: 0.5,
       maxTokens: 2_000_000,
     })).resolves.toMatchObject({ run_id: "run_paidapi0001" });
+  });
+
+  it("budget resume 帶 current epoch 並以 BudgetLimitsResponse validator 驗證", async () => {
+    const response: BudgetLimitsResponse = {
+      schema_version: "cog.v1",
+      run_id: "run_paidapi0001",
+      ...budgetState(),
+    };
+    expect(validatorFor<BudgetLimitsResponse>("BudgetLimitsResponse")(response)).toBe(true);
+    const fetchMock = vi.fn(async () => Response.json(response));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient();
+    client.runId = "run_paidapi0001";
+    client.lockEpoch = 12;
+
+    await expect(client.resumeBudget()).resolves.toEqual(response);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/v1/runs/run_paidapi0001/budget/resume");
+    expect(init).toEqual({
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Run-Lock-Epoch": "12",
+      },
+      body: "{}",
+    });
   });
 });

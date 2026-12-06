@@ -6,6 +6,7 @@ import {
   type AdvanceResponse,
   type BudgetDimension,
   type BudgetEntry,
+  type BudgetLimitsResponse,
   type BudgetPermitResponse,
   type BudgetReport,
   type BudgetSettlementResponse,
@@ -35,6 +36,7 @@ import type {
 
 import { HttpError, type SchedulerBackend } from "./api.js";
 import { BudgetGuard, type BudgetView } from "./budget-guard.js";
+import type { BudgetPermitEnvelope } from "./paid-dispatch-envelope.js";
 import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import type {
   ProposalProvider,
@@ -50,6 +52,37 @@ const DEFAULT_LIMITS: BudgetState["limits"] = {
   usd: 0.5,
   tokens: 2_000_000,
 };
+
+function frozenBudgetState(
+  flag: "hard_stopped" | "awaiting_resume" | "waiting_for_settlement",
+): BudgetState {
+  const hardStopped = flag === "hard_stopped";
+  const waitingForSettlement = flag === "waiting_for_settlement";
+  const state: BudgetState = {
+    limits: { calls: 2, usd: 0.1, tokens: 2_000_000 },
+    used: {
+      calls: hardStopped ? 2 : 1,
+      settled_usd: 0,
+      reserved_usd: waitingForSettlement ? 0.1 : 0,
+      settled_tokens: 0,
+      reserved_tokens: 0,
+    },
+    available: {
+      calls: hardStopped ? 0 : 1,
+      usd: waitingForSettlement ? 0 : 0.1,
+      tokens: 2_000_000,
+    },
+    thresholds: {
+      warning_limits: hardStopped ? ["calls"] : [],
+      exhausted_limits: hardStopped ? ["calls"] : [],
+      hard_stopped: hardStopped,
+      awaiting_resume: flag === "awaiting_resume",
+      waiting_for_settlement: waitingForSettlement,
+    },
+  };
+  expect(validatorFor<BudgetState>("BudgetState")(state)).toBe(true);
+  return state;
+}
 
 class MemoryStorage implements Storage {
   readonly #values = new Map<string, string>();
@@ -198,6 +231,7 @@ interface LedgerEntry {
 
 class ContractBudgetBackend implements SchedulerBackend {
   readonly permitRequests: AnthropicPermitRequest[] = [];
+  readonly permitBodies: string[] = [];
   readonly settlementReports: AnthropicSettlementReport[] = [];
   readonly proposals: ActionProposal[] = [];
   readonly entries = new Map<string, LedgerEntry>();
@@ -211,8 +245,10 @@ class ContractBudgetBackend implements SchedulerBackend {
   advanceCount = 0;
   householdFailures = 0;
   settlementFailures = 0;
+  resumeRefusalMessage: string | null = null;
   fitOnlyOneReservation = false;
   pendingRefusals = 0;
+  awaitingResume = false;
 
   async advance(): Promise<AdvanceResponse> {
     this.advanceCount += 1;
@@ -255,9 +291,12 @@ class ContractBudgetBackend implements SchedulerBackend {
     return committed(context, null);
   }
 
-  async acquireBudgetPermit(request: AnthropicPermitRequest): Promise<BudgetPermitResponse> {
+  async acquireBudgetPermit(
+    request: AnthropicPermitRequest,
+    envelope?: BudgetPermitEnvelope,
+  ): Promise<BudgetPermitResponse> {
     this.permitRequests.push(structuredClone(request));
-    expect(validatorFor("BudgetPermitRequest")({
+    const permitBody = envelope?.bodyBytes ?? JSON.stringify({
       schema_version: "cog.v1",
       dispatch: {
         cause_id: request.cause_id,
@@ -272,7 +311,9 @@ class ContractBudgetBackend implements SchedulerBackend {
       retry_of_request_id: request.retry_of_request_id,
       input_tokens_upper_bound: request.input_tokens_upper_bound,
       max_output_tokens: request.max_tokens,
-    })).toBe(true);
+    });
+    this.permitBodies.push(permitBody);
+    expect(validatorFor("BudgetPermitRequest")(JSON.parse(permitBody))).toBe(true);
 
     if (this.householdFailures > 0) {
       this.householdFailures -= 1;
@@ -405,6 +446,40 @@ class ContractBudgetBackend implements SchedulerBackend {
     return report;
   }
 
+  async resumeBudget(): Promise<BudgetLimitsResponse> {
+    if (this.resumeRefusalMessage !== null) {
+      throw this.contractError(
+        "RATE_LIMITED",
+        "pending",
+        500,
+        [],
+        ["usd"],
+        this.resumeRefusalMessage,
+      );
+    }
+    const current = this.budgetState();
+    if (current.thresholds?.hard_stopped === true
+      || current.thresholds?.waiting_for_settlement === true) {
+      throw this.contractError(
+        "RUN_BUDGET_EXHAUSTED",
+        current.thresholds.hard_stopped ? "exhausted" : "pending",
+        null,
+        [],
+        current.thresholds.exhausted_limits.length > 0
+          ? current.thresholds.exhausted_limits
+          : ["usd"],
+      );
+    }
+    this.awaitingResume = false;
+    const response: BudgetLimitsResponse = {
+      schema_version: "cog.v1",
+      run_id: RUN_ID,
+      ...this.budgetState(),
+    };
+    expect(validatorFor<BudgetLimitsResponse>("BudgetLimitsResponse")(response)).toBe(true);
+    return response;
+  }
+
   private permitResponse(
     entry: LedgerEntry,
     status: BudgetPermitResponse["status"],
@@ -486,6 +561,7 @@ class ContractBudgetBackend implements SchedulerBackend {
       this.limits.tokens - this.settledTokens - this.reservedTokens,
     );
     const hardStopped = exhaustedLimits.length > 0;
+    if (hardStopped) this.awaitingResume = true;
     const state: BudgetState = {
       limits: { ...this.limits },
       used: {
@@ -503,7 +579,7 @@ class ContractBudgetBackend implements SchedulerBackend {
       thresholds: {
         warning_limits: warningLimits,
         exhausted_limits: exhaustedLimits,
-        awaiting_resume: hardStopped,
+        awaiting_resume: this.awaitingResume,
         waiting_for_settlement: !hardStopped
           && (this.reservedUsd > 0 || this.reservedTokens > 0)
           && (availableUsd === 0 || availableTokens === 0),
@@ -520,6 +596,7 @@ class ContractBudgetBackend implements SchedulerBackend {
     retryAfterMs: number | null,
     violations: ErrorResponse["error"]["violations"],
     blockedBy: readonly BudgetDimension[] = [],
+    message: string = code,
   ): HttpError {
     const response: ErrorResponse = {
       schema_version: "cog.v1",
@@ -527,7 +604,7 @@ class ContractBudgetBackend implements SchedulerBackend {
       error: {
         code,
         http_status: 429,
-        message: code,
+        message,
         retryable: reason !== "exhausted",
         retry_hint: {
           kind: reason === "exhausted" ? "stop" : "wait_and_retry",
@@ -551,7 +628,9 @@ class ContractBudgetBackend implements SchedulerBackend {
 type PaidProviderMode =
   | "normal"
   | "repair"
+  | "missing_provider_id"
   | "provider_retry"
+  | "provider_retry_exhausted"
   | "truncation"
   | "missing_usage"
   | "pending_settlement";
@@ -570,6 +649,7 @@ class PaidTestProvider implements ProposalProvider {
   maxActivePosts = 0;
   readonly mode: PaidProviderMode;
   holdFirstPost: Promise<void> | null = null;
+  onFirstPost: (() => void) | null = null;
 
   constructor(mode: PaidProviderMode = "normal") {
     this.mode = mode;
@@ -612,7 +692,10 @@ class PaidTestProvider implements ProposalProvider {
       this.providerPosts += 1;
       this.activePosts += 1;
       this.maxActivePosts = Math.max(this.maxActivePosts, this.activePosts);
-      if (this.providerPosts === 1 && this.holdFirstPost !== null) await this.holdFirstPost;
+      if (this.providerPosts === 1) {
+        this.onFirstPost?.();
+        if (this.holdFirstPost !== null) await this.holdFirstPost;
+      }
       this.activePosts -= 1;
 
       const report: AnthropicSettlementReport = {
@@ -635,7 +718,9 @@ class PaidTestProvider implements ProposalProvider {
               receipt: {
                 body_digest: request.body_digest,
                 provider_response_id: `msg_paid${String(this.providerPosts).padStart(8, "0")}`,
-                outcome: this.mode === "provider_retry" && this.requestInvocations === 1
+                outcome: (this.mode === "provider_retry" && this.requestInvocations === 1)
+                  || this.mode === "missing_provider_id"
+                  || this.mode === "provider_retry_exhausted"
                   ? "rate_limited"
                   : attemptIndex === 0 && attempts === 2
                     ? "max_tokens"
@@ -657,13 +742,17 @@ class PaidTestProvider implements ProposalProvider {
     if (this.mode === "repair" && this.requestInvocations === 1) {
       return { kind: "success", output: { malformed: true }, latencyMs: 1 };
     }
-    if (this.mode === "provider_retry" && this.requestInvocations === 1) {
+    if ((this.mode === "provider_retry" && this.requestInvocations === 1)
+      || this.mode === "missing_provider_id"
+      || this.mode === "provider_retry_exhausted") {
       return {
         kind: "provider_error",
         category: "rate_limited",
         status: 429,
         retryAfterMs: 700,
-        providerRequestId: "msg_paid_rate_limit_01",
+        providerRequestId: this.mode === "missing_provider_id"
+          ? null
+          : "msg_paid_rate_limit_01",
         latencyMs: 1,
       };
     }
@@ -775,6 +864,70 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     scheduler.stop();
   });
 
+  it.each([
+    "hard_stopped",
+    "awaiting_resume",
+    "waiting_for_settlement",
+  ] as const)("does not call advance from tickNow or clockPulse while %s is true", async (flag) => {
+    const backend = new ContractBudgetBackend();
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+    scheduler.applyAuthoritativeBudget(frozenBudgetState(flag));
+    scheduler.paused = false;
+
+    await scheduler.tickNow(1);
+    await (scheduler as unknown as { clockPulse(): Promise<void> }).clockPulse();
+
+    expect(backend.advanceCount).toBe(0);
+    scheduler.stop();
+  });
+
+  it("raises a hard-stop limit, resumes on the server, and advances again", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.limits = { calls: 1, usd: 100, tokens: 2_000_000 };
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    await runDecision(scheduler, 1);
+    expect(scheduler.stopState?.exhaustedLimits).toEqual(["calls"]);
+
+    backend.limits = { calls: 2, usd: 100, tokens: 2_000_000 };
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view).toMatchObject({
+      hardStopped: false,
+      awaitingResume: true,
+    });
+
+    await expect(scheduler.resumeBudget()).resolves.toMatchObject({
+      thresholds: { awaiting_resume: false },
+    });
+    expect(scheduler.stopState).toBeNull();
+    scheduler.start();
+    await scheduler.tickNow(1);
+
+    expect(backend.advanceCount).toBe(1);
+    scheduler.stop();
+  });
+
+  it("keeps the local hard stop and surfaces the server reason when resume is refused", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.limits = { calls: 1, usd: 100, tokens: 2_000_000 };
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    await runDecision(scheduler, 1);
+    backend.limits = { calls: 2, usd: 100, tokens: 2_000_000 };
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    const stopped = scheduler.stopState;
+    scheduler.clearStop();
+    expect(scheduler.stopState).toEqual(stopped);
+    backend.resumeRefusalMessage = "仍有待結算，伺服器拒絕恢復。";
+
+    await expect(scheduler.resumeBudget()).rejects.toThrow("仍有待結算，伺服器拒絕恢復。");
+
+    expect(scheduler.stopState).toEqual(stopped);
+    expect(scheduler.budgetGuard.view.awaitingResume).toBe(true);
+    expect(backend.advanceCount).toBe(0);
+    scheduler.stop();
+  });
+
   it("gives a truncation resend its own permit and links it to the first transport", async () => {
     const backend = new ContractBudgetBackend();
     const provider = new PaidTestProvider("truncation");
@@ -871,6 +1024,59 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     scheduler.stop();
   });
 
+  it("pauses explicitly when a paid rate-limit response has no provider request id", async () => {
+    const backend = new ContractBudgetBackend();
+    const provider = new PaidTestProvider("missing_provider_id");
+    const scheduler = schedulerFor(backend, provider, paidStore());
+
+    await runDecision(scheduler, 1);
+
+    expect(provider.providerPosts).toBe(1);
+    expect(backend.permitRequests).toHaveLength(1);
+    expect(backend.proposals).toHaveLength(0);
+    expect(scheduler.stopState).toMatchObject({
+      kind: "paused",
+      reason: "rate_limited",
+    });
+    expect(scheduler.stopState?.message).toContain("缺少請求識別碼");
+    scheduler.stop();
+  });
+
+  it("allows exactly two provider retries independent of transport order, then pauses", async () => {
+    const backend = new ContractBudgetBackend();
+    const provider = new PaidTestProvider("provider_retry_exhausted");
+    const waits: number[] = [];
+    let now = 0;
+    const scheduler = schedulerFor(backend, provider, paidStore(), {
+      now: () => now,
+      delay: async (milliseconds) => {
+        waits.push(milliseconds);
+        now += milliseconds;
+      },
+    });
+
+    await runDecision(scheduler, 1);
+
+    expect(provider.providerPosts).toBe(3);
+    expect(waits.slice(0, 2)).toEqual([700, 700]);
+    expect(waits.at(-1)).toBe(3_600);
+    expect(backend.permitRequests.map((request) => ({
+      transport: request.transport_order,
+      variant: request.request_variant,
+    }))).toEqual([
+      { transport: 1, variant: "initial" },
+      { transport: 2, variant: "provider_retry" },
+      { transport: 3, variant: "provider_retry" },
+    ]);
+    expect(backend.proposals).toHaveLength(0);
+    expect(scheduler.stopState).toMatchObject({
+      kind: "paused",
+      reason: "rate_limited",
+    });
+    expect(scheduler.stopState?.message).toContain("兩次安全重試");
+    scheduler.stop();
+  });
+
   it("keeps missing usage as 待結算 and restores it from the server report after reload", async () => {
     const backend = new ContractBudgetBackend();
     const provider = new PaidTestProvider("missing_usage");
@@ -927,14 +1133,28 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     reloaded.stop();
   });
 
-  it("reuses the persisted identity after a second-tab takeover and never sends a second provider POST", async () => {
+  it("takes over while the first provider POST is in flight and accepts its late settlement", async () => {
     const backend = new ContractBudgetBackend();
     const storage = new MemoryStorage();
     const firstProvider = new PaidTestProvider();
+    let releaseFirstPost = (): void => undefined;
+    firstProvider.holdFirstPost = new Promise<void>((resolve) => {
+      releaseFirstPost = resolve;
+    });
+    let markFirstPostStarted = (): void => undefined;
+    const firstPostStarted = new Promise<void>((resolve) => {
+      markFirstPostStarted = resolve;
+    });
+    firstProvider.onFirstPost = markFirstPostStarted;
     const first = schedulerFor(backend, firstProvider, paidStore(storage));
-    await runDecision(first, 1);
-    first.stop();
+    first.enqueuePending([pendingFor(1)]);
+    first.start();
+    const firstFlush = first.flush();
+    await firstPostStarted;
+
     const firstRequestId = backend.permitRequests[0]?.request_id;
+    expect(backend.settlementReports).toHaveLength(0);
+    expect(backend.proposals).toHaveLength(0);
 
     backend.openCount = 0;
     const takeoverProvider = new PaidTestProvider();
@@ -946,8 +1166,26 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     expect(backend.permitRequests).toHaveLength(2);
     expect(backend.permitRequests.slice(1).every((request) =>
       request.request_id === firstRequestId)).toBe(true);
-    expect(backend.proposals).toHaveLength(1);
+    expect(backend.permitBodies[1]).toBe(backend.permitBodies[0]);
+    expect(backend.settlementReports).toHaveLength(0);
+    expect(backend.proposals).toHaveLength(0);
     expect(takeover.stopState?.reason).toBe("budget_pending");
+
+    releaseFirstPost();
+    await firstFlush;
+
+    expect(backend.proposals).toHaveLength(1);
+    expect(firstProvider.providerPosts + takeoverProvider.providerPosts).toBe(1);
+    expect(backend.settlementReports).toHaveLength(1);
+    expect(backend.settlementReports[0]).toMatchObject({
+      request_id: firstRequestId,
+      settlement: {
+        status: "settled",
+        receipt: { provider_response_id: "msg_paid00000001" },
+      },
+    });
+    expect(backend.entries.get(firstRequestId ?? "")?.state).toBe("settled");
+    first.stop();
     takeover.stop();
   });
 
