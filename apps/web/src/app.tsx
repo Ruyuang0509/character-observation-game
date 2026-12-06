@@ -993,7 +993,7 @@ export function App(): React.JSX.Element {
     const currentScheduler = scheduler.current;
     if (currentScheduler === null) return;
     try {
-      await currentScheduler.resumeBudget();
+      await currentScheduler.confirmBudgetReconciliation();
       setStatus(appStatus("已確認舊紀錄，預算帳本可繼續使用。", "info"));
     } catch (error) {
       setStatus(appStatus(

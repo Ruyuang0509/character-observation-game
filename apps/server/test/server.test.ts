@@ -9455,12 +9455,26 @@ describe("Milestone 3 HTTP API", () => {
           readonly request: Record<string, unknown>;
           readonly response: Record<string, unknown>;
         }>();
-        const settlements = new Map<string, Record<string, unknown>>();
-        const providerPosts: Array<{ readonly repair: boolean }> = [];
+        const settlements = new Map<string, {
+          readonly request: Record<string, unknown>;
+          readonly response: Record<string, unknown>;
+          readonly status: number;
+        }>();
+        const permitPuts: Array<{
+          readonly request: Record<string, unknown>;
+          readonly response: Record<string, unknown>;
+          readonly status: number;
+        }> = [];
+        const providerPosts: Array<{
+          readonly repair: boolean;
+          readonly body: Record<string, unknown>;
+        }> = [];
         let activeRepair = false;
         let responseIndex = 0;
         let repairBaseByteLength: number | undefined;
+        const repairBaseByteLengths: number[] = [];
         const repairKinds: string[] = [];
+        const repairMarkers: string[] = [];
         let rulesRepairDetailCount = 0;
         const valid = JSON.stringify(waitOutput(1));
         const invalidRules = JSON.stringify({
@@ -9472,29 +9486,33 @@ describe("Milestone 3 HTTP API", () => {
         const providerResponses = path === "parse"
           ? [
               { stopReason: "end_turn", text: "{" },
+              { stopReason: "end_turn", text: "{" },
               { stopReason: "end_turn", text: valid },
             ]
           : path === "double_truncation"
             ? [
                 { stopReason: "max_tokens", text: "{" },
                 { stopReason: "max_tokens", text: "{" },
+                { stopReason: "end_turn", text: "{" },
                 { stopReason: "end_turn", text: valid },
               ]
             : path === "rules"
               ? [
+                  { stopReason: "end_turn", text: invalidRules },
                   { stopReason: "end_turn", text: invalidRules },
                   { stopReason: "end_turn", text: valid },
                 ]
               : [
                   { stopReason: "end_turn", text: valid },
                   { stopReason: "end_turn", text: valid },
+                  { stopReason: "end_turn", text: valid },
                 ];
-        const createMessage = vi.fn(async () => {
+        const createMessage = vi.fn(async (body: Record<string, unknown>) => {
           const index = responseIndex++;
           const queued = providerResponses[index];
           if (queued === undefined) throw new Error(`No matrix response for ${path} ${targetIncrement}.`);
-          providerPosts.push({ repair: activeRepair });
-          if (path === "stale" && index === 0) serverNow += 1_001;
+          providerPosts.push({ repair: activeRepair, body: structuredClone(body) });
+          if (path === "stale" && index <= 1) serverNow += 1_001;
           return {
             id: `msg_matrix_${path}_${targetIncrement}_${index}`,
             stop_reason: queued.stopReason,
@@ -9520,20 +9538,28 @@ describe("Milestone 3 HTTP API", () => {
             let padded = repair;
             if (repair !== undefined) {
               repairKinds.push(repair.kind);
+              const marker = `[matrix-current-repair-${repairKinds.length}]`;
+              repairMarkers.push(marker);
               if (repair.kind === "rules") rulesRepairDetailCount = repair.details.length;
               const base = await freezeAnthropicRequest(buildAnthropicRequest(context));
               const current = await freezeAnthropicRequest(buildAnthropicRequest(context, repair));
               const currentIncrement = current.body_byte_length - base.body_byte_length;
               const padding = targetIncrement - currentIncrement;
-              if (padding < 0) throw new Error("Matrix repair text already exceeds its target.");
+              if (padding < marker.length) {
+                throw new Error("Matrix repair text already exceeds its marked target.");
+              }
               const firstDetail = repair.details[0] ?? "";
               padded = {
                 ...repair,
-                details: [firstDetail + "x".repeat(padding), ...repair.details.slice(1)],
+                details: [
+                  firstDetail + marker + "x".repeat(padding - marker.length),
+                  ...repair.details.slice(1),
+                ],
               };
               const frozenPadded = await freezeAnthropicRequest(buildAnthropicRequest(context, padded));
               expect(frozenPadded.body_byte_length - base.body_byte_length).toBe(targetIncrement);
               repairBaseByteLength = base.body_byte_length;
+              repairBaseByteLengths.push(base.body_byte_length);
             }
             activeRepair = repair !== undefined;
             try {
@@ -9563,11 +9589,16 @@ describe("Milestone 3 HTTP API", () => {
           const permitMatch = method === "PUT"
             ? /^\/v1\/runs\/[^/]+\/budget\/requests\/([^/]+)$/u.exec(url.pathname)
             : null;
-          if (permitMatch?.[1] !== undefined && payload !== undefined && injected.statusCode === 200) {
-            permits.set(decodeURIComponent(permitMatch[1]), {
+          if (permitMatch?.[1] !== undefined && payload !== undefined) {
+            const attempt = {
               request: JSON.parse(payload) as Record<string, unknown>,
               response: JSON.parse(injected.body) as Record<string, unknown>,
-            });
+              status: injected.statusCode,
+            };
+            permitPuts.push(attempt);
+            if (injected.statusCode === 200) {
+              permits.set(decodeURIComponent(permitMatch[1]), attempt);
+            }
           }
           const settlementMatch = method === "PUT"
             ? /^\/v1\/runs\/[^/]+\/budget\/requests\/([^/]+)\/settlement$/u.exec(url.pathname)
@@ -9575,7 +9606,11 @@ describe("Milestone 3 HTTP API", () => {
           if (settlementMatch?.[1] !== undefined && payload !== undefined) {
             settlements.set(
               decodeURIComponent(settlementMatch[1]),
-              JSON.parse(payload) as Record<string, unknown>,
+              {
+                request: JSON.parse(payload) as Record<string, unknown>,
+                response: JSON.parse(injected.body) as Record<string, unknown>,
+                status: injected.statusCode,
+              },
             );
           }
           const responseHeaders = new Headers();
@@ -9623,29 +9658,58 @@ describe("Milestone 3 HTTP API", () => {
           return (dispatch?.["semantic_attempt"] as number | undefined) !== undefined &&
             (dispatch?.["semantic_attempt"] as number) > 1;
         });
+        const repairPermitPuts = permitPuts.filter((entry) => {
+          const dispatch = entry.request["dispatch"] as Record<string, unknown> | undefined;
+          return (dispatch?.["semantic_attempt"] as number | undefined) !== undefined &&
+            (dispatch?.["semantic_attempt"] as number) > 1;
+        });
         const expectedInitialPosts = path === "double_truncation" ? 2 : 1;
-        expect(repairKinds).toEqual([
-          path === "stale" ? "stale" : path === "rules" ? "rules" : "format",
-        ]);
+        const expectedRepairKind =
+          path === "stale" ? "stale" : path === "rules" ? "rules" : "format";
+        expect(repairKinds).toEqual(targetIncrement <= 1_024
+          ? [expectedRepairKind, expectedRepairKind]
+          : [expectedRepairKind]);
         if (path === "rules") expect(rulesRepairDetailCount).toBeGreaterThanOrEqual(3);
         if (targetIncrement <= 1_024) {
-          expect(repairPosts).toHaveLength(1);
-          expect(providerPosts).toHaveLength(expectedInitialPosts + 1);
-          expect(repairPermits).toHaveLength(1);
+          expect(repairPosts).toHaveLength(2);
+          expect(providerPosts).toHaveLength(expectedInitialPosts + 2);
+          expect(repairPermits).toHaveLength(2);
+          expect(repairPermitPuts).toHaveLength(2);
+          expect(repairPermitPuts.every((attempt) => attempt.status === 200)).toBe(true);
           expect(repairBaseByteLength).toBeDefined();
-          const [repairRequestId, repairPermit] = repairPermits[0] as [string, {
-            readonly request: Record<string, unknown>;
-            readonly response: Record<string, unknown>;
-          }];
-          const authorization = repairPermit.response["authorization"] as Record<string, unknown>;
-          expect(authorization["input_tokens_upper_bound"]).toBe(
-            (repairBaseByteLength as number) + 1_024 + 4_096,
-          );
-          const dispatch = repairPermit.request["dispatch"] as Record<string, unknown>;
-          const settlement = settlements.get(repairRequestId);
-          expect(settlement).toBeDefined();
-          const receipt = settlement?.["receipt"] as Record<string, unknown> | undefined;
-          expect(receipt?.["body_digest"]).toBe(dispatch["body_digest"]);
+          expect(repairBaseByteLengths).toHaveLength(2);
+          expect(repairMarkers).toHaveLength(2);
+          for (const [index, repairPost] of repairPosts.entries()) {
+            const currentMarker = repairMarkers[index] as string;
+            const otherMarker = repairMarkers[index === 0 ? 1 : 0] as string;
+            const sentBody = JSON.stringify(repairPost.body);
+            expect(sentBody).toContain(currentMarker);
+            expect(sentBody).not.toContain(otherMarker);
+            const messages = repairPost.body["messages"] as readonly Record<string, unknown>[];
+            expect(messages).toHaveLength(2);
+            expect(messages.filter((message) =>
+              typeof message["content"] === "string" &&
+              message["content"].includes("The previous proposal was rejected."))).toHaveLength(1);
+          }
+          for (const [index, [repairRequestId, repairPermit]] of repairPermits.entries()) {
+            const authorization =
+              repairPermit.response["authorization"] as Record<string, unknown>;
+            expect(authorization["input_tokens_upper_bound"]).toBe(
+              (repairBaseByteLengths[index] as number) + 1_024 + 4_096,
+            );
+            const dispatch = repairPermit.request["dispatch"] as Record<string, unknown>;
+            const settlement = settlements.get(repairRequestId);
+            expect(settlement).toBeDefined();
+            expect(settlement?.status).toBe(200);
+            expect(settlement?.response["status"]).toBe("settled");
+            const receipt =
+              settlement?.request["receipt"] as Record<string, unknown> | undefined;
+            expect(receipt?.["body_digest"]).toBe(dispatch["body_digest"]);
+            const sent = await freezeAnthropicRequest(repairPosts[index]?.body ?? {});
+            expect(receipt?.["body_digest"]).toBe(sent.body_digest);
+          }
+          // Mutation-checked: rejecting every third semantic attempt and returning
+          // 409 for every repair settlement each make this matrix fail.
           expect(scheduler.stopState).toBeNull();
           expect(storedState(fixture.app, created.runId).events.some((event) =>
             event.proposal_id !== null)).toBe(true);
@@ -9653,6 +9717,7 @@ describe("Milestone 3 HTTP API", () => {
           expect(repairPosts).toHaveLength(0);
           expect(providerPosts).toHaveLength(expectedInitialPosts);
           expect(repairPermits).toHaveLength(0);
+          expect(repairPermitPuts).toHaveLength(0);
           expect(scheduler.stopState).toMatchObject({
             reason: "paid_dispatch",
             message: "修復內容超過上限，已停止送出。",
@@ -9730,6 +9795,7 @@ describe("Milestone 3 HTTP API", () => {
     const session = client.sessionCookie();
     if (session === undefined) throw new Error("Missing old-tab owner session.");
     const originalFetch = globalThis.fetch;
+    const oldTabPermitAttempts: JsonResponse<ErrorResponse>[] = [];
     const oldTabFetch: typeof fetch = async (input, init) => {
       if (typeof input !== "string" && !(input instanceof URL)) {
         throw new Error("Old ApiClient unexpectedly used a Request object.");
@@ -9751,10 +9817,18 @@ describe("Milestone 3 HTTP API", () => {
           responseHeaders.set(key, Array.isArray(value) ? value.join(", ") : String(value));
         }
       }
-      return new Response(injected.body === "" ? null : injected.body, {
+      const response = new Response(injected.body === "" ? null : injected.body, {
         status: injected.statusCode,
         headers: responseHeaders,
       });
+      if (method === "PUT" &&
+          /^\/v1\/runs\/[^/]+\/budget\/requests\/[^/]+$/u.test(url.pathname)) {
+        oldTabPermitAttempts.push({
+          response: response.clone(),
+          body: JSON.parse(injected.body) as ErrorResponse,
+        });
+      }
+      return response;
     };
     globalThis.fetch = oldTabFetch;
     const oldApi = new OldApiClient();
@@ -9783,18 +9857,15 @@ describe("Milestone 3 HTTP API", () => {
     }
     expect(oldScheduler.stopState).toMatchObject({ reason: "paid_dispatch" });
     expect(oldScheduler.stopState?.message).toBe("無法取得可驗證的付費送件許可，未向供應商送出請求。");
+    expect(oldTabPermitAttempts).toHaveLength(1);
+    const oldInitial = oldTabPermitAttempts[0] as JsonResponse<ErrorResponse>;
+    expectError(oldInitial, "VERSION_UNSUPPORTED", 400);
+    expect(oldInitial.body.error.violations).toContainEqual(expect.objectContaining({
+      path: "/headers/x-cog-paid-dispatch",
+      detail: "repair_bound_version_mismatch_reload_required",
+    }));
     expect(providerPost).not.toHaveBeenCalled();
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(0);
-
-    const oldInitial = await client.json<ErrorResponse>(initialPath, {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        "x-run-lock-epoch": String(epoch),
-      },
-      body: JSON.stringify(initial),
-    });
-    expectError(oldInitial, "VERSION_UNSUPPORTED", 400);
     expect(app.gameDatabase.budgetRequests(runId)).toHaveLength(0);
     app.gameDatabase.raw.prepare(
       "UPDATE run_budgets SET legacy_overlap_unresolved = 0 WHERE run_id = ?",
@@ -11446,6 +11517,19 @@ describe("Milestone 3 HTTP API", () => {
     expect((app.gameDatabase.raw.prepare(
       "SELECT dispatch_bound_disabled FROM run_budgets WHERE run_id = ?",
     ).get(runA.runId) as { dispatch_bound_disabled: number }).dispatch_bound_disabled).toBe(0);
+
+    const sameRunDecision = await paidDecision(client, runA.runId, runA.epoch, "chr_azhe");
+    const sameRunPath = "/v1/runs/" + runA.runId +
+      "/budget/requests/req-fix3-breaker-same-run";
+    const sameRun = await client.put<BudgetPermitResponse>(
+      sameRunPath,
+      await negotiatedPermitBody(sameRunDecision.context, sameRunDecision.causeId),
+      runA.epoch,
+    );
+    expect(sameRun.response.status).toBe(200);
+    expect(sameRun.body.dispatch_authorized).toBe(true);
+    expect(app.gameDatabase.budgetRequests(runA.runId)).toHaveLength(2);
+
     expect(app.gameDatabase.markVerifiedDispatchBoundFailure(
       runA.runId,
       "2026-12-07T00:00:00.000Z",
@@ -11454,7 +11538,7 @@ describe("Milestone 3 HTTP API", () => {
       "SELECT dispatch_bound_disabled FROM run_budgets WHERE run_id = ?",
     ).get(runA.runId) as { dispatch_bound_disabled: number }).dispatch_bound_disabled).toBe(1);
 
-    const blockedDecision = await paidDecision(client, runA.runId, runA.epoch, "chr_azhe");
+    const blockedDecision = await paidDecision(client, runA.runId, runA.epoch, "chr_wenwen");
     const blockedPath = "/v1/runs/" + runA.runId +
       "/budget/requests/req-fix3-breaker-blocked";
     const blockedBody = await negotiatedPermitBody(
@@ -11463,7 +11547,7 @@ describe("Milestone 3 HTTP API", () => {
     );
     const blocked = await client.put<ErrorResponse>(blockedPath, blockedBody, runA.epoch);
     expectError(blocked, "VERSION_UNSUPPORTED", 400);
-    expect(app.gameDatabase.budgetRequests(runA.runId)).toHaveLength(1);
+    expect(app.gameDatabase.budgetRequests(runA.runId)).toHaveLength(2);
 
     const decisionB = await paidDecision(client, runB.runId, runB.epoch, "chr_xiaoqing");
     const allowedB = await client.put<BudgetPermitResponse>(
@@ -12562,7 +12646,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(app.gameDatabase.budgetStatus(runId).awaitingResume).toBe(true);
   });
 
-  it("repair cap resume: reopened lease plans from its durable cause", async () => {
+  it("repair cap resume: a complete-settled expired proposal prices the reopened stale repair", async () => {
     let now = Date.parse("2026-12-07T03:00:00.000Z");
     const clock: ServerClock = { now: () => new Date(now) };
     const { app, client } = await startServer({
@@ -12580,14 +12664,30 @@ describe("Milestone 3 HTTP API", () => {
     expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
     expect((await client.put(initialPath + "/settlement", {
       schema_version: "cog.v1",
-      status: "usage_unknown",
+      status: "settled",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
       receipt: {
         body_digest: initialDispatch["body_digest"],
-        provider_response_id: "msg_repair_resume_expired_invalid",
-        outcome: "invalid_output",
+        provider_response_id: "msg_repair_resume_expired_complete",
+        outcome: "complete",
       },
     })).response.status).toBe(200);
     now += 1_001;
+    const expiredProposal = await submit(
+      client,
+      runId,
+      epoch,
+      first.context,
+      proposal(first.context, "prp_repairexpired01"),
+    ) as unknown as JsonResponse<ErrorResponse>;
+    expectError(expiredProposal, "DECISION_EXPIRED", 410);
+    expect(app.gameDatabase.semanticRepair(runId, first.causeId, 2)).toEqual({
+      kind: "stale",
+      details: [expiredProposal.body.error.message],
+    });
     const reopened = await client.json<DecisionContext>(
       "/v1/runs/" + runId + "/decisions",
       {
@@ -12635,6 +12735,73 @@ describe("Milestone 3 HTTP API", () => {
     );
     expectError(refused, "RUN_BUDGET_EXHAUSTED", 429);
     expect(refused.body.error.budget_failure?.blocked_by).toEqual(["tokens"]);
+  });
+
+  it("repair cap resume: excludes a historical decision after its fallback resolves the cause", async () => {
+    const { app, client } = await startServer({
+      semanticAttemptLimit: 3,
+      leaseSeconds: 3_600,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_repair_resume_resolved_fallback");
+    const opened = await paidDecision(client, runId, epoch, "chr_xiaoqing");
+    const initialId = "req-repair-resume-fallback-initial";
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/" + initialId;
+    const initial = await negotiatedPermitBody(opened.context, opened.causeId);
+    const initialDispatch = initial["dispatch"] as Record<string, unknown>;
+    expect(
+      (initial["input_tokens_upper_bound"] as number) +
+      (initial["max_output_tokens"] as number),
+    ).toBe(13_480);
+    expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
+    expect((await client.put(initialPath + "/settlement", {
+      schema_version: "cog.v1",
+      status: "settled",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      receipt: {
+        body_digest: initialDispatch["body_digest"],
+        provider_response_id: "msg_repair_resume_fallback_invalid",
+        outcome: "invalid_output",
+      },
+    })).response.status).toBe(200);
+    const abandoned = await client.post<CommitResult>(
+      "/v1/runs/" + runId + "/decisions/" + opened.context.decision_id + "/abandon",
+      { schema_version: "cog.v1", reason: "refused", attempts_used: 1 },
+      epoch,
+    );
+    expect(abandoned.response.status).toBe(200);
+    expect(app.gameDatabase.openDecisions(runId)).toHaveLength(0);
+    expect(app.gameDatabase.getDecision(runId, opened.context.decision_id)).toMatchObject({
+      status: "resolved",
+      outcome: "fallback",
+    });
+
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 1,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: 13_512,
+    });
+    expect(app.gameDatabase.budgetStatus(runId).hardStopped).toBe(true);
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 10,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: 13_512,
+    });
+    expect(app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      hardStopped: false,
+      awaitingResume: true,
+      availableTokens: 13_512,
+    });
+    const resumed = await client.post<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/resume",
+      {},
+      epoch,
+    );
+    expect(resumed.response.status).toBe(200);
+    expect(resumed.body.thresholds?.awaiting_resume).toBe(false);
   });
 
   it("repair cap resume: proposal failure arriving before settlement is durable", async () => {

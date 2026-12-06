@@ -452,6 +452,9 @@ class ContractBudgetBackend implements SchedulerBackend {
   }
 
   async resumeBudget(): Promise<BudgetLimitsResponse> {
+    // The real endpoint confirms reconciliation transactionally before it may
+    // still refuse resume for a hard limit.
+    this.reconciliationPending = false;
     if (this.resumeRefusalMessage !== null) {
       throw this.contractError(
         "RATE_LIMITED",
@@ -1003,7 +1006,7 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     scheduler.stop();
   });
 
-  it("surfaces reconciliation independently and clears it after server resume", async () => {
+  it("confirms reconciliation without clearing an unrelated usage-sync stop", async () => {
     const backend = new ContractBudgetBackend();
     backend.reconciliationPending = true;
     const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
@@ -1015,9 +1018,33 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
       awaitingResume: false,
     });
 
-    backend.reconciliationPending = false;
-    await scheduler.resumeBudget();
+    scheduler.stopForUsageSyncFailure();
+    const usageSyncStop = scheduler.stopState;
+    await scheduler.confirmBudgetReconciliation();
     expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(false);
+    expect(scheduler.stopState).toEqual(usageSyncStop);
+    expect(scheduler.stopState?.reason).toBe("usage_sync");
+    scheduler.stop();
+  });
+
+  it("refreshes the authoritative budget after reconciliation succeeds but resume is refused", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.limits = { calls: 1, usd: 100, tokens: 2_000_000 };
+    backend.calls = 1;
+    backend.reconciliationPending = true;
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(true);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+
+    await expect(scheduler.confirmBudgetReconciliation())
+      .rejects.toThrow("RUN_BUDGET_EXHAUSTED");
+
+    expect(backend.reconciliationPending).toBe(false);
+    expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(false);
+    expect(scheduler.budgetGuard.view.hardStopped).toBe(true);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
     scheduler.stop();
   });
 

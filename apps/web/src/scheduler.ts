@@ -390,6 +390,26 @@ export class SimulationScheduler {
     return response;
   }
 
+  async confirmBudgetReconciliation(): Promise<BudgetLimitsResponse> {
+    if (this.backend.resumeBudget === undefined) {
+      throw new Error("遊戲後端不支援預算恢復。");
+    }
+    let response: BudgetLimitsResponse;
+    try {
+      response = await this.backend.resumeBudget();
+    } catch (error) {
+      // Reconciliation may commit before a separate budget check refuses the
+      // resume. Re-read both the flag and budget stop from the authority.
+      await this.refreshAuthoritativeBudget();
+      throw error;
+    }
+    this.budgetGuard.setPendingReconciliation(
+      this.backend.budgetReconciliationPending?.() ?? false,
+    );
+    this.applyAuthoritativeBudget(response);
+    return response;
+  }
+
   enqueuePending(pending: readonly PendingDecision[]): void {
     for (const decision of pending) {
       if (

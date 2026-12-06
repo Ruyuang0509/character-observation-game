@@ -1250,6 +1250,13 @@ function storedDecisionHasCause(state: EngineState, decision: StoredDecision): b
     planCompletePendingAllowed(state, trigger);
 }
 
+function storedDecisionCauseIsPending(state: EngineState, decision: StoredDecision): boolean {
+  return state.pendingDecisions.some((pending) =>
+    pending.actor_id === decision.actorId &&
+    pending.reason === decision.context.trigger.reason &&
+    pending.source_event_id === decision.context.trigger.source_event_id);
+}
+
 /** Put an invalidated lease's trigger back before removing its runtime record. */
 function invalidateDecisionLease(state: EngineState, decision: StoredDecision): EngineState {
   const trigger = state.runtime.decisions[decision.decisionId]?.trigger ?? {
@@ -3225,13 +3232,26 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         : []));
   }
 
-  function verifyDecision(run: StoredRun, decisionId: string): StoredDecision {
+  function verifyDecision(
+    run: StoredRun,
+    decisionId: string,
+    recordExpiredProposal = false,
+  ): StoredDecision {
     const decision = database.getDecision(run.runId, decisionId);
     if (decision === undefined) {
       throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId, decision_id: decisionId } });
     }
     if (clock.now().getTime() > decision.expiresAtMs) {
+      const failure = new AppError("DECISION_EXPIRED", {
+        details: { run_id: run.runId, decision_id: decisionId },
+      });
       if (decision.status === "open") {
+        if (recordExpiredProposal) {
+          recordProposalRepair(database, run, decision, {
+            kind: "stale",
+            details: [failure.message],
+          });
+        }
         const prepared = deferBusyPendingDecisions(run.state);
         const requeue = storedDecisionHasCause(prepared, decision);
         const invalidated = requeue
@@ -3253,12 +3273,21 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
         );
       }
-      throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
+      throw failure;
     }
     if (decision.status !== "open") {
       throw new AppError("DECISION_ALREADY_RESOLVED", { details: { run_id: run.runId, decision_id: decisionId } });
     }
     if (!storedDecisionHasCause(run.state, decision)) {
+      const failure = new AppError("DECISION_EXPIRED", {
+        details: { run_id: run.runId, decision_id: decisionId },
+      });
+      if (recordExpiredProposal) {
+        recordProposalRepair(database, run, decision, {
+          kind: "stale",
+          details: [failure.message],
+        });
+      }
       const discarded = discardDecisionLease(run.state, decision);
       const writer = run.writerEvidence;
       const recorded = writer === undefined
@@ -3275,7 +3304,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         run.state.memories.length,
         { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
       );
-      throw new AppError("DECISION_EXPIRED", { details: { run_id: run.runId, decision_id: decisionId } });
+      throw failure;
     }
     return decision;
   }
@@ -3800,7 +3829,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(unknownField(actionProposalValidator.errors) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       const proposal = request.body;
-      let decision = verifyDecision(run, request.params.decisionId);
+      let decision = verifyDecision(run, request.params.decisionId, true);
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
@@ -3825,9 +3854,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         }, request.params.decisionId);
       }
       if (!storedDecisionHasCause(run.state, decision)) {
-        throw new AppError("DECISION_EXPIRED", {
+        const failure = new AppError("DECISION_EXPIRED", {
           details: { run_id: run.runId, decision_id: decision.decisionId, proposal_id: proposal.proposal_id },
         });
+        recordProposalRepair(database, run, decision, {
+          kind: "stale",
+          details: [failure.message],
+        });
+        throw failure;
       }
       if (
         proposal.context_digest !== decision.contextDigest ||
@@ -4346,7 +4380,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       for (const request of database.budgetRequests(run.runId)) {
         const decision = database.getDecision(run.runId, request.decisionId);
-        if (decision !== undefined && storedDecisionHasCause(run.state, decision)) {
+        if (decision !== undefined &&
+            storedDecisionCauseIsPending(run.state, decision) &&
+            storedDecisionHasCause(run.state, decision)) {
           const key = decisionKey(decision);
           if (!decisions.has(key)) decisions.set(key, decision);
         }
