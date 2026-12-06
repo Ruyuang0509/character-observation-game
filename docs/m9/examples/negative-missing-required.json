@@ -1,12 +1,14 @@
 {
   "expect": "CharacterProfile 拒絕：缺必填欄 sprite_key",
+  "kind": "contract",
+  "expect_error": "sprite_key",
   "run_request": {
     "world_config": {
       "schema_version": "cog.v1",
       "world_id": "wld_oc_3221d6b8fdc7",
       "content_version": "apt4.0",
       "title": "霧海群島",
-      "setting_summary": "如果記憶可以點燃，每點一盞燈，就少記得一件事。群島終年起霧，一年有兩百天看不見對岸。這裡的人學會用記憶點燈：每點一盞，就少記得一件事。只有燃憶公會的點燈人可以合法點燈。霧港是群島唯一的深水港，港務廳、鐘樓和公會都擠在碼頭邊的三條街上。【舞台，待作者確認】三人合租霧港碼頭街上一間三房公寓，共用一個浴室、廚房和客廳。",
+      "setting_summary": "如果記憶可以點燃，每點一盞燈，就少記得一件事。群島終年起霧，一年有兩百天看不見對岸。這裡的人學會用記憶點燈：每點一盞，就少記得一件事。只有燃憶公會的點燈人可以合法點燈。燒掉的記憶回不來，旁人對那件事的印象也會跟著變淡。霧港是群島唯一的深水港。港務廳、鐘樓和公會都擠在碼頭邊的三條街上，霧太濃的時候，船靠鐘聲進港。公會的燈油不是煉出來的，是每年秋天從沉船灣底下撈上來的。【舞台，待作者確認】三人合租霧港碼頭街上一間三房公寓，共用一個浴室、廚房和客廳。",
       "world_rules": [
         {
           "rule_id": "rule_oc_burning_memory",
@@ -871,20 +873,24 @@
         "speech_style": "",
         "backstory_facts": [
           {
-            "fact_id": "fact_oc_c01_1",
+            "fact_id": "fact_oc_e54115d95875_1",
             "text": "在海邊的鹽灘長大，十二歲那年被師父帶回鐘樓，一直以為自己是獨子。"
           },
           {
-            "fact_id": "fact_oc_c01_2",
+            "fact_id": "fact_oc_e54115d95875_2",
             "text": "能力：燃憶術，點燃自己的一段記憶，換來一夜不滅的燈。"
           },
           {
-            "fact_id": "fact_oc_c01_3",
+            "fact_id": "fact_oc_e54115d95875_3",
             "text": "關於灰鷺：師徒，每天清晨一起爬三百級台階去點燈。"
           },
           {
-            "fact_id": "fact_oc_c01_4",
+            "fact_id": "fact_oc_e54115d95875_4",
             "text": "關於澄明：舊識，常在港務廳的櫃檯前為了燈油帳吵架。"
+          },
+          {
+            "fact_id": "fact_oc_e54115d95875_5",
+            "text": "點燈曆 12 年冬，鐘樓失火：鐘樓頂層起火，燒掉三桶燈油。那一晚值班的，是一名見習點燈人和一名港務廳的稽查員。"
           }
         ],
         "long_term_goals": [
@@ -918,15 +924,15 @@
         "speech_style": "",
         "backstory_facts": [
           {
-            "fact_id": "fact_oc_c02_1",
+            "fact_id": "fact_oc_288019ebb427_1",
             "text": "她把本名燒給了大退潮那一夜的燈，換來整座港口的光。"
           },
           {
-            "fact_id": "fact_oc_c02_2",
+            "fact_id": "fact_oc_288019ebb427_2",
             "text": "能力：一口氣點亮整條街的燈。"
           },
           {
-            "fact_id": "fact_oc_c02_3",
+            "fact_id": "fact_oc_288019ebb427_3",
             "text": "關於朔夜：師徒，每天清晨一起爬三百級台階去點燈。"
           }
         ],
@@ -934,7 +940,7 @@
         "hard_limits": [],
         "secrets": [
           {
-            "fact_id": "sec_oc_c02_1",
+            "fact_id": "sec_oc_288019ebb427_1",
             "text": "鐘樓那場火，是你親手點的。"
           }
         ],
@@ -956,15 +962,23 @@
         "speech_style": "",
         "backstory_facts": [
           {
-            "fact_id": "fact_oc_c03_1",
+            "fact_id": "fact_oc_aee0c11c745f_1",
             "text": "關於朔夜：舊識，常在港務廳的櫃檯前為了燈油帳吵架。"
+          },
+          {
+            "fact_id": "fact_oc_aee0c11c745f_2",
+            "text": "點燈曆 12 年冬，鐘樓失火：鐘樓頂層起火，燒掉三桶燈油。那一晚值班的，是一名見習點燈人和一名港務廳的稽查員。"
+          },
+          {
+            "fact_id": "fact_oc_aee0c11c745f_3",
+            "text": "點燈曆 13 年春，封港三日：港務廳以清點燈油為由封港三天，其實是在找一個從公會逃走的人。"
           }
         ],
         "long_term_goals": [],
         "hard_limits": [],
         "secrets": [
           {
-            "fact_id": "sec_oc_c03_1",
+            "fact_id": "sec_oc_aee0c11c745f_1",
             "text": "你私下替公會記了一本「誰燒掉了什麼」的帳。"
           }
         ],

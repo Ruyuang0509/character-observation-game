@@ -43,9 +43,16 @@ function crossErrors(run, envelope) {
   if (ids2(wc.scene.locations, "location_id") !== ids2(t.scene.locations, "location_id")) errors.push("地點 ID 必須和範本相同");
   if (ids2(wc.scene.objects, "object_id") !== ids2(t.scene.objects, "object_id")) errors.push("物件 ID 必須和範本相同");
   if (envelope?.room_assignment) {
-    const rooms = Object.values(envelope.room_assignment);
+    const assignment = envelope.room_assignment;
+    const locations = new Set(wc.scene.locations.map((l) => l.location_id));
+    const rooms = Object.values(assignment);
     if (new Set(rooms).size !== rooms.length) errors.push("兩個角色分到同一間房");
-    for (const id of Object.keys(envelope.room_assignment)) if (!ids.has(id)) errors.push(`room_assignment 引用不存在的角色 ${id}`);
+    for (const [id, room] of Object.entries(assignment)) {
+      if (!ids.has(id)) errors.push(`room_assignment 引用不存在的角色 ${id}`);
+      if (!locations.has(room)) errors.push(`room_assignment 指到不存在的房間 ${room}`);
+      else if (!room.startsWith("loc_room_")) errors.push(`room_assignment 指到的不是臥室 ${room}`);
+    }
+    for (const id of ids) if (!(id in assignment)) errors.push(`角色 ${id} 沒有分到房間`);
   }
   return errors;
 }
@@ -70,11 +77,12 @@ try {
 }
 
 for (const name of readdirSync(dir).filter((f) => f.startsWith("negative-")).sort()) {
-  const { expect, run_request: run } = load(name);
+  // 每個反例只該有一個預期的錯，而且錯誤訊息要含 expect_error，免得因為別的原因被擋還顯示 PASS
+  const { expect, kind, expect_error: wanted, run_request: run, room_assignment } = load(name);
   const c = contractErrors(run);
-  const x = crossErrors(run);
-  const wantContract = expect.includes("拒絕");
-  const ok = wantContract ? c.length > 0 : c.length === 0 && x.length > 0;
+  const x = crossErrors(run, room_assignment ? { room_assignment } : undefined);
+  const hits = (list) => list.length === 1 && list[0].includes(wanted);
+  const ok = kind === "contract" ? hits(c) : c.length === 0 && hits(x);
   report(ok, `${name}：${expect}`, [...c, ...x].slice(0, 3).join("; "));
 }
 process.exit(failed ? 1 : 0);

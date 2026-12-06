@@ -1,6 +1,6 @@
 # M9 早期草案：OC Studio → 觀察屋 角色／世界匯入格式
 
-狀態：**早期草案（m9-draft.2）**，2026-12-06。路線圖把 M9 排在 M8 簽收之後；這份是提前做的版本，只有文件與範例，沒有匯入器程式。§7 的三題已有顧問共識（[consensus.md](consensus.md)），本版已把結論寫進 §3、§4、§5。
+狀態：**早期草案（m9-draft.3）**，2026-12-06。路線圖把 M9 排在 M8 簽收之後；這份是提前做的版本，只有文件與範例，沒有匯入器程式。§7 的三題已有顧問共識（[consensus.md](consensus.md)），本版已把結論寫進 §3、§4、§5。
 
 **結論。** OC Studio 的帳號匯出檔（`app: "oc-studio"`，版本 2）可以直接當來源。三位角色加一個世界，能轉成一份通過 `cog.v1` 契約、也能被 apt4.0 場景美術載入的 `{world_config, profiles, seed}`。可直接或轉換帶過去的有：名字、簡介、個性、背景、願望、秘密、喜惡、世界簡介與設定條目、角色之間的關係。OC Studio 沒有的：**口吻、底線、開場情境、關係數值**，這幾項要作者補，或先用預設值。觀察屋這邊也有缺口，最大的是建局時不能指定誰住哪間房，而且角色顏色、預設台詞都綁死內建三人的 ID（見 §5）。
 
@@ -17,7 +17,7 @@
 node --experimental-transform-types --experimental-loader ./apps/server/scripts/typescript-loader.mjs docs/m9/check-examples.mjs
 ```
 
-2026-12-06 併入最新 `claude/project-thread-o34b9u`（含 M5、M6 修正）後的結果：5 項全部 PASS。前端場景美術用了 TypeScript 參數屬性，所以要用 `--experimental-transform-types`，只剝型別的模式載入不了。
+2026-12-06 併入最新 `claude/project-thread-o34b9u`（含 M5、M6 修正）後的結果：6 項全部 PASS。前端場景美術用了 TypeScript 參數屬性，所以要用 `--experimental-transform-types`，只剝型別的模式載入不了。
 
 ---
 
@@ -26,7 +26,7 @@ node --experimental-transform-types --experimental-loader ./apps/server/scripts/
 **來源：OC Studio `integrate` 分支 `82310a7`。**
 
 - 匯出：`GET /api/export`（`server/src/OcStudio.Api/Transfer/TransferService.cs` `ExportAsync`）回傳一個 zip，內含 `library.json`，外層是 `{ app: "oc-studio", version: 2, exportedAt, library }`，圖片原檔放在 `images/`。舊版原型的單檔 JSON 備份是 `version: 1`，圖片用 data URL 內嵌。
-- `library` 的形狀：`web/src/model/types.js` 的 `Library` typedef，以及 `server/src/OcStudio.Api/Docs/Dtos.cs` 的 `CharacterDto / WorldDto / RelationDto`。匯出另外附帶 `listing`、`social`、`posts`、`daily`、`crossRelations`、`makers`、`favorites`、`feedback`，這些觀察屋都不讀。
+- `library` 的形狀：`web/src/model/types.js` 的 `Library` typedef，以及 `server/src/OcStudio.Api/Docs/Dtos.cs` 的 `CharacterDto / WorldDto / RelationDto`。`library` 另外附帶 `profile`（顯示名稱、自介、站外聯絡方式）、`signups`、`social`、`posts`、`daily`、`crossRelations`、`makers`、`favorites`、`feedback`，每個角色和世界也帶 `listing`，這些觀察屋都不讀。
 - 去識別樣本：`server/tests/OcStudio.Tests/Fixtures/sample-backup.json`（由 `scripts/export-sample.mjs` 從 `web/src/model/sample-library.js` 產生，全部是虛構資料）。正例就是用這份。
 - 新角色的預設欄位（`web/src/model/templates.js`）：身分、年齡、外觀、性格、喜歡與討厭、能力、背景故事（公開），秘密（不公開）。欄位是 `{key, label, value, tier, format, sectionId}` 的自由清單，作者可以改名、刪掉或自己加，**欄名不是固定 schema**。
 
@@ -57,7 +57,7 @@ node --experimental-transform-types --experimental-loader ./apps/server/scripts/
 | `summary`（≤400） | `tagline` + 身分 + 年齡 + 外觀 | **轉換**：依序串成短段落，超出 400 字從外觀開始截。 |
 | `traits`（≤8 項，每項 ≤20） | 性格；`tags` 備選 | **轉換**：性格欄用 `，、。；` 切句，每句一項。超過 20 字的句子改進 `backstory_facts` 並標 `issues`。`tags` 多半是作者的分類（例：「袖口記事」），預設不進 traits。 |
 | `speech_style`（≤200） | 無；`interaction.lines` 可參考 | **待補**，可留白。OC Studio 沒有口吻欄。作者可以自己寫，或先勾選幾句台詞（`interaction.lines` 或自己貼）再按「請 GPT 擬稿」：只送出勾選的台詞，草稿旁標「推論」，作者按「採用」才寫進角色卡（改過也一樣）。不自動擬稿。[共識第 1 題](consensus.md) |
-| `backstory_facts`（≤12 項，每項 ≤200） | 背景故事、能力、其他沒對到的公開／劇透欄、關係的 `note / noteA / noteB` | **轉換**：背景故事按句號切；能力寫成「能力：…」；關係寫成「關於{對方}：{label}，{note}」（有 `noteA/noteB` 時用該方向的那句）。`fact_id` = `fact_oc_<來源角色短碼>_<n>`。超過 12 項，依上列順序保留前 12 項並標 `issues`。 |
+| `backstory_facts`（≤12 項，每項 ≤200） | 背景故事、能力、其他沒對到的公開／劇透欄、關係的 `note / noteA / noteB` | **轉換**：背景故事按句號切；能力寫成「能力：…」；關係寫成「關於{對方}：{label}，{note}」（有 `noteA/noteB` 時用該方向的那句）。`fact_id` = `fact_oc_<character_id 的 12 碼雜湊>_<n>`，秘密用 `sec_oc_<同一雜湊>_<n>`（不能拿來源 ID 轉小寫，理由同 `character_id`）。超過 12 項，依上列順序保留前 12 項並標 `issues`。 |
 | `long_term_goals`（≤4，`priority` 1–3） | 「真正的願望／願望／目標」等自訂欄 | **轉換**：每個欄一個目標，priority 依欄位順序 1、2、3。預設範本沒有這欄，所以多數角色會是**待補**。 |
 | `hard_limits`（≤6，每項 ≤120） | 無 | **待補**，只由作者寫，只帶作者明寫的內容，可為空陣列。不請模型擬稿，因為模型可能把一句玩笑寫成永久禁忌。[共識第 1 題](consensus.md) |
 | `secrets`（≤4，每項 ≤200） | 秘密 | **轉換 + 作者決定**：改成對角色本人說的第二人稱（內建卡的寫法：「你喜歡文文。」）。每條**預設不勾**，作者逐條勾「角色本人知道這件事，我也同意讓本局模型讀取」才帶入，見 §5.1 的第 2 點。 |
@@ -101,7 +101,7 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 - 文字（`note / noteA / noteB`）沒有地方放，改寫進雙方的 `backstory_facts`（§3.1）。
 - 所有本局角色都是室友，所以每條都加 `roommate` 標籤（佔 3 個之一）。
 - 兩人在 OC Studio 沒有關係的，補一對室友預設 `{affinity: 10, trust: 20, familiarity: 20, labels: ["roommate"]}`。
-- 另一方不在這局的關係，**略過**並標 `issues`（例：範例裡的 r-03、r-04）。
+- 另一方不在這局的關係，**略過**並標 `issues`（例：範例裡的 r-03、r-04、r-05、r-07）。
 - `private` 的關係照帶（它是兩人之間的事實），但它的 note 可能是秘密，標 `作者決定`。
 
 | OC Studio 標籤 | 觀察屋標籤 | 預設 affinity / trust / familiarity |
@@ -141,7 +141,7 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 ```jsonc
 {
   "format": "cog.oc-import.v0",
-  "mapping_version": "m9-draft.1",       // 這份對照表的版本
+  "mapping_version": "m9-draft.3",       // 這份對照表的版本
   "target_schema": "cog.v1",
   "source": {
     "app": "oc-studio",
@@ -164,12 +164,12 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 **驗收規則**（`check-examples.mjs` 做的事）：
 
 1. `run_request.world_config` 通過 `validateContract("WorldConfig")`，每張卡通過 `validateContract("CharacterProfile")`。
-2. 交叉核對：`character_id`、`fact_id` 不重複；關係兩端都在 `profiles` 裡、不指向自己；`content_version`、`scene.grid`、地點與物件 ID 和範本一致；`room_assignment` 一人一間。
+2. 交叉核對：`character_id`、`fact_id` 不重複；關係兩端都在 `profiles` 裡、不指向自己；`content_version`、`scene.grid`、地點與物件 ID 和範本一致；`room_assignment` 每人都有、一人一間、房間存在且是臥室。
 3. 前端 `assertWorldAssetsAvailable(world_config)` 不丟錯（apt4.0 美術能載入）。
 
 4. 匯入包的 `profile_version`：建局時角色設定封存；作者之後再改，重匯時升版（§3.1）。
 
-反例要被擋：缺 `sprite_key` 與名字超過 20 字被契約拒絕；關係指向不在本局的角色時契約會**放行**，要靠第 2 點的交叉核對抓到。這表示真正的匯入器不能只跑 `validateContract`。
+反例要被擋：缺 `sprite_key` 與名字超過 20 字被契約拒絕；關係指向不在本局的角色、分房指到不存在的房間時契約會**放行**，要靠第 2 點的交叉核對抓到。每個反例檔都寫明預期的錯誤（`expect_error`），檢查時要恰好出現那一個錯才算 PASS。這表示真正的匯入器不能只跑 `validateContract`。
 
 **分房。** 共識決定在 M7 前的 `cog.v1` 修訂加入建局選填欄位 `starts`。在那之前，匯入包用頂層的 `room_assignment` 記分房；修訂上線後改放 `run_request.starts`，欄位形狀以修訂後的契約為準。拒絕條件一樣：房間不存在、指派局外角色、一人兩房、兩人同一間臥室。M9 只驗分房範例，選房介面等匯入器再驗。
 
@@ -177,7 +177,7 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 
 1. 只讀 zip 裡唯一的 `library.json`，其他檔（`images/`、`posts/`）不解壓；限制實際解壓後的大小，防解壓炸彈。
 2. 核對 `app == "oc-studio"`、外層 `version` 是 1 或 2；不認得就拒絕。
-3. 備份裡有私人筆記（`notes`）和社交紀錄，一律不讀。
+3. 備份裡的 `profile`（含聯絡方式）、私人筆記（`notes`）和社交紀錄，一律不讀。
 4. 建局前，原文和轉換結果並排給作者看，被截短的設定要看得出來；只送出作者勾選的欄位。
 5. 建局端重新驗 `run_request` 的契約和交叉引用（局外指派、一人兩房、懸空關係、自己指向自己），不信任前端的檢查。
 
@@ -213,8 +213,11 @@ OC Studio 的關係是**無向**的一條（`a`、`b`、`label`、`note`，可�
 `examples/oc-import.example.json` 用 OC Studio 範例備份的「霧海群島」，選朔夜（c-01）、灰鷺（c-02）、澄明（c-03）三人，分到原本小晴、阿哲、文文的房間。
 
 - 帶入：一條師徒關係（r-01）、一條舊識關係（r-02），各拆成兩條有向關係；灰鷺和澄明之間補室友預設。
-- 秘密：灰鷺、澄明各一條（改成第二人稱）；朔夜的秘密因為本人不知道而略過。
-- 略過：另一方不在局內的 r-03、r-04；朔夜不公開的「最怕的事」；世界的「作者筆記」條目。
+- 秘密：灰鷺、澄明各一條（改成第二人稱，假設作者已勾選）；朔夜的秘密因為本人不知道而略過。
+- 年表：公開的「鐘樓失火」（ev-01）寫進朔夜和澄明的背景，劇透的「封港三日」（ev-05）寫進澄明的背景；不公開的 ev-06 略過。
+- 世界簡介：hook 加上四個非 private 條目的全文（含劇透的「記憶燈油的來歷」），再加一句待作者確認的舞台句。
+- 略過：另一方不在局內的 r-03、r-04、r-05、r-07；朔夜不公開的「最怕的事」；世界的「作者筆記」條目。
+- 來源是原型的單檔備份（外層 version 1），`source.backup_version` 照實記 1；實際匯出 zip 是 2，`library` 形狀相同。
 - `speech_style`、`hard_limits` 全部留空，`opening_situation` 用預設句，都在 `issues` 裡。
 - 這份範例是依 §3 的規則手工產生的，用來檢查規則和契約是否相容，不代表匯入器的實際輸出。
 
