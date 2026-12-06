@@ -311,13 +311,15 @@ describe("shared exact-number and canonical-hash vectors", () => {
 
 describe("unchanged baseline example bytes", () => {
   const hashes: Record<string, string> = {
-    "01-decision-context.json": "4f1d5ad51fe4e9f01480ed5ac5b07a0ef36b0db4d459559c400e9b3eff1cddfe",
-    "02-model-output.json": "73299fe5d513f435e58942a01465026a1ae9c0c7d4ab8c9b1a81649b86d4234f",
-    "03-action-proposal.json": "9ddb2043a79ddadf2fc1c3fb0f5f3cf45844914d6181eaf9c9f16e3d9e29459c",
-    "04-commit-result.json": "e77b834805a57d44359c6eb4606decb45ec488390e3dde856dbe4d2e83cc1475",
-    "05-rejected-proposal.json": "a7c1d14f045d87a82a7473475af32378f24f8c248105e7af47880455f8379a45",
-    "06-error-response.json": "1d53fed3f2874f5e379f2b206b46d5e96f59da1c234d1e237b8bafb276eb049b",
-    "07-save-snapshot.json": "48b74b555a42a826ac94e88e38f1a4a749c3f6a321d9534a9d783ea550466a79",
+    // SHA-256 of the committed (LF) blobs. .gitattributes marks the examples -text so every
+    // checkout keeps these bytes; the first version of this table hashed a CRLF working copy.
+    "01-decision-context.json": "d2c06bfdbdccb3c1d1e3033e6e3b6ea27bec5f3b0338bb9518d3917a6298a1d7",
+    "02-model-output.json": "85473cebcb89622773febdde0660aba7c5a29cd8e628527fab49a2942d2e4ab6",
+    "03-action-proposal.json": "923195afd088c673c5143e97cb72c10a6251398e4bea23b0f969f18c1fa248bd",
+    "04-commit-result.json": "2b66b6e6b4e4ec9c316169d1c5265cd98eeed50937f032584fce4a88b685b09c",
+    "05-rejected-proposal.json": "9a9a2bbe2f3970e212eb243e47795596b27ee99f1586dde6ab590155ec5caf21",
+    "06-error-response.json": "3f1b8feaaac68eb05d88871382bfdc046debf4dfc584f5b273c764060750e4e6",
+    "07-save-snapshot.json": "59f74f21b7bfcb6acc72650aa8b92c990d5d559730540683081de33f0c4a0fed",
   };
   it.each(Object.entries(hashes))("keeps %s byte-identical", (fileName, expected) => {
     expect(createHash("sha256").update(readFileSync(examplesRoot + "/" + fileName)).digest("hex")).toBe(
