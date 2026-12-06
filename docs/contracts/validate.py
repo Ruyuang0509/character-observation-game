@@ -450,15 +450,28 @@ def in_grid(world: dict, position: dict) -> bool:
     return 0 <= position["x"] < grid["width"] and 0 <= position["y"] < grid["height"]
 
 
+def bounds_in_grid(world: dict, location: dict) -> bool:
+    grid = world["scene"]["grid"]
+    bounds = location["bounds"]
+    return (
+        bounds["x"] >= 0
+        and bounds["y"] >= 0
+        and bounds["x"] + bounds["w"] <= grid["width"]
+        and bounds["y"] + bounds["h"] <= grid["height"]
+    )
+
+
 def available_tiles(world: dict, location: dict) -> list[dict]:
     grid = world["scene"]["grid"]
+    if not bounds_in_grid(world, location):
+        return []
     blocked = {pos_key(pos) for pos in grid["blocked_tiles"]}
     blocked.update(pos_key(obj["tile"]) for obj in world["scene"]["objects"])
     bounds = location["bounds"]
     tiles = []
     for y in range(bounds["y"], bounds["y"] + bounds["h"]):
         for x in range(bounds["x"], bounds["x"] + bounds["w"]):
-            if 0 <= x < grid["width"] and 0 <= y < grid["height"] and (x, y) not in blocked:
+            if (x, y) not in blocked:
                 tiles.append({"x": x, "y": y})
     return tiles
 
@@ -478,10 +491,15 @@ def create_run_semantic_issues(request: dict) -> list[str]:
         if relation["from_id"] not in profile_set or relation["to_id"] not in profile_set or relation["from_id"] == relation["to_id"]:
             issues.append("INVALID_RELATIONSHIP_REFERENCE")
 
+    world_locations = request["world_config"]["scene"]["locations"]
+    if any(not bounds_in_grid(request["world_config"], location) for location in world_locations):
+        issues.append("LOCATION_BOUNDS_OUT_OF_GRID")
+        return issues
+
     starts = request.get("starts")
     if starts is None:
         return issues  # omission deliberately selects the pinned legacy initializer
-    locations = {loc["location_id"]: loc for loc in request["world_config"]["scene"]["locations"]}
+    locations = {loc["location_id"]: loc for loc in world_locations}
     seen: set[str] = set()
     occupants: dict[str, list[str]] = {}
     reserved: set[tuple[int, int]] = set()
@@ -531,7 +549,17 @@ def create_run_semantic_issues(request: dict) -> list[str]:
     return issues
 
 
-def save_semantic_issues(snapshot: dict) -> list[str]:
+def committed_transition_count(replay: dict) -> int:
+    total = 0
+    for step in replay["steps"]:
+        if step["op"] == "advance":
+            total += step["ticks"]
+        elif step["op"] in ("model", "fallback"):
+            total += 1
+    return total
+
+
+def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | None = None) -> list[str]:
     issues: list[str] = []
     versions = snapshot["versions"]
     if versions.get("contract_revision") != "1.1":
@@ -552,14 +580,45 @@ def save_semantic_issues(snapshot: dict) -> list[str]:
         if versions["profile_versions"].get(profile["character_id"]) != profile["profile_version"]:
             issues.append("PROFILE_VERSION_MISMATCH")
 
-    starts = snapshot["initial_starts"]
-    if len(starts) != len({start["character_id"] for start in starts}) or {start["character_id"] for start in starts} != profile_set:
-        issues.append("INITIAL_START_SET_MISMATCH")
     state_characters = {character["character_id"]: character for character in snapshot["state"]["characters"]}
+    starts = snapshot["initial_starts"]
+    start_ids = [start["character_id"] for start in starts]
+    if len(start_ids) != len(set(start_ids)) or set(start_ids) != profile_set or set(start_ids) != set(state_characters):
+        issues.append("INITIAL_START_SET_MISMATCH")
+
+    locations = {location["location_id"]: location for location in world["scene"]["locations"]}
+    if any(not bounds_in_grid(world, location) for location in locations.values()):
+        issues.append("LOCATION_BOUNDS_OUT_OF_GRID")
+    blocked_tiles = {pos_key(position) for position in world["scene"]["grid"]["blocked_tiles"]}
+    blocked_tiles.update(pos_key(obj["tile"]) for obj in world["scene"]["objects"])
+    starts_by_location: dict[str, list[dict]] = {}
     for start in starts:
-        character = state_characters.get(start["character_id"])
-        if character is None or character["location_id"] != start["location_id"] or character["position"] != start["position"]:
-            issues.append("INITIAL_START_STATE_MISMATCH")
+        location = locations.get(start["location_id"])
+        if location is None:
+            issues.append("INITIAL_START_LOCATION_MISMATCH")
+            continue
+        starts_by_location.setdefault(start["location_id"], []).append(start)
+        position = start["position"]
+        bounds = location["bounds"]
+        inside_location = (
+            in_grid(world, position)
+            and bounds["x"] <= position["x"] < bounds["x"] + bounds["w"]
+            and bounds["y"] <= position["y"] < bounds["y"] + bounds["h"]
+        )
+        if not inside_location:
+            issues.append("INITIAL_START_POSITION_OUT_OF_BOUNDS")
+        elif pos_key(position) in blocked_tiles:
+            issues.append("INITIAL_START_TILE_BLOCKED")
+    for location_id, occupants in starts_by_location.items():
+        room_kind = locations[location_id].get("room_kind")
+        if room_kind == "bedroom" and len(occupants) > 1:
+            issues.append("INITIAL_START_BEDROOM_CONFLICT")
+        if room_kind == "shared":
+            positions = [pos_key(start["position"]) for start in occupants]
+            if len(positions) != len(set(positions)):
+                issues.append("INITIAL_START_TILE_CONFLICT")
+    if initial_state_fixture is not None and starts != initial_state_fixture:
+        issues.append("INITIAL_START_FIXTURE_MISMATCH")
 
     evidence = snapshot["resume_evidence"]
     if evidence["state_version"] != snapshot["state"]["state_version"] or evidence["state_hash"] != snapshot["state"]["state_hash"]:
@@ -570,23 +629,45 @@ def save_semantic_issues(snapshot: dict) -> list[str]:
         issues.append("EVENT_CHAIN_MISMATCH")
 
     traces = [snapshot["replay_trace"], *snapshot.get("replay_segments", [])]
-    previous_final = None
+    previous_final_hash = None
+    previous_final_version = None
     for index, replay in enumerate(traces):
         checks = replay["checks"]
+        if not checks:
+            issues.append("REPLAY_CHECKS_EMPTY")
+        else:
+            if checks[0]["state_hash"] != replay["initial_state_hash"]:
+                issues.append("REPLAY_INITIAL_HASH_MISMATCH")
         versions_seen = [entry["state_version"] for entry in checks]
         if versions_seen and versions_seen != list(range(versions_seen[0], versions_seen[-1] + 1)):
             issues.append("REPLAY_CHECK_INDEX_MISMATCH")
-        if index == 0 and replay["origin_run_id"] != snapshot["run_id"]:
-            issues.append("REPLAY_ORIGIN_RUN_MISMATCH")
-        if previous_final is not None and replay["initial_state_hash"] != previous_final:
-            issues.append("REPLAY_SEGMENT_BOUNDARY_MISMATCH")
         if checks:
-            previous_final = checks[-1]["state_hash"]
+            expected_transitions = committed_transition_count(replay)
+            actual_transitions = checks[-1]["state_version"] - checks[0]["state_version"]
+            if len(checks) != actual_transitions + 1 or actual_transitions != expected_transitions:
+                issues.append("REPLAY_CHECK_COVERAGE_MISMATCH")
+            if previous_final_hash is not None and replay["initial_state_hash"] != previous_final_hash:
+                issues.append("REPLAY_SEGMENT_BOUNDARY_MISMATCH")
+            if previous_final_version is not None and checks[0]["state_version"] != previous_final_version:
+                issues.append("REPLAY_SEGMENT_VERSION_MISMATCH")
+            previous_final_hash = checks[-1]["state_hash"]
+            previous_final_version = checks[-1]["state_version"]
+        if index == len(traces) - 1 and replay["origin_run_id"] != snapshot["run_id"]:
+            issues.append("REPLAY_ORIGIN_RUN_MISMATCH")
         issue_orders = [step["order"] for step in replay["steps"] if step.get("op") == "issue"]
         if issue_orders and replay["order_high_water"] < max(issue_orders):
             issues.append("ORDER_HIGH_WATER_MISMATCH")
-    if traces[-1]["checks"] and traces[-1]["checks"][-1]["state_hash"] != snapshot["state"]["state_hash"]:
-        issues.append("REPLAY_FINAL_HASH_MISMATCH")
+    final_checks = traces[-1]["checks"]
+    if final_checks:
+        if final_checks[-1]["state_version"] != snapshot["state"]["state_version"]:
+            issues.append("REPLAY_FINAL_VERSION_MISMATCH")
+        if final_checks[-1]["state_hash"] != snapshot["state"]["state_hash"]:
+            issues.append("REPLAY_FINAL_HASH_MISMATCH")
+        if (
+            snapshot["state"]["state_version"] > final_checks[0]["state_version"]
+            and committed_transition_count(traces[-1]) == 0
+        ):
+            issues.append("REPLAY_COMMITTED_STEP_MISSING")
     if traces[-1]["origin_event_chain_head"] != snapshot["event_chain_head"]:
         issues.append("REPLAY_CHAIN_MISMATCH")
 
@@ -831,7 +912,11 @@ def semantic_issues(row: dict, value) -> list[str]:
     if definition == "CreateRunRequest":
         return create_run_semantic_issues(value)
     if definition == "SaveSnapshot":
-        issues = save_semantic_issues(value)
+        initial_state_fixture = None
+        fixture_path = row.get("initial_state_fixture")
+        if fixture_path is not None:
+            initial_state_fixture = examples_by_path[fixture_path]["initial_starts"]
+        issues = save_semantic_issues(value, initial_state_fixture)
         if path.startswith("15-") or path.startswith("negative/15-"):
             issues.extend(entertainment_issues(value))
         return issues
@@ -870,6 +955,29 @@ for row in rows:
     elif row["semantic_expectation"]["result"] == "reject":
         check(category in ("needs-run-data-to-reject", "structurally-valid-but-restore-not-provable"),
               f"{row['path']}: semantic rejection category is ambiguous")
+
+for row in rows:
+    expected_first = row.get("first_semantic_error")
+    if expected_first is None:
+        continue
+    found_issues = semantic_issues(row, examples_by_path[row["path"]])
+    check(found_issues[:1] == [expected_first],
+          f"{row['path']}: expected first semantic error {expected_first}, got {found_issues}")
+
+for row in rows:
+    fixture_path = row.get("initial_state_fixture")
+    if fixture_path is None:
+        continue
+    value = examples_by_path[row["path"]]
+    fixture_starts = examples_by_path[fixture_path]["initial_starts"]
+    current_characters = {character["character_id"]: character for character in value["state"]["characters"]}
+    check(value["initial_starts"] == fixture_starts,
+          f"{row['path']}: initial_starts differ from independent fixture {fixture_path}")
+    check(any(
+        current_characters[start["character_id"]]["location_id"] != start["location_id"]
+        or current_characters[start["character_id"]]["position"] != start["position"]
+        for start in value["initial_starts"]
+    ), f"{row['path']}: moved-save control did not move any character after spawn")
 
 # Legacy /usage merges each cumulative counter by max; omitted cache fields preserve history.
 usage_high = examples_by_path["19-usage-high.json"]["request"]
@@ -913,12 +1021,26 @@ check(not errors("CommittedEvent", missing_marker), "generic reader rejected old
 check(bool(errors("WriterEvent11", missing_marker)), "1.1 writer accepted action_completed without payload_version")
 
 # ---------------------------------------------------------------- 7. credential canary
-KEY_PATTERNS = [r"sk-ant-[A-Za-z0-9_-]{8,}", r"\bsk-[A-Za-z0-9]{16,}", r"AIza[0-9A-Za-z_-]{20,}", r"(?i)bearer\s+[A-Za-z0-9._-]{12,}"]
+KEY_PATTERNS = {
+    "anthropic": r"sk-ant-[A-Za-z0-9_-]{8,}",
+    "generic-sk": r"\bsk-[A-Za-z0-9_-]{16,}",
+    "google": r"AIza[0-9A-Za-z_-]{20,}",
+    "bearer": r"(?i)bearer\s+[A-Za-z0-9._-]{12,}",
+}
 FORBIDDEN_PROPS = re.compile(r"(?i)^(api_?key|x-api-key|x-goog-api-key|authorization|bearer|credential[s]?|access_token|secret_key)$")
 for f in [BUNDLE_PATH, ORIGINAL_BUNDLE_PATH, VECTOR_PATH, *sorted(EX.rglob("*.json"))]:
     text = f.read_text(encoding="utf-8")
-    for pat in KEY_PATTERNS:
+    for pat in KEY_PATTERNS.values():
         check(not re.search(pat, text), f"{f.relative_to(HERE.parent.parent)}: key-shaped string matches {pat}")
+key_family_controls = {
+    "anthropic": "sk-ant-" + "a" * 8,
+    "generic-sk": "sk-proj-" + "a" * 16,
+    "google": "AIza" + "a" * 20,
+    "bearer": "Bearer " + "a" * 12,
+}
+for family, control in key_family_controls.items():
+    check(bool(re.search(KEY_PATTERNS[family], control)),
+          f"control: credential canary missed the {family} family")
 
 
 def walk_props(node, found, path="", root=None):

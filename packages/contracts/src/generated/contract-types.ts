@@ -8270,10 +8270,19 @@ export interface ReplayTrace {
   origin_event_chain_head: Sha256;
   order_high_water: number;
   steps: ReplayStep[];
-  checks: {
-    state_version: StateVersion;
-    state_hash: Sha256;
-  }[];
+  /**
+   * @minItems 1
+   */
+  checks: [
+    {
+      state_version: StateVersion;
+      state_hash: Sha256;
+    },
+    ...{
+      state_version: StateVersion;
+      state_hash: Sha256;
+    }[],
+  ];
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
@@ -8401,10 +8410,19 @@ export interface ReplayTrace1 {
   origin_event_chain_head: Sha256;
   order_high_water: number;
   steps: ReplayStep[];
-  checks: {
-    state_version: StateVersion;
-    state_hash: Sha256;
-  }[];
+  /**
+   * @minItems 1
+   */
+  checks: [
+    {
+      state_version: StateVersion;
+      state_hash: Sha256;
+    },
+    ...{
+      state_version: StateVersion;
+      state_hash: Sha256;
+    }[],
+  ];
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema

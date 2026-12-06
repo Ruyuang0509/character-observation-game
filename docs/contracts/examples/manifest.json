@@ -290,6 +290,180 @@
       }
     },
     {
+      "path": "08-moved-save.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "08-versioned-save.json"
+      ],
+      "evidence_paths": [
+        "/initial_starts",
+        "/state/characters"
+      ],
+      "initial_state_fixture": "08-versioned-save.json",
+      "run": "moved-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "08-two-segment-save.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/checks",
+        "/replay_segments/0/checks"
+      ],
+      "run": "two-segment-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/08-replay-empty.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/replay_trace/checks"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "REPLAY_CHECKS_EMPTY"
+      },
+      "first_semantic_error": "REPLAY_CHECKS_EMPTY"
+    },
+    {
+      "path": "negative/08-replay-truncated-checks.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/steps",
+        "/replay_trace/checks"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_CHECK_COVERAGE_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_CHECK_COVERAGE_MISMATCH"
+    },
+    {
+      "path": "negative/08-replay-initial-hash.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/initial_state_hash",
+        "/replay_trace/checks/0/state_hash"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_INITIAL_HASH_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_INITIAL_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/08-replay-last-origin.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_segments/0/origin_run_id"
+      ],
+      "run": "two-segment-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_ORIGIN_RUN_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_ORIGIN_RUN_MISMATCH"
+    },
+    {
+      "path": "negative/09-out-of-grid-bounds.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/world_config/scene/grid",
+        "/world_config/scene/locations/0/bounds"
+      ],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "LOCATION_BOUNDS_OUT_OF_GRID"
+      },
+      "first_semantic_error": "LOCATION_BOUNDS_OUT_OF_GRID"
+    },
+    {
       "path": "09-run-starts.json",
       "definition": "CreateRunRequest",
       "schema_expectation": {
