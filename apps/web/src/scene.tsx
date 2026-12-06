@@ -51,6 +51,7 @@ import {
   resolveSceneLighting,
   type ActiveSceneAnimation,
   type CharacterActionLayer,
+  type LifeTraceNotice,
   type ResolvedLifeTrace,
   type SceneArtV1,
   type SceneFocusTarget,
@@ -627,16 +628,12 @@ function drawLifeTraceVisual(
 function LifeTraceLayer({
   art,
   projection,
-  eventPrefix,
+  resolved,
 }: {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
-  readonly eventPrefix: readonly CommittedEvent[];
+  readonly resolved: readonly ResolvedLifeTrace[];
 }): React.JSX.Element {
-  const resolved = useMemo(
-    () => reduceLifeTraces(art, projection, eventPrefix),
-    [art, eventPrefix, projection],
-  );
   const draw = useCallback((graphics: GraphicsType) => {
     graphics.clear();
     drawDecorEntries(graphics, art, "life_traces");
@@ -645,7 +642,7 @@ function LifeTraceLayer({
       const state = byId.get(trace.trace_id);
       if (state !== undefined) drawLifeTraceVisual(graphics, art, trace, state, projection);
     }
-  }, [art, resolved]);
+  }, [art, projection, resolved]);
   return <pixiGraphics draw={draw} label="life_traces" />;
 }
 
@@ -1694,6 +1691,24 @@ export function ApartmentScene({
 }: SceneProps): React.JSX.Element {
   const art = useMemo(() => loadSceneArtForWorld(worldConfig), [worldConfig]);
   const reducedMotion = useReducedMotion();
+  const traceReduction = useMemo(() => {
+    const notices: LifeTraceNotice[] = [];
+    const traces = reduceLifeTraces(art, projection, eventPrefix, {
+      onNotice: (notice) => notices.push(notice),
+    });
+    return { notices, traces };
+  }, [art, eventPrefix, projection]);
+  const reportedTraceNotices = useRef(new Set<string>());
+  const [traceNoticeVisible, setTraceNoticeVisible] = useState(false);
+  useEffect(() => {
+    setTraceNoticeVisible(traceReduction.notices.length > 0);
+    for (const notice of traceReduction.notices) {
+      const key = notice.trace_id + ":" + notice.when;
+      if (reportedTraceNotices.current.has(key)) continue;
+      reportedTraceNotices.current.add(key);
+      console.warn(notice.message);
+    }
+  }, [traceReduction.notices]);
   const focusCandidate = useMemo(
     () => deriveSceneFocusTarget(worldConfig, projection, focusEvent),
     [focusEvent, projection, worldConfig],
@@ -1739,55 +1754,62 @@ export function ApartmentScene({
   ].join(":");
 
   return (
-    <div
-      className="scene-canvas"
-      role="img"
-      aria-label="20×12 三房公寓觀察舞台，角色、燈光與生活痕跡依目前回放事件顯示"
-      data-scene-band={lighting.band}
-      data-scene-weather={lighting.weather}
-      data-scene-focus={focus?.locationId ?? "none"}
-      data-scene-reduced-motion={reducedMotion ? "true" : "false"}
-      data-scene-dynamic-graphics={dynamicGraphicsCount}
-      data-scene-dynamic-graphics-limit={SCENE_DYNAMIC_GRAPHICS_LIMIT}
-      data-scene-static-cache-textures={STATIC_CACHE_TEXTURE_COUNT}
-    >
-      <Application
-        className="scene-pixi-canvas"
-        width={width}
-        height={height}
-        resolution={resolution}
-        background={hexNumber(art.palette.surface_deep)}
-        antialias
-        autoStart={!paused}
+    <>
+      <div
+        className="scene-canvas"
+        role="img"
+        aria-label="20×12 三房公寓觀察舞台，角色、燈光與生活痕跡依目前回放事件顯示"
+        data-scene-band={lighting.band}
+        data-scene-weather={lighting.weather}
+        data-scene-focus={focus?.locationId ?? "none"}
+        data-scene-reduced-motion={reducedMotion ? "true" : "false"}
+        data-scene-dynamic-graphics={dynamicGraphicsCount}
+        data-scene-dynamic-graphics-limit={SCENE_DYNAMIC_GRAPHICS_LIMIT}
+        data-scene-static-cache-textures={STATIC_CACHE_TEXTURE_COUNT}
       >
-        <StaticLayers art={art} worldConfig={worldConfig} />
-        <LifeTraceLayer art={art} projection={projection} eventPrefix={eventPrefix} />
-        <LightingLayer
-          art={art}
-          worldConfig={worldConfig}
-          projection={projection}
-          focus={focus}
-          paused={paused}
-          reducedMotion={reducedMotion}
-        />
-        <CharacterLayer
-          art={art}
-          worldConfig={worldConfig}
-          profiles={profiles}
-          projection={projection}
-          eventPrefix={eventPrefix}
-          focus={focus}
-          paused={paused}
-          reducedMotion={reducedMotion}
-        />
-        <FocusMarker
-          art={art}
-          worldConfig={worldConfig}
-          focus={focus}
-        />
-        <TickerGate paused={paused} revision={revision} />
-      </Application>
-      <BubbleOverlay art={art} projection={projection} utterances={utterances} />
-    </div>
+        <Application
+          className="scene-pixi-canvas"
+          width={width}
+          height={height}
+          resolution={resolution}
+          background={hexNumber(art.palette.surface_deep)}
+          antialias
+          autoStart={!paused}
+        >
+          <StaticLayers art={art} worldConfig={worldConfig} />
+          <LifeTraceLayer art={art} projection={projection} resolved={traceReduction.traces} />
+          <LightingLayer
+            art={art}
+            worldConfig={worldConfig}
+            projection={projection}
+            focus={focus}
+            paused={paused}
+            reducedMotion={reducedMotion}
+          />
+          <CharacterLayer
+            art={art}
+            worldConfig={worldConfig}
+            profiles={profiles}
+            projection={projection}
+            eventPrefix={eventPrefix}
+            focus={focus}
+            paused={paused}
+            reducedMotion={reducedMotion}
+          />
+          <FocusMarker
+            art={art}
+            worldConfig={worldConfig}
+            focus={focus}
+          />
+          <TickerGate paused={paused} revision={revision} />
+        </Application>
+        <BubbleOverlay art={art} projection={projection} utterances={utterances} />
+      </div>
+      {traceNoticeVisible && (
+        <div className="status" role="status">
+          有一個生活痕跡無法顯示，已略過。
+        </div>
+      )}
+    </>
   );
 }

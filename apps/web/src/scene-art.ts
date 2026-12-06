@@ -61,6 +61,16 @@ export interface ResolvedLifeTrace {
   readonly visual: string;
 }
 
+export interface LifeTraceNotice {
+  readonly trace_id: string;
+  readonly when: string;
+  readonly message: string;
+}
+
+export interface ReduceLifeTracesOptions {
+  readonly onNotice?: (notice: LifeTraceNotice) => void;
+}
+
 export interface SceneArtV1 {
   readonly schema_version: "scene-art.v1";
   readonly scene_id: string;
@@ -2410,25 +2420,31 @@ function traceStateKey(
   ));
 }
 
-/** Pure visual reducer: it never mutates or feeds back into authoritative state. */
+/** Visual reducer: it never mutates or feeds back into authoritative state. */
 export function reduceLifeTraces(
   art: SceneArtV1,
   projection: DisplayProjection,
   eventPrefix: readonly CommittedEvent[],
+  options: ReduceLifeTracesOptions = {},
 ): readonly ResolvedLifeTrace[] {
-  return art.traces.map((trace) => {
+  return art.traces.flatMap((trace) => {
     const when = traceStateKey(art, trace, projection, eventPrefix);
     const state = trace.states.find((candidate) => candidate.when === when);
     if (state === undefined) {
-      throw new Error("生活痕跡 " + trace.trace_id + " 沒有對應狀態 " + when);
+      options.onNotice?.({
+        trace_id: trace.trace_id,
+        when,
+        message: "生活痕跡 " + trace.trace_id + " 沒有對應狀態 " + when + "，已略過。",
+      });
+      return [];
     }
-    return {
+    return [{
       trace_id: trace.trace_id,
       location_id: trace.location_id,
       kind: trace.kind,
       when: state.when,
       visual: state.visual,
-    };
+    }];
   });
 }
 
