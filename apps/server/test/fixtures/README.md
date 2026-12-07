@@ -1,5 +1,30 @@
 # Budget ledger fixtures
 
+## `076e4d8` resume-order P1-1 portable export
+
+`076e4d8-p1-1-portable-export.json` is the unmodified HTTP response from the
+real `076e4d8` `GET /v1/saves/:saveId/export?format=portable` route. Its setup
+uses only the public HTTP create, claim, advance, decision, proposal, save, and
+export routes. Source `evt_000060` is leased, source `evt_000061` arrives, the
+060 lease expires, and the newly issued 061 decision is accepted before save.
+
+SHA-256: `1219290cb2c5c7f7af1bd7f8bf92321df315cc68d7aeda490ea07a517ce393b0`
+
+The archive was produced by the capture-only test invoked from
+`node tools/legacy-baseline/generate-resume-order-fixture.mjs`. The generator
+first compares the complete `apps/server/src` and `packages` file set and Git
+blob hashes with `076e4d8`, using only read-only `git ls-tree` and
+`git hash-object` commands. It refuses to run unless those server and package
+sources hash to the same Git blobs as that baseline. `git hash-object` applies
+the checkout's clean filters, so on a `core.autocrlf=true` checkout the check
+is "identical content after Git's line-ending normalisation", not raw working-
+tree bytes (CRLF does not change what the server does); `--no-filters` is
+deliberately not used because it would reject every autocrlf checkout. It also
+refuses to overwrite
+an existing archive. Run and decision IDs come from the server, so replacing
+the archival response intentionally requires updating both this digest and the
+characterization table.
+
 ## `bec591a` core load baseline
 
 `bec591a-core-load-baseline.json` is a capture from the real `bec591a` load
