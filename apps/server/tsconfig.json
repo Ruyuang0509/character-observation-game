@@ -10,5 +10,8 @@
   "include": [
     "src/**/*.ts",
     "test/**/*.ts"
+  ],
+  "exclude": [
+    "test/fixtures/b72f972/**/*.ts"
   ]
 }
