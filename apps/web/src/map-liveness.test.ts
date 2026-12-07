@@ -525,15 +525,17 @@ describe("apt4.0 mock provider liveness", () => {
         runId: "run_builtinsample",
         expectedStaleLeaseCounts: null,
       },
-      // Seed 8f1b1ade783036de (16 hex digits, as the save contract requires)
-      // under rs_m6.2 reaches three real stale-lease conflicts within 600
-      // ticks, each recovered by a retry. MockProvider hashes run_id through
-      // context_digest, so the run identity is pinned with the seed too.
+      // Seed f04fff691f282ed1 (16 hex digits, as the save contract requires)
+      // under rs_m6.2, now gated to the original 3927395 writer's behaviour,
+      // reaches a real stale-lease conflict within 600 ticks, recovered by a
+      // retry. (The earlier seed 8f1b1ade783036de produced its conflicts only
+      // under the ungated rs_m6.3 queue rules.) MockProvider hashes run_id
+      // through context_digest, so the run identity is pinned with the seed too.
       {
-        fixedSeed: "8f1b1ade783036de",
+        fixedSeed: "f04fff691f282ed1",
         rulesetVersion: "rs_m6.2",
-        runId: "run_8f1b1ade7830",
-        expectedStaleLeaseCounts: { retried: 3, superseded: 0, dropped: 0 },
+        runId: "run_f04fff691f28",
+        expectedStaleLeaseCounts: { retried: 1, superseded: 0, dropped: 0 },
       },
     ] as const;
     for (const trajectory of trajectories) {
