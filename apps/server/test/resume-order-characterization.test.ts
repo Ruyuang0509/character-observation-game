@@ -679,6 +679,13 @@ interface SharedSourceMeasurement {
   readonly cold_portable_import: SharedSourcePath & { readonly import_status: number };
 }
 
+interface DrainedSharedSourceMeasurement {
+  readonly load_status: number;
+  readonly pending_queue: readonly QueueEntry[];
+  readonly open_leases: readonly OpenLeaseEntry[];
+  readonly dispatch_by_actor: Readonly<Record<string, readonly DispatchEntry[]>>;
+}
+
 interface SharedSourceSavePoint {
   readonly source: ServerFixture;
   readonly boundary: SharedNaturalBoundary;
@@ -761,6 +768,82 @@ async function measureSharedSource(): Promise<SharedSourceMeasurement> {
       open_leases: coldOpenLeases,
       dispatch_by_actor: coldDispatch,
     },
+  };
+}
+
+async function measureDrainedSharedSource(
+  firstActor: "chr_azhe" | "chr_wenwen",
+): Promise<DrainedSharedSourceMeasurement> {
+  const scenario = await prepareSharedSource();
+  const actors = scenario.boundary.actorIds;
+  expect(new Set(actors)).toEqual(new Set([azhe, wenwen]));
+  const secondActor = actors.find((actorId) => actorId !== firstActor);
+  if (secondActor === undefined) throw new Error("Shared-source boundary is missing the second actor.");
+  const order = [firstActor, secondActor];
+  const orderKey = firstActor === azhe ? "a" : "w";
+
+  await dispatchActors(
+    scenario.source.client,
+    scenario.boundary.runId,
+    scenario.boundary.epoch,
+    order,
+    "sd" + orderKey,
+  );
+  const loaded = await scenario.source.client.post(
+    "/v1/saves/" + scenario.savePoint.saveId + "/load",
+    {},
+    scenario.boundary.epoch,
+  );
+  expect(loaded.response.status).toBe(200);
+
+  return {
+    load_status: loaded.response.status,
+    pending_queue: pendingQueue(scenario.source.app, scenario.boundary.runId),
+    open_leases: openLeases(scenario.source.app, scenario.boundary.runId),
+    dispatch_by_actor: await dispatchActors(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      order,
+      "sdl" + orderKey,
+    ),
+  };
+}
+
+async function measurePostSaveLeaseIsolation(): Promise<PathMeasurement & {
+  readonly load_status: number;
+}> {
+  const scenario = await prepareScenarioDOrE("E");
+  expect(openLeases(scenario.source.app, scenario.boundary.runId)).toEqual([]);
+  expect(Object.keys(storedState(scenario.source.app, scenario.boundary.runId).runtime.decisions))
+    .toEqual([]);
+
+  const issuedAfterSave = await openDecision(
+    scenario.source.client,
+    scenario.boundary.runId,
+    scenario.boundary.epoch,
+    scenario.boundary.actorId,
+  );
+  expect(issuedAfterSave.response.status).toBe(201);
+  expect(issuedAfterSave.body.trigger.source_event_id).toBe(source061);
+
+  const loaded = await scenario.source.client.post(
+    "/v1/saves/" + scenario.savePoint.saveId + "/load",
+    {},
+    scenario.boundary.epoch,
+  );
+  expect(loaded.response.status).toBe(200);
+  return {
+    load_status: loaded.response.status,
+    pending_queue: pendingQueue(scenario.source.app, scenario.boundary.runId),
+    open_leases: openLeases(scenario.source.app, scenario.boundary.runId),
+    dispatch: await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      scenario.boundary.actorId,
+      "postsavelease",
+    ),
   };
 }
 
@@ -1169,6 +1252,40 @@ export const RESUME_ORDER_076E4D8 = {
   },
 } as const;
 
+// The historical table above stays byte-for-byte reviewable. The fixed
+// candidate changes only D': draining the later branch must not erase 061
+// from the selected save point.
+export const RESUME_ORDER_DPRIME = {
+  ...RESUME_ORDER_076E4D8,
+  three_path: {
+    ...RESUME_ORDER_076E4D8.three_path,
+    D: {
+      ...RESUME_ORDER_076E4D8.three_path.D,
+      drained_then_same_run_load: {
+        ...RESUME_ORDER_076E4D8.three_path.D.drained_then_same_run_load,
+        dispatch: expectedDispatch(wenwen, source060, source061),
+      },
+    },
+  },
+} as const;
+
+const expectedDrainedSharedSource: DrainedSharedSourceMeasurement = {
+  load_status: 200,
+  pending_queue: sharedQueue,
+  open_leases: noOpenLeases,
+  dispatch_by_actor: {
+    [azhe]: expectedDispatch(azhe, source109, source113),
+    [wenwen]: expectedDispatch(wenwen, source109, source113),
+  },
+};
+
+const expectedPostSaveLeaseIsolation = {
+  load_status: 200,
+  pending_queue: eQueue,
+  open_leases: noOpenLeases,
+  dispatch: expectedDispatch(wenwen, source061),
+} as const;
+
 const capture = process.env["COG_CAPTURE_RESUME_ORDER"] === "1";
 
 function assertOrCapture(name: string, actual: unknown, expected: unknown): void {
@@ -1183,7 +1300,7 @@ describe("076e4d8 resume-order characterization", () => {
     assertOrCapture(
       "three_path",
       { D: await measureScenarioDOrE("D"), E: await measureScenarioDOrE("E") },
-      RESUME_ORDER_076E4D8.three_path,
+      RESUME_ORDER_DPRIME.three_path,
     );
   });
 
@@ -1209,6 +1326,25 @@ describe("076e4d8 resume-order characterization", () => {
     expect(actual.first_import_dispatch).toEqual(actual.second_import_dispatch);
     assertOrCapture("archived_p1_1", actual, RESUME_ORDER_076E4D8.archived_p1_1);
   });
+
+  it("ignores a lease issued after a save that had no lease evidence", async () => {
+    assertOrCapture(
+      "post_save_lease_isolation",
+      await measurePostSaveLeaseIsolation(),
+      expectedPostSaveLeaseIsolation,
+    );
+  });
+
+  it.each([azhe, wenwen] as const)(
+    "keeps each shared-source actor's 109 and 113 when %s drains first",
+    async (firstActor) => {
+      assertOrCapture(
+        "drained_shared_source_" + firstActor,
+        await measureDrainedSharedSource(firstActor),
+        expectedDrainedSharedSource,
+      );
+    },
+  );
 });
 
 if (process.env["COG_WRITE_RESUME_ORDER_FIXTURE"] === "1") {

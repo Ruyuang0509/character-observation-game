@@ -3216,6 +3216,7 @@ export class GameDatabase {
     initialStarts?: readonly ResolvedStart[],
     writerEvidence?: WriterEvidence,
     decisionOrderHighWater = 0,
+    savePointLeaseDecisionIds?: readonly string[],
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
@@ -3271,12 +3272,32 @@ export class GameDatabase {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
 
-      this.raw.prepare(`
-        UPDATE decisions
-        SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
-        WHERE run_id = ? AND status = 'open'
-      `)
-        .run(runId);
+      if (savePointLeaseDecisionIds === undefined) {
+        this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
+          WHERE run_id = ? AND status = 'open'
+        `).run(runId);
+      } else {
+        this.raw.prepare(`
+          UPDATE decisions
+          SET outcome = 'load_superseded', outcome_json = 'null'
+          WHERE run_id = ? AND status = 'resolved' AND outcome = 'load_invalidated'
+        `).run(runId);
+        this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_discarded', outcome_json = 'null'
+          WHERE run_id = ? AND status = 'open'
+        `).run(runId);
+        const retainSavePointLease = this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
+          WHERE run_id = ? AND decision_id = ?
+        `);
+        for (const decisionId of savePointLeaseDecisionIds) {
+          retainSavePointLease.run(runId, decisionId);
+        }
+      }
       const proposalRows = this.raw.prepare("SELECT proposal_id, result_json FROM proposals WHERE run_id = ?")
         .all(runId) as ProposalResultRow[];
       const deleteProposal = this.raw.prepare("DELETE FROM proposals WHERE run_id = ? AND proposal_id = ?");
