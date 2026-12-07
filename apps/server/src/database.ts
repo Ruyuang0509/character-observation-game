@@ -408,6 +408,11 @@ export type ResumeBudgetResult =
 export interface CommitStateOptions {
   readonly decisionId?: string;
   readonly expiredDecisionIds?: readonly string[];
+  readonly semanticRepair?: {
+    readonly causeId: string;
+    readonly semanticAttempt: number;
+    readonly repair: SemanticRepairInstruction;
+  };
   readonly proposal?: {
     readonly proposalId: string;
     readonly proposalHash: string;
@@ -2907,6 +2912,14 @@ export class GameDatabase {
   commitState(runId: string, state: EngineState, oldEventCount: number, oldMemoryCount: number, options: CommitStateOptions = {}): void {
     const newEventRows = eventsWithChainHashes(state.events).slice(oldEventCount);
     const transaction = this.raw.transaction(() => {
+      if (options.semanticRepair !== undefined) {
+        this.recordSemanticRepair(
+          runId,
+          options.semanticRepair.causeId,
+          options.semanticRepair.semanticAttempt,
+          options.semanticRepair.repair,
+        );
+      }
       const previous = this.raw.prepare(
         "SELECT state_json, writer_evidence_json, timeline_id FROM runs WHERE run_id = ?",
       ).get(runId) as {

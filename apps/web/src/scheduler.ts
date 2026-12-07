@@ -407,6 +407,7 @@ export class SimulationScheduler {
       this.backend.budgetReconciliationPending?.() ?? false,
     );
     this.applyAuthoritativeBudget(response);
+    this.clearReleasedBudgetStop();
     return response;
   }
 
@@ -1253,6 +1254,15 @@ export class SimulationScheduler {
       `budget_${dimension}`,
       `本局的${labels[dimension]}預算已用完，請調整預算後手動解除停止。`,
     );
+  }
+
+  private clearReleasedBudgetStop(): void {
+    const view = this.budgetGuard.view;
+    if (this.stopState?.reason.startsWith("budget_") !== true ||
+        view.hardStopped ||
+        view.awaitingResume ||
+        view.waitingForSettlement) return;
+    this.clearStop();
   }
 
   private setBudgetHardStop(dimensions: readonly BudgetDimension[]): void {

@@ -1006,6 +1006,55 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
     scheduler.stop();
   });
 
+  it("surfaces reconciliation independently and clears it after server resume", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.reconciliationPending = true;
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view).toMatchObject({
+      pendingReconciliation: true,
+      hardStopped: false,
+      awaitingResume: false,
+    });
+
+    backend.reconciliationPending = false;
+    await scheduler.resumeBudget();
+    expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(false);
+    scheduler.stop();
+  });
+
+  it("clears a released budget stop after reconciliation confirmation", async () => {
+    const backend = new ContractBudgetBackend();
+    backend.limits = { calls: 1, usd: 100, tokens: 2_000_000 };
+    backend.calls = 1;
+    backend.reconciliationPending = true;
+    const scheduler = schedulerFor(backend, new PaidTestProvider(), paidStore());
+
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view).toMatchObject({
+      pendingReconciliation: true,
+      hardStopped: true,
+      awaitingResume: true,
+    });
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+
+    backend.limits = { calls: 2, usd: 100, tokens: 2_000_000 };
+    await expect(scheduler.confirmBudgetReconciliation()).resolves.toMatchObject({
+      thresholds: {
+        hard_stopped: false,
+        awaiting_resume: false,
+      },
+    });
+    expect(scheduler.budgetGuard.view).toMatchObject({
+      pendingReconciliation: false,
+      hardStopped: false,
+      awaitingResume: false,
+    });
+    expect(scheduler.stopState).toBeNull();
+    scheduler.stop();
+  });
+
   it("confirms reconciliation without clearing an unrelated usage-sync stop", async () => {
     const backend = new ContractBudgetBackend();
     backend.reconciliationPending = true;

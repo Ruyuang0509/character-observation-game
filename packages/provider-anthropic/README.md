@@ -19,3 +19,7 @@ body digest. The server cannot prove how many bytes a tampered client actually
 sends. The 4,096 framing allowance is an explicit assumption, not proof of a
 provider-wide maximum. A model without evidence supporting that assumption
 must not receive paid permits.
+
+## 繼續預算的已知限制
+
+繼續成功表示這次預算停止已解除。若 /advance 先關閉租約、提案才送達，下一次修復所需額度可能沒有算進恢復估算；那次修復仍會在付費前重新檢查額度，不足時回 429 並停止，不會超支。玩家可維持暫停，或再提高上限後繼續。

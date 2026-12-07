@@ -9465,6 +9465,7 @@ describe("Milestone 3 HTTP API", () => {
           readonly response: Record<string, unknown>;
           readonly status: number;
         }> = [];
+        let permitPutCount = 0;
         const providerPosts: Array<{
           readonly repair: boolean;
           readonly body: Record<string, unknown>;
@@ -9589,6 +9590,7 @@ describe("Milestone 3 HTTP API", () => {
           const permitMatch = method === "PUT"
             ? /^\/v1\/runs\/[^/]+\/budget\/requests\/([^/]+)$/u.exec(url.pathname)
             : null;
+          if (permitMatch !== null) permitPutCount += 1;
           if (permitMatch?.[1] !== undefined && payload !== undefined) {
             const attempt = {
               request: JSON.parse(payload) as Record<string, unknown>,
@@ -9673,6 +9675,7 @@ describe("Milestone 3 HTTP API", () => {
         if (targetIncrement <= 1_024) {
           expect(repairPosts).toHaveLength(2);
           expect(providerPosts).toHaveLength(expectedInitialPosts + 2);
+          expect(permitPutCount).toBe(expectedInitialPosts + 2);
           expect(repairPermits).toHaveLength(2);
           expect(repairPermitPuts).toHaveLength(2);
           expect(repairPermitPuts.every((attempt) => attempt.status === 200)).toBe(true);
@@ -9707,15 +9710,32 @@ describe("Milestone 3 HTTP API", () => {
             expect(receipt?.["body_digest"]).toBe(dispatch["body_digest"]);
             const sent = await freezeAnthropicRequest(repairPosts[index]?.body ?? {});
             expect(receipt?.["body_digest"]).toBe(sent.body_digest);
+            const accepted = fixture.app.gameDatabase.getBudgetRequest(
+              created.runId,
+              repairRequestId,
+            );
+            expect(accepted).toBeDefined();
+            expect(accepted?.settlementRequestJson).not.toBeNull();
+            const acceptedSettlement = JSON.parse(
+              accepted?.settlementRequestJson ?? "{}",
+            ) as Record<string, unknown>;
+            const acceptedReceipt = acceptedSettlement["receipt"] as
+              Record<string, unknown> | undefined;
+            expect(acceptedReceipt?.["body_digest"]).toBe(sent.body_digest);
           }
           // Mutation-checked: rejecting every third semantic attempt and returning
           // 409 for every repair settlement each make this matrix fail.
+          // Mutation-checked: persisting an all-zero digest for every repair also
+          // makes the accepted-ledger comparison above fail.
           expect(scheduler.stopState).toBeNull();
           expect(storedState(fixture.app, created.runId).events.some((event) =>
             event.proposal_id !== null)).toBe(true);
         } else {
           expect(repairPosts).toHaveLength(0);
           expect(providerPosts).toHaveLength(expectedInitialPosts);
+          // Mutation-checked: an extra permit PUT with {} in every 1,025-byte
+          // case is counted by URL and method before its body and fails here.
+          expect(permitPutCount).toBe(expectedInitialPosts);
           expect(repairPermits).toHaveLength(0);
           expect(repairPermitPuts).toHaveLength(0);
           expect(scheduler.stopState).toMatchObject({
@@ -12644,6 +12664,242 @@ describe("Milestone 3 HTTP API", () => {
       blocked_by: ["tokens"],
     });
     expect(app.gameDatabase.budgetStatus(runId).awaitingResume).toBe(true);
+  });
+
+  it("repair cap expiry: rejects mismatched proposal identities before stale evidence", async () => {
+    let now = Date.parse("2026-12-07T02:30:00.000Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({
+      clock,
+      semanticAttemptLimit: 3,
+      leaseSeconds: 1,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_repair_identity_primary");
+    const first = await paidDecision(client, runId, epoch, "chr_xiaoqing");
+    const initialId = "req-repair-identity-initial";
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/" + initialId;
+    const initial = await negotiatedPermitBody(first.context, first.causeId);
+    const initialDispatch = initial["dispatch"] as Record<string, unknown>;
+    expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
+    expect((await client.put(initialPath + "/settlement", {
+      schema_version: "cog.v1",
+      status: "settled",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      receipt: {
+        body_digest: initialDispatch["body_digest"],
+        provider_response_id: "msg_repair_identity_complete",
+        outcome: "complete",
+      },
+    })).response.status).toBe(200);
+
+    const other = await createRun(client, "wld_repair_identity_other");
+    const otherDecision = await paidDecision(
+      client,
+      other.runId,
+      other.epoch,
+      "chr_xiaoqing",
+    );
+    now += 1_001;
+    const mismatches: readonly ActionProposal[] = [
+      {
+        ...proposal(first.context, "prp_repairwrongrun1"),
+        run_id: other.runId,
+      },
+      {
+        ...proposal(first.context, "prp_repairwrongdec1"),
+        decision_id: otherDecision.context.decision_id,
+      },
+    ];
+    for (const mismatch of mismatches) {
+      const refused = await submit(
+        client,
+        runId,
+        epoch,
+        first.context,
+        mismatch,
+      ) as unknown as JsonResponse<ErrorResponse>;
+      expectError(refused, "DECISION_NOT_FOUND", 404);
+      expect(app.gameDatabase.semanticRepair(runId, first.causeId, 2)).toBeUndefined();
+      expect(app.gameDatabase.getDecision(runId, first.context.decision_id)?.status).toBe("open");
+    }
+
+    const reopened = await client.json<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          schema_version: "cog.v1",
+          actor_id: "chr_xiaoqing",
+          kind: "character_action",
+        }),
+        headers: {
+          "content-type": "application/json",
+          "x-run-lock-epoch": String(epoch),
+          "x-cog-paid-dispatch": "1",
+        },
+      },
+    );
+    expect(reopened.response.status).toBe(201);
+    expect(reopened.body.decision_id).not.toBe(first.context.decision_id);
+    expect(reopened.response.headers.get("x-cog-cause-id")).toBe(first.causeId);
+    expect(app.gameDatabase.semanticRepair(runId, first.causeId, 2)).toBeUndefined();
+
+    const committed = app.gameDatabase.budgetStatus(runId);
+    const committedTokens = committed.settledTokens + committed.reservedTokens;
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 1,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: committedTokens + 14_000,
+    });
+    expect(app.gameDatabase.budgetStatus(runId).hardStopped).toBe(true);
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 10,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: committedTokens + 14_000,
+    });
+    expect(app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      hardStopped: false,
+      awaitingResume: true,
+      availableTokens: 14_000,
+    });
+    const resumed = await client.post<BudgetLimitsResponse>(
+      "/v1/runs/" + runId + "/budget/resume",
+      {},
+      epoch,
+    );
+    expect(resumed.response.status).toBe(200);
+    expect(resumed.body.thresholds?.awaiting_resume).toBe(false);
+  });
+
+  it("repair cap expiry: rolls back stale evidence when lease closure fails", async () => {
+    let now = Date.parse("2026-12-07T02:45:00.000Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({
+      clock,
+      semanticAttemptLimit: 3,
+      leaseSeconds: 1,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_repair_expiry_rollback");
+    const opened = await paidDecision(client, runId, epoch, "chr_xiaoqing");
+    const initialId = "req-repair-expiry-rollback-initial";
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/" + initialId;
+    const initial = await negotiatedPermitBody(opened.context, opened.causeId);
+    const initialDispatch = initial["dispatch"] as Record<string, unknown>;
+    expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
+    expect((await client.put(initialPath + "/settlement", {
+      schema_version: "cog.v1",
+      status: "settled",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      receipt: {
+        body_digest: initialDispatch["body_digest"],
+        provider_response_id: "msg_repair_expiry_rollback_complete",
+        outcome: "complete",
+      },
+    })).response.status).toBe(200);
+    now += 1_001;
+    app.gameDatabase.raw.exec(`
+      CREATE TRIGGER fail_repair_expiry_state_commit
+      BEFORE UPDATE OF state_json ON runs
+      BEGIN
+        SELECT RAISE(FAIL, 'forced repair expiry state failure');
+      END;
+    `);
+
+    const failed = await submit(
+      client,
+      runId,
+      epoch,
+      opened.context,
+      proposal(opened.context, "prp_repairrollback01"),
+    ) as unknown as JsonResponse<ErrorResponse>;
+    expectError(failed, "INTERNAL", 500);
+    expect(app.gameDatabase.semanticRepair(runId, opened.causeId, 2)).toBeUndefined();
+    expect(app.gameDatabase.getDecision(runId, opened.context.decision_id)?.status).toBe("open");
+    expect(app.gameDatabase.openDecisions(runId).map((entry) => entry.decisionId))
+      .toContain(opened.context.decision_id);
+  });
+
+  it("repair cap resume: reopened lease plans from its durable cause", async () => {
+    let now = Date.parse("2026-12-07T02:50:00.000Z");
+    const clock: ServerClock = { now: () => new Date(now) };
+    const { app, client } = await startServer({
+      clock,
+      semanticAttemptLimit: 3,
+      leaseSeconds: 1,
+      budgetLimits: { maxCalls: 10, maxUsd: 1, maxTokens: 10_000_000 },
+    });
+    const { runId, epoch } = await createRun(client, "wld_repair_resume_reopened_invalid");
+    const first = await paidDecision(client, runId, epoch, "chr_xiaoqing");
+    const initialId = "req-repair-resume-reopened-invalid";
+    const initialPath = "/v1/runs/" + runId + "/budget/requests/" + initialId;
+    const initial = await negotiatedPermitBody(first.context, first.causeId);
+    const initialDispatch = initial["dispatch"] as Record<string, unknown>;
+    expect((await client.put(initialPath, initial, epoch)).response.status).toBe(200);
+    expect((await client.put(initialPath + "/settlement", {
+      schema_version: "cog.v1",
+      status: "usage_unknown",
+      receipt: {
+        body_digest: initialDispatch["body_digest"],
+        provider_response_id: "msg_repair_resume_expired_invalid",
+        outcome: "invalid_output",
+      },
+    })).response.status).toBe(200);
+    now += 1_001;
+    const reopened = await client.json<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          schema_version: "cog.v1",
+          actor_id: "chr_xiaoqing",
+          kind: "character_action",
+        }),
+        headers: {
+          "content-type": "application/json",
+          "x-run-lock-epoch": String(epoch),
+          "x-cog-paid-dispatch": "1",
+        },
+      },
+    );
+    expect(reopened.response.status).toBe(201);
+    expect(reopened.body.decision_id).not.toBe(first.context.decision_id);
+    expect(reopened.response.headers.get("x-cog-cause-id")).toBe(first.causeId);
+    const repairBound = await repairPermitBound(reopened.body);
+    expect(repairBound.inputTokensUpperBound + repairBound.maxOutputTokens).toBeGreaterThan(14_000);
+
+    const committed = app.gameDatabase.budgetStatus(runId);
+    const committedTokens = committed.settledTokens + committed.reservedTokens;
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 1,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: committedTokens + 14_000,
+    });
+    expect(app.gameDatabase.budgetStatus(runId).hardStopped).toBe(true);
+    app.gameDatabase.updateBudgetLimits(runId, {
+      maxCalls: 10,
+      maxUsdNanos: 1_000_000_000,
+      maxTokens: committedTokens + 14_000,
+    });
+    expect(app.gameDatabase.budgetStatus(runId)).toMatchObject({
+      hardStopped: false,
+      awaitingResume: true,
+      availableTokens: 14_000,
+    });
+    const refused = await client.post<ErrorResponse>(
+      "/v1/runs/" + runId + "/budget/resume",
+      {},
+      epoch,
+    );
+    expectError(refused, "RUN_BUDGET_EXHAUSTED", 429);
+    expect(refused.body.error.budget_failure?.blocked_by).toEqual(["tokens"]);
   });
 
   it("repair cap resume: a complete-settled expired proposal prices the reopened stale repair", async () => {

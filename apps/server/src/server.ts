@@ -722,14 +722,18 @@ function paidDispatchCauseId(
   });
 }
 
-function recordProposalRepair(
+function proposalRepairEvidence(
   database: GameDatabase,
   run: StoredRun,
   decision: StoredDecision,
   repair: SemanticRepairInstruction,
-): void {
+): {
+  readonly causeId: string;
+  readonly semanticAttempt: number;
+  readonly repair: SemanticRepairInstruction;
+} | undefined {
   const limit = decision.context.semantic_attempt_limit;
-  if (limit === undefined) return;
+  if (limit === undefined) return undefined;
   const causeId = paidDispatchCauseId(database, run, decision);
   const parent = database.budgetRequests(run.runId)
     .filter((entry) => entry.dispatch?.cause_id === causeId)
@@ -739,8 +743,24 @@ function recordProposalRepair(
   const semanticAttempt = parent?.dispatch?.semantic_attempt;
   if ((parent?.receiptOutcome !== "complete" && parent?.receiptOutcome !== null) ||
       semanticAttempt === undefined ||
-      semanticAttempt >= limit) return;
-  database.recordSemanticRepair(run.runId, causeId, semanticAttempt + 1, repair);
+      semanticAttempt >= limit) return undefined;
+  return { causeId, semanticAttempt: semanticAttempt + 1, repair };
+}
+
+function recordProposalRepair(
+  database: GameDatabase,
+  run: StoredRun,
+  decision: StoredDecision,
+  repair: SemanticRepairInstruction,
+): void {
+  const evidence = proposalRepairEvidence(database, run, decision, repair);
+  if (evidence === undefined) return;
+  database.recordSemanticRepair(
+    run.runId,
+    evidence.causeId,
+    evidence.semanticAttempt,
+    evidence.repair,
+  );
 }
 
 async function nextBudgetReservationsForDecision(
@@ -3246,12 +3266,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         details: { run_id: run.runId, decision_id: decisionId },
       });
       if (decision.status === "open") {
-        if (recordExpiredProposal) {
-          recordProposalRepair(database, run, decision, {
-            kind: "stale",
-            details: [failure.message],
-          });
-        }
+        const semanticRepair = recordExpiredProposal
+          ? proposalRepairEvidence(database, run, decision, {
+              kind: "stale",
+              details: [failure.message],
+            })
+          : undefined;
         const prepared = deferBusyPendingDecisions(run.state);
         const requeue = storedDecisionHasCause(prepared, decision);
         const invalidated = requeue
@@ -3270,7 +3290,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           invalidated,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
+          {
+            expiredDecisionIds: [decision.decisionId],
+            writerEvidence: recorded,
+            ...(semanticRepair === undefined ? {} : { semanticRepair }),
+          },
         );
       }
       throw failure;
@@ -3282,12 +3306,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const failure = new AppError("DECISION_EXPIRED", {
         details: { run_id: run.runId, decision_id: decisionId },
       });
-      if (recordExpiredProposal) {
-        recordProposalRepair(database, run, decision, {
-          kind: "stale",
-          details: [failure.message],
-        });
-      }
+      const semanticRepair = recordExpiredProposal
+        ? proposalRepairEvidence(database, run, decision, {
+            kind: "stale",
+            details: [failure.message],
+          })
+        : undefined;
       const discarded = discardDecisionLease(run.state, decision);
       const writer = run.writerEvidence;
       const recorded = writer === undefined
@@ -3302,7 +3326,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         discarded,
         run.state.events.length,
         run.state.memories.length,
-        { expiredDecisionIds: [decision.decisionId], writerEvidence: recorded },
+        {
+          expiredDecisionIds: [decision.decisionId],
+          writerEvidence: recorded,
+          ...(semanticRepair === undefined ? {} : { semanticRepair }),
+        },
       );
       throw failure;
     }
@@ -3829,12 +3857,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(unknownField(actionProposalValidator.errors) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       const proposal = request.body;
-      let decision = verifyDecision(run, request.params.decisionId, true);
       if (proposal.decision_id !== request.params.decisionId || proposal.run_id !== run.state.world.run_id) {
         throw new AppError("DECISION_NOT_FOUND", {
           details: { run_id: run.runId, decision_id: request.params.decisionId, proposal_id: proposal.proposal_id },
         });
       }
+      let decision = verifyDecision(run, request.params.decisionId, true);
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, run.state);
       if (writerBoundary.started) {
         database.commitState(
@@ -4370,6 +4398,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         throw new AppError(isRecord(request.body) ? "UNKNOWN_FIELD" : "SCHEMA_INVALID");
       }
       let nextReservation: { usdNanos: number; tokens: number } | undefined;
+      // Known late-proposal planning limitation: see the resume note in
+      // packages/provider-anthropic/README.md; dispatch still rechecks the budget.
       const decisionKey = (decision: StoredDecision): string =>
         decision.context.semantic_attempt_limit === undefined
           ? decision.decisionId
