@@ -3216,6 +3216,7 @@ export class GameDatabase {
     initialStarts?: readonly ResolvedStart[],
     writerEvidence?: WriterEvidence,
     decisionOrderHighWater = 0,
+    savePointLeaseDecisionIds?: readonly string[],
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
@@ -3271,12 +3272,48 @@ export class GameDatabase {
         memoryInsert.run(runId, memory.memory_id, memory.owner_id, JSON.stringify(memory));
       }
 
-      this.raw.prepare(`
-        UPDATE decisions
-        SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
-        WHERE run_id = ? AND status = 'open'
-      `)
-        .run(runId);
+      if (savePointLeaseDecisionIds === undefined) {
+        this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
+          WHERE run_id = ? AND status = 'open'
+        `).run(runId);
+      } else {
+        const retainedIds = new Set(savePointLeaseDecisionIds);
+        const retainSavePointLease = this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_invalidated', outcome_json = 'null'
+          WHERE run_id = ? AND decision_id = ?
+        `);
+        for (const decisionId of retainedIds) {
+          retainSavePointLease.run(runId, decisionId);
+        }
+        const openRows = this.raw.prepare(`
+          SELECT decision_id FROM decisions WHERE run_id = ? AND status = 'open'
+        `).all(runId) as Array<{ decision_id: string }>;
+        const discardOpenLease = this.raw.prepare(`
+          UPDATE decisions
+          SET status = 'resolved', outcome = 'load_discarded', outcome_json = 'null'
+          WHERE run_id = ? AND decision_id = ? AND status = 'open'
+        `);
+        for (const row of openRows) discardOpenLease.run(runId, row.decision_id);
+
+        const invalidatedRows = this.raw.prepare(`
+          SELECT decision_id FROM decisions
+          WHERE run_id = ? AND status = 'resolved' AND outcome = 'load_invalidated'
+        `).all(runId) as Array<{ decision_id: string }>;
+        const supersedePriorLease = this.raw.prepare(`
+          UPDATE decisions
+          SET outcome = 'load_superseded', outcome_json = 'null'
+          WHERE run_id = ? AND decision_id = ?
+            AND status = 'resolved' AND outcome = 'load_invalidated'
+        `);
+        for (const row of invalidatedRows) {
+          if (!retainedIds.has(row.decision_id)) {
+            supersedePriorLease.run(runId, row.decision_id);
+          }
+        }
+      }
       const proposalRows = this.raw.prepare("SELECT proposal_id, result_json FROM proposals WHERE run_id = ?")
         .all(runId) as ProposalResultRow[];
       const deleteProposal = this.raw.prepare("DELETE FROM proposals WHERE run_id = ? AND proposal_id = ?");

@@ -1212,10 +1212,19 @@ function hasCommittedSource(state: EngineState, pending: PendingDecision): boole
     event.seq <= state.world.last_event_seq);
 }
 
+function dramaticLeaseKey(pending: Pick<
+  PendingDecision,
+  "actor_id" | "reason" | "source_event_id"
+>): string {
+  return pending.actor_id + "\u0000" + pending.reason + "\u0000" +
+    (pending.source_event_id ?? "");
+}
+
 function normalizedDramaticPending(
   state: EngineState,
   candidates: readonly PendingDecision[] = state.pendingDecisions,
   previouslyLeasedSources: ReadonlySet<string> = new Set(),
+  retainedLeaseKeys: ReadonlySet<string> = new Set(),
 ): PendingDecision[] {
   const seen = new Set<string>();
   const pending: PendingDecision[] = [];
@@ -1242,8 +1251,11 @@ function normalizedDramaticPending(
       left.not_before_tick - right.not_before_tick ||
       left.actor_id.localeCompare(right.actor_id));
   for (const candidate of legal) {
+    const retainedLease = candidate.source_event_id !== null &&
+      (previouslyLeasedSources.has(candidate.source_event_id) ||
+        retainedLeaseKeys.has(dramaticLeaseKey(candidate)));
     const key = candidate.actor_id + "\u0000" + candidate.reason +
-      (candidate.source_event_id !== null && previouslyLeasedSources.has(candidate.source_event_id)
+      (retainedLease
         ? "\u0000" + candidate.source_event_id
         : "");
     if (seen.has(key)) continue;
@@ -1255,12 +1267,13 @@ function normalizedDramaticPending(
 
 function sanitizeDecisionState(
   state: EngineState,
-  previouslyLeasedSources: ReadonlySet<string> = new Set(),
+  retainedLeaseKeys: ReadonlySet<string> = new Set(),
 ): EngineState {
   const pendingDecisions = normalizedDramaticPending(
     state,
     state.pendingDecisions,
-    previouslyLeasedSources,
+    new Set(),
+    retainedLeaseKeys,
   );
   return JSON.stringify(pendingDecisions) === JSON.stringify(state.pendingDecisions)
     ? state
@@ -2198,6 +2211,70 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
     saved.world.last_event_seq === snapshot.state.last_event_seq &&
     saved.events.length === snapshot.events.length &&
     saved.eventChainHead === snapshot.event_chain_head;
+}
+
+function matchedSavePointLeaseDecisionIds(
+  database: GameDatabase,
+  runId: string,
+  savedState: EngineState,
+  writerEvidence: WriterEvidence | undefined,
+): readonly string[] | undefined {
+  const matched = new Set<string>();
+  const matchesStoredDecision = (
+    decisionId: string,
+    trigger: Pick<PendingDecision, "actor_id" | "reason" | "source_event_id">,
+  ): boolean => {
+    const stored = database.getDecision(runId, decisionId);
+    return stored !== undefined &&
+      stored.actorId === trigger.actor_id &&
+      stored.context.trigger.reason === trigger.reason &&
+      stored.context.trigger.source_event_id === trigger.source_event_id;
+  };
+  for (const [decisionId, decision] of Object.entries(savedState.runtime.decisions)) {
+    if (!matchesStoredDecision(decisionId, {
+      actor_id: decision.actorId,
+      reason: decision.trigger.reason,
+      source_event_id: decision.trigger.source_event_id,
+    })) return undefined;
+    matched.add(decisionId);
+  }
+
+  if (writerEvidence !== undefined) {
+    type IssueStep = Extract<ReplayStep, { readonly op: "issue" }>;
+    const issues = new Map<string, IssueStep>();
+    const requeuedByKey = new Map<string, IssueStep>();
+    const pendingKeys = new Set(savedState.pendingDecisions
+      .filter((pending) =>
+        pending.source_event_id !== null && isDramaticPendingDecision(pending))
+      .map(dramaticLeaseKey));
+    for (const trace of writerTraces(writerEvidence)) {
+      for (const step of trace.steps) {
+        if (step.op === "issue") {
+          issues.set(step.decision_id, step);
+          continue;
+        }
+        if (step.op !== "close_lease" || !step.requeue) continue;
+        const issue = issues.get(step.decision_id);
+        if (issue === undefined ||
+            issue.trigger.source_event_id === null ||
+            !isDramaticPendingDecision(issue.trigger)) {
+          continue;
+        }
+        const key = dramaticLeaseKey(issue.trigger);
+        if (!pendingKeys.has(key)) continue;
+        const previous = requeuedByKey.get(key);
+        if (previous === undefined || issue.order > previous.order) {
+          requeuedByKey.set(key, issue);
+        }
+      }
+    }
+    for (const issue of requeuedByKey.values()) {
+      if (!matchesStoredDecision(issue.decision_id, issue.trigger)) continue;
+      matched.add(issue.decision_id);
+    }
+  }
+
+  return [...matched].sort((left, right) => left.localeCompare(right));
 }
 
 function historicalContinuationAllowed(
@@ -3412,13 +3489,17 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     };
   }
 
-  function loadInvalidatedSourcesOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
+  function loadInvalidatedLeaseKeysOnCurrentTimeline(run: StoredRun): ReadonlySet<string> {
     const currentEvents = new Map(run.state.events.map((event) => [event.event_id, JSON.stringify(event)]));
     return new Set(database.loadInvalidatedDecisions(run.runId).flatMap((decision) =>
       decision.sourceEventId !== null &&
       decision.sourceEvent !== null &&
       currentEvents.get(decision.sourceEventId) === JSON.stringify(decision.sourceEvent)
-        ? [decision.sourceEventId]
+        ? [dramaticLeaseKey({
+            actor_id: decision.actorId,
+            reason: decision.context.trigger.reason,
+            source_event_id: decision.sourceEventId,
+          })]
         : []));
   }
 
@@ -3655,10 +3736,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         });
       }
       const now = clock.now().getTime();
-      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      const retainedLeaseKeys = loadInvalidatedLeaseKeysOnCurrentTimeline(run);
       let reconciledState = sanitizeDecisionState(
         deferPendingForRuleset(run.state),
-        previouslyLeasedSources,
+        retainedLeaseKeys,
       );
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, reconciledState);
       reconciledState = writerBoundary.state;
@@ -3848,10 +3929,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         }
         return reply.status(204).send();
       }
-      const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
+      const retainedLeaseKeys = loadInvalidatedLeaseKeysOnCurrentTimeline(run);
       let decisionState = sanitizeDecisionState(
         deferPendingForRuleset(run.state),
-        previouslyLeasedSources,
+        retainedLeaseKeys,
       );
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
       decisionState = writerBoundary.state;
@@ -3934,7 +4015,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       decisionState = sanitizeDecisionState(
         deferPendingForRuleset(decisionState),
-        previouslyLeasedSources,
+        retainedLeaseKeys,
       );
       const trigger = nextDramaticTrigger(decisionState, body.actor_id);
       if (trigger === undefined) {
@@ -4355,6 +4436,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (writerEvidence === undefined && snapshot.versions.contract_revision === "1.1") {
         writerEvidence = validateVersionedReplay(snapshot).evidence;
       }
+      const savePointWriterEvidence = writerEvidence;
       let restored: EngineState;
       const restoreOptions = {
         rulesetVersion: versions.ruleset_version as RulesetVersion,
@@ -4397,6 +4479,15 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           run.decisionOrderHighWater,
         );
       }
+      const savePointLeaseDecisionIds = versions.ruleset_version === "rs_core.1" ||
+          !savedStateMatchesSnapshot(savedState, snapshot)
+        ? undefined
+        : matchedSavePointLeaseDecisionIds(
+            database,
+            run.runId,
+            savedState,
+            savePointWriterEvidence,
+          );
       database.loadSave(
         run.runId,
         restored,
@@ -4405,6 +4496,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         initialStarts,
         writerEvidence,
         run.decisionOrderHighWater,
+        savePointLeaseDecisionIds,
       );
       return {
         schema_version: "cog.v1",

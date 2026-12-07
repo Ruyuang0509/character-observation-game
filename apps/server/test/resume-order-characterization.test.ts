@@ -398,6 +398,14 @@ function openLeases(app: CogServer, runId: string): OpenLeaseEntry[] {
   }));
 }
 
+function decisionOutcome(app: CogServer, runId: string, decisionId: string): string | null {
+  const row = app.gameDatabase.raw.prepare(
+    "SELECT outcome FROM decisions WHERE run_id = ? AND decision_id = ?",
+  ).get(runId, decisionId) as { outcome: string | null } | undefined;
+  if (row === undefined) throw new Error("Missing stored decision.");
+  return row.outcome;
+}
+
 async function dispatchActor(
   client: HttpClient,
   runId: string,
@@ -679,6 +687,13 @@ interface SharedSourceMeasurement {
   readonly cold_portable_import: SharedSourcePath & { readonly import_status: number };
 }
 
+interface DrainedSharedSourceMeasurement {
+  readonly load_status: number;
+  readonly pending_queue: readonly QueueEntry[];
+  readonly open_leases: readonly OpenLeaseEntry[];
+  readonly dispatch_by_actor: Readonly<Record<string, readonly DispatchEntry[]>>;
+}
+
 interface SharedSourceSavePoint {
   readonly source: ServerFixture;
   readonly boundary: SharedNaturalBoundary;
@@ -761,6 +776,129 @@ async function measureSharedSource(): Promise<SharedSourceMeasurement> {
       open_leases: coldOpenLeases,
       dispatch_by_actor: coldDispatch,
     },
+  };
+}
+
+async function portableWithOnlyAzheLeasingSharedSource(): Promise<ImportBody> {
+  const source = await startServer({ decisionGraceTicks: 50 });
+  const run = await createNaturalRun(source, "wld_resume_single_shared_lease", 3, "loc_kitchen");
+  for (let attempt = 0; attempt < 90; attempt += 1) {
+    const advanced = await advanceRun(source, run.runId, run.epoch, 30);
+    expect(advanced.response.status).toBe(200);
+    const state = storedState(source.app, run.runId);
+    const shared = state.events.find((event) =>
+      event.payload.kind === "env_package_arrives" &&
+      event.perceived_by.some((actorId) => actorId === azhe) &&
+      event.perceived_by.some((actorId) => actorId === wenwen));
+    if (shared !== undefined) {
+      expect(shared.event_id).toBe(source109);
+      const leased = await openDecision(source.client, run.runId, run.epoch, azhe);
+      expect(leased.response.status).toBe(201);
+      expect(leased.body.trigger.source_event_id).toBe(shared.event_id);
+      expect((await advanceRun(source, run.runId, run.epoch, 1)).response.status).toBe(200);
+      expect((await advanceRun(source, run.runId, run.epoch, 5)).response.status).toBe(200);
+      const savePoint = await saveAndExport(
+        source,
+        run.runId,
+        run.epoch,
+        "only Azhe leased the shared source",
+      );
+      return savePoint.portable;
+    }
+
+    const handled = new Set<string>();
+    for (const pending of state.pendingDecisions) {
+      if (pending.not_before_tick > state.world.sim_tick || handled.has(pending.actor_id)) continue;
+      handled.add(pending.actor_id);
+      const opened = await openDecision(source.client, run.runId, run.epoch, pending.actor_id);
+      if (opened.response.status !== 201) continue;
+      setupProposalNumber += 1;
+      const submitted = await submitDecision(
+        source.client,
+        run.runId,
+        run.epoch,
+        opened.body,
+        "prp_seeksingleshared" + String(setupProposalNumber).padStart(6, "0"),
+      );
+      expect(submitted.response.status).toBe(200);
+    }
+  }
+  throw new Error("Natural package events did not produce a shared source for Azhe and Wenwen.");
+}
+
+async function measureDrainedSharedSource(
+  firstActor: "chr_azhe" | "chr_wenwen",
+): Promise<DrainedSharedSourceMeasurement> {
+  const scenario = await prepareSharedSource();
+  const actors = scenario.boundary.actorIds;
+  expect(new Set(actors)).toEqual(new Set([azhe, wenwen]));
+  const secondActor = actors.find((actorId) => actorId !== firstActor);
+  if (secondActor === undefined) throw new Error("Shared-source boundary is missing the second actor.");
+  const order = [firstActor, secondActor];
+  const orderKey = firstActor === azhe ? "a" : "w";
+
+  await dispatchActors(
+    scenario.source.client,
+    scenario.boundary.runId,
+    scenario.boundary.epoch,
+    order,
+    "sd" + orderKey,
+  );
+  const loaded = await scenario.source.client.post(
+    "/v1/saves/" + scenario.savePoint.saveId + "/load",
+    {},
+    scenario.boundary.epoch,
+  );
+  expect(loaded.response.status).toBe(200);
+
+  return {
+    load_status: loaded.response.status,
+    pending_queue: pendingQueue(scenario.source.app, scenario.boundary.runId),
+    open_leases: openLeases(scenario.source.app, scenario.boundary.runId),
+    dispatch_by_actor: await dispatchActors(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      order,
+      "sdl" + orderKey,
+    ),
+  };
+}
+
+async function measurePostSaveLeaseIsolation(): Promise<PathMeasurement & {
+  readonly load_status: number;
+}> {
+  const scenario = await prepareScenarioDOrE("E");
+  expect(openLeases(scenario.source.app, scenario.boundary.runId)).toEqual([]);
+  expect(Object.keys(storedState(scenario.source.app, scenario.boundary.runId).runtime.decisions))
+    .toEqual([]);
+
+  const issuedAfterSave = await openDecision(
+    scenario.source.client,
+    scenario.boundary.runId,
+    scenario.boundary.epoch,
+    scenario.boundary.actorId,
+  );
+  expect(issuedAfterSave.response.status).toBe(201);
+  expect(issuedAfterSave.body.trigger.source_event_id).toBe(source061);
+
+  const loaded = await scenario.source.client.post(
+    "/v1/saves/" + scenario.savePoint.saveId + "/load",
+    {},
+    scenario.boundary.epoch,
+  );
+  expect(loaded.response.status).toBe(200);
+  return {
+    load_status: loaded.response.status,
+    pending_queue: pendingQueue(scenario.source.app, scenario.boundary.runId),
+    open_leases: openLeases(scenario.source.app, scenario.boundary.runId),
+    dispatch: await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      scenario.boundary.actorId,
+      "postsavelease",
+    ),
   };
 }
 
@@ -1169,6 +1307,40 @@ export const RESUME_ORDER_076E4D8 = {
   },
 } as const;
 
+// The historical table above stays byte-for-byte reviewable. The fixed
+// candidate changes only D': draining the later branch must not erase 061
+// from the selected save point.
+export const RESUME_ORDER_DPRIME = {
+  ...RESUME_ORDER_076E4D8,
+  three_path: {
+    ...RESUME_ORDER_076E4D8.three_path,
+    D: {
+      ...RESUME_ORDER_076E4D8.three_path.D,
+      drained_then_same_run_load: {
+        ...RESUME_ORDER_076E4D8.three_path.D.drained_then_same_run_load,
+        dispatch: expectedDispatch(wenwen, source060, source061),
+      },
+    },
+  },
+} as const;
+
+const expectedDrainedSharedSource: DrainedSharedSourceMeasurement = {
+  load_status: 200,
+  pending_queue: sharedQueue,
+  open_leases: noOpenLeases,
+  dispatch_by_actor: {
+    [azhe]: expectedDispatch(azhe, source109, source113),
+    [wenwen]: expectedDispatch(wenwen, source109, source113),
+  },
+};
+
+const expectedPostSaveLeaseIsolation = {
+  load_status: 200,
+  pending_queue: eQueue,
+  open_leases: noOpenLeases,
+  dispatch: expectedDispatch(wenwen, source061),
+} as const;
+
 const capture = process.env["COG_CAPTURE_RESUME_ORDER"] === "1";
 
 function assertOrCapture(name: string, actual: unknown, expected: unknown): void {
@@ -1178,12 +1350,151 @@ function assertOrCapture(name: string, actual: unknown, expected: unknown): void
   expect(actual).toEqual(expected);
 }
 
+// Regression baselines checked through the real HTTP routes: both tests below
+// pass on 6535d69 and fail on 3eba460.
+describe("same-run saves made after a load", () => {
+  it("keeps D's 060 and 061 after loading, resaving, leasing 060, and loading again", async () => {
+    const scenario = await prepareScenarioDOrE("D");
+    const firstLoad = await scenario.source.client.post(
+      "/v1/saves/" + scenario.savePoint.saveId + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(firstLoad.response.status).toBe(200);
+
+    const secondSave = await scenario.source.client.post<{ save_id: string }>(
+      "/v1/runs/" + scenario.boundary.runId + "/saves",
+      { label: "D after first same-run load" },
+      scenario.boundary.epoch,
+    );
+    expect(secondSave.response.status).toBe(201);
+
+    const leased = await openDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+    );
+    expect(leased.response.status).toBe(201);
+    expect(leased.body.trigger.source_event_id).toBe(source060);
+
+    const secondLoad = await scenario.source.client.post(
+      "/v1/saves/" + secondSave.body.save_id + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(secondLoad.response.status).toBe(200);
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+      "secondsaved",
+    )).toEqual(expectedDispatch(wenwen, source060, source061));
+  });
+
+  it("keeps Wenwen's shared 109 and 113 after Azhe commits 109 and the loaded run is resaved", async () => {
+    const scenario = await prepareSharedSource();
+    const firstLoad = await scenario.source.client.post(
+      "/v1/saves/" + scenario.savePoint.saveId + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(firstLoad.response.status).toBe(200);
+
+    const azhe109 = await openDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe,
+    );
+    expect(azhe109.response.status).toBe(201);
+    expect(azhe109.body.trigger.source_event_id).toBe(source109);
+    const committed = await submitDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe109.body,
+      "prp_secondsaveaz109001",
+    );
+    expect(committed.response.status).toBe(200);
+
+    const secondSave = await scenario.source.client.post<{ save_id: string }>(
+      "/v1/runs/" + scenario.boundary.runId + "/saves",
+      { label: "shared sources after Azhe commits 109" },
+      scenario.boundary.epoch,
+    );
+    expect(secondSave.response.status).toBe(201);
+    const secondLoad = await scenario.source.client.post(
+      "/v1/saves/" + secondSave.body.save_id + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(secondLoad.response.status).toBe(200);
+
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe,
+      "secondsharedazhe",
+    )).toEqual(expectedDispatch(azhe, source113));
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+      "secondsharedwenwen",
+    )).toEqual(expectedDispatch(wenwen, source109, source113));
+  });
+
+  // Checked test-first on d934228: before the server fix this received
+  // load_invalidated instead of load_discarded.
+  it("discards Wenwen's post-save lease when imported evidence only records Azhe's shared lease", async () => {
+    const imported = await importPortable(await portableWithOnlyAzheLeasingSharedSource());
+    const localSave = await imported.fixture.client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.runId + "/saves",
+      { label: "before Wenwen leases the imported shared source" },
+      imported.epoch,
+    );
+    expect(localSave.response.status).toBe(201);
+
+    const wenwen109 = await openDecision(
+      imported.fixture.client,
+      imported.runId,
+      imported.epoch,
+      wenwen,
+    );
+    expect(wenwen109.response.status).toBe(201);
+    expect(wenwen109.body.trigger.source_event_id).toBe(source109);
+
+    const loaded = await imported.fixture.client.post(
+      "/v1/saves/" + localSave.body.save_id + "/load",
+      {},
+      imported.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(decisionOutcome(imported.fixture.app, imported.runId, wenwen109.body.decision_id))
+      .toBe("load_discarded");
+    expect(await dispatchActors(
+      imported.fixture.client,
+      imported.runId,
+      imported.epoch,
+      [azhe, wenwen],
+      "importedpostsave",
+    )).toEqual({
+      [azhe]: expectedDispatch(azhe, source109),
+      [wenwen]: expectedDispatch(wenwen, source109),
+    });
+  });
+});
+
 describe("076e4d8 resume-order characterization", () => {
   it("records scenarios D and E across uninterrupted, same-run load, and cold portable import", async () => {
     assertOrCapture(
       "three_path",
       { D: await measureScenarioDOrE("D"), E: await measureScenarioDOrE("E") },
-      RESUME_ORDER_076E4D8.three_path,
+      RESUME_ORDER_DPRIME.three_path,
     );
   });
 
@@ -1209,6 +1520,25 @@ describe("076e4d8 resume-order characterization", () => {
     expect(actual.first_import_dispatch).toEqual(actual.second_import_dispatch);
     assertOrCapture("archived_p1_1", actual, RESUME_ORDER_076E4D8.archived_p1_1);
   });
+
+  it("ignores a lease issued after a save that had no lease evidence", async () => {
+    assertOrCapture(
+      "post_save_lease_isolation",
+      await measurePostSaveLeaseIsolation(),
+      expectedPostSaveLeaseIsolation,
+    );
+  });
+
+  it.each([azhe, wenwen] as const)(
+    "keeps each shared-source actor's 109 and 113 when %s drains first",
+    async (firstActor) => {
+      assertOrCapture(
+        "drained_shared_source_" + firstActor,
+        await measureDrainedSharedSource(firstActor),
+        expectedDrainedSharedSource,
+      );
+    },
+  );
 });
 
 if (process.env["COG_WRITE_RESUME_ORDER_FIXTURE"] === "1") {
