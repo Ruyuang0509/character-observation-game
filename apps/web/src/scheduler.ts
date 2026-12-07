@@ -1262,7 +1262,8 @@ export class SimulationScheduler {
         view.hardStopped ||
         view.awaitingResume ||
         view.waitingForSettlement) return;
-    this.clearStop();
+    this.stopState = null;
+    this.callbacks.onStopChange?.(null);
   }
 
   private setBudgetHardStop(dimensions: readonly BudgetDimension[]): void {

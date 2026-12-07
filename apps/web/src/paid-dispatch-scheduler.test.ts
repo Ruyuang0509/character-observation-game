@@ -635,6 +635,7 @@ class ContractBudgetBackend implements SchedulerBackend {
 
 type PaidProviderMode =
   | "normal"
+  | "refusal"
   | "repair"
   | "repair_too_large"
   | "missing_provider_id"
@@ -773,6 +774,7 @@ class PaidTestProvider implements ProposalProvider {
         latencyMs: 1,
       };
     }
+    if (this.mode === "refusal") return { kind: "refusal", latencyMs: 1 };
     return {
       kind: "success",
       output: OUTPUT,
@@ -1052,6 +1054,37 @@ describe("SimulationScheduler paid-dispatch browser path", () => {
       awaitingResume: false,
     });
     expect(scheduler.stopState).toBeNull();
+    scheduler.stop();
+  });
+
+  it("keeps recent provider refusals when reconciliation releases a budget stop", async () => {
+    let now = 1_000;
+    const backend = new ContractBudgetBackend();
+    backend.limits = { calls: 2, usd: 100, tokens: 2_000_000 };
+    const provider = new PaidTestProvider("refusal");
+    const scheduler = schedulerFor(backend, provider, paidStore(), {
+      delay: async (milliseconds) => { now += milliseconds; },
+      now: () => now,
+    });
+
+    await runDecision(scheduler, 1);
+    await runDecision(scheduler, 2);
+    expect(provider.providerPosts).toBe(2);
+    expect(scheduler.stopState?.reason).toBe("budget_calls");
+
+    backend.reconciliationPending = true;
+    scheduler.applyAuthoritativeBudgetReport(await backend.budgetReport());
+    expect(scheduler.budgetGuard.view.pendingReconciliation).toBe(true);
+
+    backend.limits = { calls: 10, usd: 100, tokens: 2_000_000 };
+    await scheduler.confirmBudgetReconciliation();
+    expect(scheduler.stopState).toBeNull();
+
+    await runDecision(scheduler, 3);
+    await runDecision(scheduler, 4);
+
+    expect(scheduler.stopState?.reason).toBe("refusal");
+    expect(provider.providerPosts).toBe(3);
     scheduler.stop();
   });
 
