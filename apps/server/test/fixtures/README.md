@@ -15,7 +15,12 @@ The archive was produced by the capture-only test invoked from
 first compares the complete `apps/server/src` and `packages` file set and Git
 blob hashes with `076e4d8`, using only read-only `git ls-tree` and
 `git hash-object` commands. It refuses to run unless those server and package
-sources are byte-identical to that baseline, and it also refuses to overwrite
+sources hash to the same Git blobs as that baseline. `git hash-object` applies
+the checkout's clean filters, so on a `core.autocrlf=true` checkout the check
+is "identical content after Git's line-ending normalisation", not raw working-
+tree bytes (CRLF does not change what the server does); `--no-filters` is
+deliberately not used because it would reject every autocrlf checkout. It also
+refuses to overwrite
 an existing archive. Run and decision IDs come from the server, so replacing
 the archival response intentionally requires updating both this digest and the
 characterization table.
