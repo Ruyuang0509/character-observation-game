@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { open, readFile, writeFile } from "node:fs/promises";
+import { access, open, readFile, readdir, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -43,6 +43,26 @@ export function safeChildEnvironment(extra = {}) {
     if (value !== undefined) environment[name] = value;
   }
   return { ...environment, ...extra };
+}
+
+export async function findLegacyCheckout(writer, repositoryRoot = process.cwd()) {
+  const direct = path.join(repositoryRoot, ".codex-run", "legacy", writer);
+  const candidates = [direct];
+  const worktreeParent = path.dirname(repositoryRoot);
+  const siblings = await readdir(worktreeParent, { withFileTypes: true }).catch(() => []);
+  for (const sibling of siblings) {
+    if (!sibling.isDirectory()) continue;
+    candidates.push(path.join(worktreeParent, sibling.name, ".codex-run", "legacy", writer));
+  }
+  for (const candidate of candidates) {
+    try {
+      await access(path.join(candidate, "apps", "server", "src", "main.ts"));
+      return candidate;
+    } catch {
+      // Keep looking: legacy checkouts may live in a sibling evidence worktree.
+    }
+  }
+  throw new Error(`Legacy checkout ${writer} was not found under ${worktreeParent}.`);
 }
 
 async function freePort() {

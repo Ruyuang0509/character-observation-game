@@ -487,7 +487,7 @@ export function apply(
       ? {}
       : { short_term_intent: { text: output.intent, set_tick: draft.world.sim_tick, set_by_event_id: started.event_id } }),
   }));
-  if (!currentAction.interruptible) {
+  if (!legacyCore && !currentAction.interruptible) {
     deferActorPendingDecisions(draft, actorId, currentAction.end_tick);
   }
   const inFlight: InFlightAction = {
@@ -521,7 +521,7 @@ export function apply(
           [actorId]: draft.world.sim_tick,
         },
   };
-  reconcileReservations(draft);
+  if (!legacyCore) reconcileReservations(draft);
   // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
   clearAwaitingReply(draft, actorId);
 

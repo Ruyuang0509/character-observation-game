@@ -5,9 +5,14 @@ import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { SaveSnapshot } from "@cog/contracts";
+import type { PendingDecision, SaveSnapshot } from "@cog/contracts";
+import type { EngineState } from "@cog/engine";
 
-import { createServer, type CogServer } from "../src/index.js";
+import {
+  createServer,
+  reconstructLegacyPendingDecisions,
+  type CogServer,
+} from "../src/index.js";
 
 /**
  * M7 #6: every legacy transaction tape must replay under its own writer's
@@ -68,7 +73,7 @@ interface DigestFile {
 
 interface Divergence {
   readonly kind: "decision_mapping_missing" | "save_mapping_missing" | "http_status" |
-    "digest" | "events" | "pending";
+    "decision_context" | "digest" | "events" | "pending";
   readonly exchange_index: number;
   readonly last_matched_state_version: number | null;
   readonly expected_state_version?: number;
@@ -85,6 +90,10 @@ interface ReplayResult {
   readonly compared: number;
   readonly digestCount: number;
   readonly currentBodies: ReadonlyMap<number, unknown>;
+  readonly app: CogServer;
+  readonly client: TapeClient;
+  readonly currentRunId: string;
+  readonly currentSaveIds: ReadonlyMap<string, string>;
 }
 
 const servers: { app: CogServer; directory: string }[] = [];
@@ -146,6 +155,7 @@ function eventSummary(body: unknown): string {
     decision_id: event["decision_id"],
     cause_event_ids: event["cause_event_ids"],
     payload: event["payload"],
+    log_text: event["log_text"],
   })));
 }
 
@@ -177,12 +187,7 @@ function normalizeGeneratedIds(
 }
 
 function transitionEvents(value: unknown): unknown {
-  if (!Array.isArray(value)) return value;
-  return value.map((entry) => {
-    if (entry === null || typeof entry !== "object") return entry;
-    const { log_text: _presentationText, ...transition } = entry as Record<string, unknown>;
-    return transition;
-  });
+  return value;
 }
 
 function firstDifference(expected: unknown, actual: unknown, path = "$"): string {
@@ -249,7 +254,8 @@ function createPointSnapshot(
     event_chain_head: string;
   };
   expect(response.events).toEqual([]);
-  if (fixture.seed === base.seed) {
+  expect(base.seed).toBe(PRIMARY_SEED);
+  if (fixture.seed === PRIMARY_SEED) {
     expect(base.run_id).toBe(response.run_id);
     expect(base.state).toEqual(response.state);
     return structuredClone(base);
@@ -384,12 +390,37 @@ async function replayFixture(
       break;
     }
     if (legacy.path.endsWith("/decisions") && legacy.status === 201) {
-      const legacyDecision = legacy.response_body as { decision_id: string };
+      const legacyDecision = legacy.response_body as {
+        decision_id: string;
+        legal_actions: unknown;
+        response_schema: unknown;
+      };
       const currentDecision = current.body as {
         decision_id: string;
         base_state_version: number;
         context_digest: string;
+        legal_actions: unknown;
+        response_schema: unknown;
       };
+      if (!isDeepStrictEqual(currentDecision.legal_actions, legacyDecision.legal_actions) ||
+          !isDeepStrictEqual(currentDecision.response_schema, legacyDecision.response_schema)) {
+        firstDivergence = {
+          kind: "decision_context",
+          exchange_index: legacy.index,
+          last_matched_state_version: lastMatched,
+          detail: firstDifference(
+            {
+              legal_actions: legacyDecision.legal_actions,
+              response_schema: legacyDecision.response_schema,
+            },
+            {
+              legal_actions: currentDecision.legal_actions,
+              response_schema: currentDecision.response_schema,
+            },
+          ),
+        };
+        break;
+      }
       decisions.set(legacyDecision.decision_id, currentDecision);
       currentDecisionIds.set(currentDecision.decision_id, legacyDecision.decision_id);
     }
@@ -456,7 +487,27 @@ async function replayFixture(
     lastMatched = legacyDigest.state_version;
   }
 
-  return { firstDivergence, compared, digestCount: digests.entries.length, currentBodies };
+  return {
+    firstDivergence,
+    compared,
+    digestCount: digests.entries.length,
+    currentBodies,
+    app,
+    client,
+    currentRunId,
+    currentSaveIds: saves,
+  };
+}
+
+function persistedState(app: CogServer, runId: string): EngineState {
+  const row = app.gameDatabase.raw.prepare("SELECT state_json FROM runs WHERE run_id = ?")
+    .get(runId) as { state_json: string } | undefined;
+  if (row === undefined) throw new Error("Replay run was not persisted.");
+  return JSON.parse(row.state_json) as EngineState;
+}
+
+function coreIdleQueue(state: EngineState): PendingDecision[] {
+  return state.pendingDecisions.filter((pending) => pending.reason === "idle");
 }
 
 describe("M7 #6 legacy tapes under their original rulesets", () => {
@@ -468,7 +519,102 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
       .map((fixture) => `${fixture.writer}-${fixture.seed}-digests.json`)
       .sort();
     expect(actual).toEqual(expected);
+    expect(FIXTURES.reduce((sum, fixture) => sum + fixture.expectedDigests, 0)).toBe(6_375);
   });
+
+  it("round-trips the first committed core.1 idle turn through portable replay", async () => {
+    const fixture = FIXTURES.find((entry) =>
+      entry.writer === "87c5eda" && entry.seed === PRIMARY_SEED);
+    if (fixture === undefined) throw new Error("Primary core.1 fixture is absent.");
+    const replay = await replayFixture(fixture, { throughExchange: 9 });
+    expect(replay.firstDivergence).toBeNull();
+    const saveId = [...replay.currentSaveIds.values()].at(-1);
+    if (saveId === undefined) throw new Error("Exchange 8 save was not mapped.");
+
+    const exported = await replay.client.send(
+      "GET",
+      `/v1/saves/${saveId}/export?format=portable`,
+      null,
+      false,
+    );
+    expect(exported.status, JSON.stringify(exported.body)).toBe(200);
+    const imported = await replay.client.send("POST", "/v1/saves/import", exported.body, false);
+    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
+    const importedRunId = (imported.body as { run_id: string }).run_id;
+    const before = persistedState(replay.app, replay.currentRunId);
+    const after = persistedState(replay.app, importedRunId);
+    expect(after.world.state_hash).toBe(before.world.state_hash);
+    expect(coreIdleQueue(after)).toEqual(coreIdleQueue(before));
+  }, 120_000);
+
+  it("preserves all three core.1 idle turns through same-run load and bare import", async () => {
+    const fixture = FIXTURES.find((entry) =>
+      entry.writer === "87c5eda" && entry.seed === PRIMARY_SEED);
+    if (fixture === undefined) throw new Error("Primary core.1 fixture is absent.");
+    const replay = await replayFixture(fixture, { throughExchange: 4 });
+    expect(replay.firstDivergence).toBeNull();
+    const expected = ["chr_azhe", "chr_wenwen", "chr_xiaoqing"].map((actorId) => ({
+      actor_id: actorId,
+      reason: "idle",
+      source_event_id: null,
+      not_before_tick: 1081,
+    }));
+    expect(coreIdleQueue(persistedState(replay.app, replay.currentRunId))).toEqual(expected);
+
+    const saved = await replay.client.send(
+      "POST",
+      `/v1/runs/${replay.currentRunId}/saves`,
+      { label: "core idle boundary" },
+      true,
+    );
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    const saveId = (saved.body as { save_id: string }).save_id;
+    const loaded = await replay.client.send("POST", `/v1/saves/${saveId}/load`, null, true);
+    expect(loaded.status, JSON.stringify(loaded.body)).toBe(200);
+    expect(coreIdleQueue(persistedState(replay.app, replay.currentRunId))).toEqual(expected);
+
+    const bare = await replay.client.send("GET", `/v1/saves/${saveId}/export`, null, false);
+    expect(bare.status).toBe(200);
+    const imported = await replay.client.send("POST", "/v1/saves/import", bare.body, false);
+    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
+    const importedRunId = (imported.body as { run_id: string }).run_id;
+    expect(coreIdleQueue(persistedState(replay.app, importedRunId))).toEqual(expected);
+  }, 120_000);
+
+  it("cold-restores the rs_m6.1 continuation queued at exchange 230", async () => {
+    const fixture = FIXTURES.find((entry) =>
+      entry.writer === "42d04b5" && entry.seed === PRIMARY_SEED);
+    if (fixture === undefined) throw new Error("Primary rs_m6.1 fixture is absent.");
+    const replay = await replayFixture(fixture, { throughExchange: 230 });
+    expect(replay.firstDivergence).toBeNull();
+    expect(replay.currentBodies.get(230)).toMatchObject({
+      sim_tick: 1326,
+      pending_decisions: expect.arrayContaining([{
+        actor_id: "chr_wenwen",
+        reason: "plan_complete",
+        source_event_id: "evt_000138",
+        not_before_tick: 1326,
+      }]),
+    });
+
+    const saved = await replay.client.send(
+      "POST",
+      `/v1/runs/${replay.currentRunId}/saves`,
+      { label: "m6.1 continuation boundary" },
+      true,
+    );
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    const saveId = (saved.body as { save_id: string }).save_id;
+    const bare = await replay.client.send("GET", `/v1/saves/${saveId}/export`, null, false);
+    expect(bare.status).toBe(200);
+    const restored = reconstructLegacyPendingDecisions(bare.body as SaveSnapshot);
+    expect(restored).toContainEqual({
+      actor_id: "chr_wenwen",
+      reason: "plan_complete",
+      source_event_id: "evt_000138",
+      not_before_tick: 1326,
+    });
+  }, 180_000);
 
   it("preserves the rs_m6.1 pending trigger at the original first-divergence boundary", async () => {
     const fixture = FIXTURES.find((entry) =>
@@ -539,7 +685,7 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
         expect(replay.compared).toBe(fixture.expectedDigests);
         expect(replay.compared).toBe(replay.digestCount);
       },
-      900_000,
+      600_000,
     );
   }
 });

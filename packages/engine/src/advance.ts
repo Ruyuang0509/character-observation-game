@@ -531,8 +531,9 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   const action = draft.runtime.inFlight[actorId];
   if (character === undefined || character.current_action === null || action === undefined) return null;
   const output = action.output;
-  const hadIntent = character.short_term_intent?.set_by_event_id ===
-    character.current_action.started_event_id;
+  const hadIntent = draft.runtime.rulesetVersion === "rs_m6.1"
+    ? character.short_term_intent !== null
+    : character.short_term_intent?.set_by_event_id === character.current_action.started_event_id;
   const perceivedBy = charactersInLocation(draft, character.location_id);
   let extraCause: string[] = [];
   let entertainmentKind: EntertainmentKind | null = null;
@@ -794,7 +795,9 @@ function routineLogText(
       selected.output.affordance_id === "aff_share_table"
     ? sharedMealCompanionIds(draft, actorId, selected.output)
     : null;
-  const activity = sharedMealCompanions === null
+  const historicalMealWording = draft.runtime.rulesetVersion === "rs_m6.1" ||
+    draft.runtime.rulesetVersion === "rs_m6.2";
+  const activity = sharedMealCompanions === null || historicalMealWording
     ? profileName(draft, actorId) + "開始" + selected.activityLabel +
       "，目標是" + selected.targetLabel + "。"
     : (sharedMealCompanions.length === 0

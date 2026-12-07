@@ -3617,7 +3617,7 @@ describe("Milestone 3 HTTP API", () => {
     });
   });
 
-  it("does not invent plan_complete slots when importing an rs_core.1 idle-only speaker", async () => {
+  it("refuses an ambiguous rs_core.1 idle-only history instead of inventing pending slots", async () => {
     const { app, client } = await startServer();
     const { runId, epoch } = await createRun(client, "wld_legacy_idle_without_starter");
     const base = storedState(app, runId);
@@ -3728,25 +3728,15 @@ describe("Milestone 3 HTTP API", () => {
     expect(saved.response.status).toBe(201);
     const exported = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
     exported.body.versions.ruleset_version = "rs_core.1";
-    const imported = await client.post<{ run_id: string }>("/v1/saves/import", exported.body);
-    expect(imported.response.status).toBe(201);
-    const importedClaim = await client.post<{ run_lock_epoch: number }>(
-      "/v1/runs/" + imported.body.run_id + "/claim",
-      {},
-    );
-    expect(importedClaim.response.status).toBe(200);
-    const importedState = storedState(app, imported.body.run_id);
-    expect(importedState.runtime.rulesetVersion).toBe("rs_core.1");
-    expect(importedState.runtime.planCompleteBudget).toBeUndefined();
-    expect(importedState.runtime.planCompleteChains?.[speakerId]).toBeUndefined();
-    expect(importedState.pendingDecisions.some((pending) =>
-      pending.actor_id === speakerId && pending.reason === "plan_complete")).toBe(false);
-    const noLease = await client.post<DecisionContext>(
-      "/v1/runs/" + imported.body.run_id + "/decisions",
-      { schema_version: "cog.v1", actor_id: speakerId, kind: "character_action" },
-      importedClaim.body.run_lock_epoch,
-    );
-    expect(noLease.response.status).toBe(204);
+    const beforeRuns = runCount(app);
+    const beforeSaves = saveCount(app);
+    const imported = await client.post<ErrorResponse>("/v1/saves/import", exported.body);
+    expectError(imported, "SCHEMA_INVALID", 422);
+    expect(imported.body.error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "PLAN_EVIDENCE_MISSING",
+    }));
+    expect(runCount(app)).toBe(beforeRuns);
+    expect(saveCount(app)).toBe(beforeSaves);
   });
 
   it("replays env_power_flicker as a reset and pending perception on load and portable import", async () => {

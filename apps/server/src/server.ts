@@ -1265,10 +1265,25 @@ function sanitizeDecisionState(
     : { ...state, pendingDecisions };
 }
 
+function deferPendingForRuleset(state: EngineState): EngineState {
+  return state.runtime.rulesetVersion === "rs_core.1"
+    ? state
+    : deferBusyPendingDecisions(state);
+}
+
 function nextDramaticTrigger(state: EngineState, actorId: string): PendingDecision | undefined {
   if (!canActorDecideNow(state, actorId)) return undefined;
-  return normalizedDramaticPending(state).find((pending) =>
-    pending.actor_id === actorId && pending.not_before_tick <= state.world.sim_tick);
+  const pending = normalizedDramaticPending(state).find((candidate) =>
+    candidate.actor_id === actorId && candidate.not_before_tick <= state.world.sim_tick);
+  if (pending !== undefined || state.runtime.rulesetVersion !== "rs_core.1") return pending;
+  // The core.1 writer allowed callers to lease an idle turn even when advance
+  // had not materialized one in the private queue.
+  return {
+    actor_id: actorId,
+    reason: "idle",
+    source_event_id: null,
+    not_before_tick: state.world.sim_tick,
+  };
 }
 
 function storedDecisionHasCause(state: EngineState, decision: StoredDecision): boolean {
@@ -1315,7 +1330,7 @@ function invalidateDecisionLease(state: EngineState, decision: StoredDecision): 
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
       left.not_before_tick - right.not_before_tick ||
       left.actor_id.localeCompare(right.actor_id));
-  return deferBusyPendingDecisions({
+  return deferPendingForRuleset({
     ...removeActorDecisionRecords(state, decision.actorId),
     pendingDecisions,
   });
@@ -1769,7 +1784,30 @@ function legacyCompletionHadIntent(snapshot: SaveSnapshot, event: CommittedEvent
   const actor = snapshot.state.characters.find((entry) => entry.character_id === event.actor_id);
   const intent = actor?.short_term_intent;
   if (intent === null || intent === undefined) return undefined;
+  if (snapshot.versions.ruleset_version === "rs_m6.1") return true;
   return intent.set_by_event_id === startedEventId ? true : undefined;
+}
+
+function reconstructedCorePending(snapshot: SaveSnapshot): PendingDecision[] | undefined {
+  if (snapshot.versions.ruleset_version !== "rs_core.1") return undefined;
+  const startTick = snapshot.world_config.time.start_tick;
+  if (snapshot.events.length !== 0 || snapshot.state.last_event_seq !== 0 ||
+      snapshot.state.sim_tick < startTick ||
+      snapshot.state.characters.some((character) => character.current_action !== null)) {
+    return undefined;
+  }
+  if (snapshot.state.sim_tick === startTick) return [];
+  // With no committed event and no action, the core.1 tick loop has only one
+  // observable outcome after its first tick: one idle turn per active actor.
+  return snapshot.state.characters
+    .filter((character) => character.status === "active")
+    .map((character) => ({
+      actor_id: character.character_id,
+      reason: "idle" as const,
+      source_event_id: null,
+      not_before_tick: startTick + 1,
+    }))
+    .sort((left, right) => left.actor_id.localeCompare(right.actor_id));
 }
 
 interface LegacyPendingCandidate {
@@ -1830,6 +1868,14 @@ function legacyRestoreIssues(snapshot: SaveSnapshot): RestoreIssue[] {
       issues.push(issue);
     }
   };
+
+  if (snapshot.versions.ruleset_version === "rs_core.1" &&
+      reconstructedCorePending(snapshot) === undefined) {
+    addIssue({
+      code: "PLAN_EVIDENCE_MISSING",
+      detail: "bare core.1 history cannot reconstruct the legacy idle queue",
+    });
+  }
 
   for (const character of snapshot.state.characters) {
     const current = character.current_action;
@@ -2095,6 +2141,17 @@ function savedStateMatchesSnapshot(saved: EngineState | undefined, snapshot: Sav
     saved.eventChainHead === snapshot.event_chain_head;
 }
 
+function historicalContinuationAllowed(
+  snapshot: SaveSnapshot,
+  eventId: string,
+  planReplay: PlanCompleteChainReplay,
+): boolean {
+  // rs_m6.1 predates the later per-event continuation budget. Its writer
+  // queued every eligible completion/reply deadline directly.
+  return snapshot.versions.ruleset_version === "rs_m6.1" ||
+    planReplay.continuationAllowedEventIds.has(eventId);
+}
+
 function rebuiltReplyWaits(
   snapshot: SaveSnapshot,
   planReplay: PlanCompleteChainReplay,
@@ -2111,7 +2168,7 @@ function rebuiltReplyWaits(
     if (event.type === "action_completed" && event.actor_id !== null &&
         event.payload["action_type"] === "talk_to" &&
         event.perceived_by.some((actorId) => actorId !== event.actor_id) &&
-        planReplay.continuationAllowedEventIds.has(event.event_id)) {
+        historicalContinuationAllowed(snapshot, event.event_id, planReplay)) {
       awaiting[event.actor_id] = { untilTick: event.tick + 8, sourceEventId: event.event_id };
     }
   }
@@ -2273,7 +2330,7 @@ function rebuiltPendingFromEvents(
             (event.payload["plan_completed"] === undefined &&
               legacyCompletionHadIntent(snapshot, event) === true)) &&
           !spokeToSomeone &&
-          planReplay.continuationAllowedEventIds.has(event.event_id)) {
+          historicalContinuationAllowed(snapshot, event.event_id, planReplay)) {
         add({
           actor_id: event.actor_id,
           reason: "plan_complete",
@@ -2442,7 +2499,9 @@ function stateFromSnapshot(
     },
   };
   const pendingCandidates = privateState === undefined
-    ? [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
+    ? rules.rulesetVersion === "rs_core.1"
+      ? reconstructedCorePending(snapshot) ?? []
+      : [...rules.rebuildPending(snapshot, restored, planReplay), ...replyWaits.due]
     : [
         ...privateState.pendingDecisions,
         ...Object.values(privateState.runtime.decisions).map((decision) => decision.trigger),
@@ -2458,10 +2517,18 @@ function stateFromSnapshot(
           : [])
     : Object.values(privateState.runtime.decisions).flatMap((decision) =>
         decision.trigger.source_event_id === null ? [] : [decision.trigger.source_event_id]));
-  return deferBusyPendingDecisions({
+  const restoredWithPending = {
     ...restored,
     pendingDecisions: normalizedDramaticPending(restored, pendingCandidates, previouslyLeasedSources),
-  });
+  };
+  return rules.rulesetVersion === "rs_core.1"
+    ? restoredWithPending
+    : deferPendingForRuleset(restoredWithPending);
+}
+
+/** Deterministically projects the public history through its pinned legacy restore rules. */
+export function reconstructLegacyPendingDecisions(snapshot: SaveSnapshot): PendingDecision[] {
+  return structuredClone(stateFromSnapshot(snapshot, snapshot.run_id).pendingDecisions);
 }
 
 function closeReplayStateLeases(state: EngineState): EngineState {
@@ -2473,7 +2540,7 @@ function closeReplayStateLeases(state: EngineState): EngineState {
     const { [decisionId]: _closed, ...remaining } = next.runtime.decisions;
     next = { ...next, runtime: { ...next.runtime, decisions: remaining } };
   }
-  return deferBusyPendingDecisions(next);
+  return deferPendingForRuleset(next);
 }
 
 function remapEngineState(state: EngineState, runId: string): EngineState {
@@ -2730,17 +2797,19 @@ function replayOneTrace(
       if (!applied.ok) replayMismatch("model proposal failed replay: " + applied.error.code);
       state = applied.newState;
       const result = commitResult(before, state, applied.events, step.proposal.decision_id, step.proposal.proposal_id);
-      assertReplayedDecisionRecord(
-        trace,
-        step.proposal.decision_id,
-        "model",
-        issue,
-        result,
-        seenRecords,
-        requireRecords,
-      );
-      committedDecisionIds.push(step.proposal.decision_id);
-      committedCount += 1;
+      if (isDramaticPendingDecision(issue.trigger)) {
+        assertReplayedDecisionRecord(
+          trace,
+          step.proposal.decision_id,
+          "model",
+          issue,
+          result,
+          seenRecords,
+          requireRecords,
+        );
+        committedDecisionIds.push(step.proposal.decision_id);
+        committedCount += 1;
+      }
     } else {
       opaquePrefixBoundaryOpen = false;
       const issue = issues.get(step.decision_id);
@@ -2759,17 +2828,19 @@ function replayOneTrace(
       if (!applied.ok) replayMismatch("fallback failed replay: " + applied.error.code);
       state = applied.newState;
       const result = commitResult(before, state, applied.events, step.decision_id, null);
-      assertReplayedDecisionRecord(
-        trace,
-        step.decision_id,
-        "fallback",
-        issue,
-        result,
-        seenRecords,
-        requireRecords,
-      );
-      committedDecisionIds.push(step.decision_id);
-      committedCount += 1;
+      if (isDramaticPendingDecision(issue.trigger)) {
+        assertReplayedDecisionRecord(
+          trace,
+          step.decision_id,
+          "fallback",
+          issue,
+          result,
+          seenRecords,
+          requireRecords,
+        );
+        committedDecisionIds.push(step.decision_id);
+        committedCount += 1;
+      }
     }
 
     if (state.world.state_version !== before.world.state_version) {
@@ -3296,7 +3367,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
               details: [failure.message],
             })
           : undefined;
-        const prepared = deferBusyPendingDecisions(run.state);
+        const prepared = deferPendingForRuleset(run.state);
         const requeue = storedDecisionHasCause(prepared, decision);
         const invalidated = requeue
           ? invalidateDecisionLease(prepared, decision)
@@ -3511,7 +3582,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const now = clock.now().getTime();
       const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
       let reconciledState = sanitizeDecisionState(
-        deferBusyPendingDecisions(run.state),
+        deferPendingForRuleset(run.state),
         previouslyLeasedSources,
       );
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, reconciledState);
@@ -3679,7 +3750,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             reply.status(201);
             return existing.context;
           }
-          const prepared = deferBusyPendingDecisions(run.state);
+          const prepared = deferPendingForRuleset(run.state);
           const requeue = storedDecisionHasCause(prepared, existing);
           const revoked = requeue
             ? invalidateDecisionLease(prepared, existing)
@@ -3704,7 +3775,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       }
       const previouslyLeasedSources = loadInvalidatedSourcesOnCurrentTimeline(run);
       let decisionState = sanitizeDecisionState(
-        deferBusyPendingDecisions(run.state),
+        deferPendingForRuleset(run.state),
         previouslyLeasedSources,
       );
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
@@ -3787,7 +3858,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         decisionState = removeActorDecisionRecords(decisionState, body.actor_id);
       }
       decisionState = sanitizeDecisionState(
-        deferBusyPendingDecisions(decisionState),
+        deferPendingForRuleset(decisionState),
         previouslyLeasedSources,
       );
       const trigger = nextDramaticTrigger(decisionState, body.actor_id);
@@ -3806,6 +3877,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const decisionId = id("dec");
       const expiresAt = new Date(clock.now().getTime() + leaseSeconds * 1000);
       const decisionOrder = database.nextDecisionOrder(run.runId);
+      const issueProfile = decisionState.runtime.rulesetVersion === "rs_core.1"
+        ? "legacy" as const
+        : "dramatic" as const;
       const issued = issueDecision(decisionState, {
         actorId: body.actor_id,
         decisionId,
@@ -3813,8 +3887,8 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         leaseExpiresAt: expiresAt.toISOString(),
         trigger,
         maxModelCalls,
-        ...(decisionState.runtime.rulesetVersion === "rs_core.1"
-          ? { issueProfile: "legacy" as const }
+        ...(issueProfile === "legacy"
+          ? { issueProfile }
           : {}),
         ...(negotiatedPaidDispatch ? { semanticAttemptLimit } : {}),
       });
@@ -3847,7 +3921,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           op: "issue",
           decision_id: decisionId,
           trigger: structuredClone(trigger),
-          issue_profile: "dramatic",
+          issue_profile: issueProfile,
           ...(context.semantic_attempt_limit === undefined
             ? {}
             : { semantic_attempt_limit: context.semantic_attempt_limit }),
@@ -4015,7 +4089,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const run = continuableRun(request, request.params.runId);
       const abandon = validateBody<AbandonRequest>("AbandonRequest", request.body);
       let decision = verifyDecision(run, request.params.decisionId);
-      let decisionState = deferBusyPendingDecisions(run.state);
+      let decisionState = deferPendingForRuleset(run.state);
       const writerBoundary = beginWriterAtLegacyLeaseBoundary(run, decisionState);
       decisionState = writerBoundary.state;
       if (writerBoundary.started) {
@@ -4211,7 +4285,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         rulesetVersion: versions.ruleset_version as RulesetVersion,
         worldConfig: run.state.worldConfig,
       };
-      if (storedEvidence !== undefined) {
+      if (versions.ruleset_version === "rs_core.1" &&
+          savedStateMatchesSnapshot(savedState, snapshot)) {
+        // The core.1 resume-evidence schema deliberately omits idle leases.
+        // A same-run save has the exact private queue, so keep it instead of
+        // projecting through the later dramatic-only evidence format.
+        restored = stateFromSnapshot(snapshot, run.runId, savedState, versions);
+      } else if (storedEvidence !== undefined) {
         restored = stateFromSnapshotAndResumeEvidence(snapshot, storedEvidence, restoreOptions);
       } else if (savedStateMatchesSnapshot(savedState, snapshot)) {
         try {

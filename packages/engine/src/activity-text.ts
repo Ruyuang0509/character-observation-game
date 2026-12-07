@@ -96,6 +96,9 @@ export function actionStartedText(
   const target = targetName(state, output.target_id);
   if (output.action_type === "interact_with") {
     if (output.affordance_id === SHARED_MEAL_AFFORDANCE_ID) {
+      if (state.runtime.rulesetVersion === "rs_m6.2") {
+        return actorName + "開始在" + target + affordanceLabel(state, output) + "。";
+      }
       return sharedMealText(state, actorId, output, false);
     }
     const activity = affordanceLabel(state, output);
@@ -140,6 +143,9 @@ export function actionCompletedText(
   }
   if (output.action_type === "interact_with") {
     if (output.affordance_id === SHARED_MEAL_AFFORDANCE_ID) {
+      if (state.runtime.rulesetVersion === "rs_m6.2") {
+        return actorName + completedActivityPhrase(affordanceLabel(state, output)) + "。";
+      }
       return sharedMealText(state, actorId, output, true);
     }
     return actorName + completedActivityPhrase(affordanceLabel(state, output)) + "。";

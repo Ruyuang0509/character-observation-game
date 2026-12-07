@@ -90,7 +90,82 @@ function relationshipWords(affinity: number, trust: number): string {
   return affinityWord + "，" + trustWord;
 }
 
+function legacyCoreLegalActionsFor(state: EngineState, actorId: string): LegalAction[] {
+  const actor = characterById(state, actorId);
+  if (actor === undefined) return [];
+  const present = state.world.characters.filter((character) =>
+    character.character_id !== actorId &&
+    character.location_id === actor.location_id &&
+    character.status !== "away");
+  const actions: LegalAction[] = [];
+  if (present.length > 0) {
+    actions.push({
+      action_type: "talk_to",
+      options: [
+        ...present.map((character) => ({
+          target_id: character.character_id,
+          label: "對" + profileName(state, character.character_id) + "說話",
+          est_duration_ticks: 1,
+        })),
+        { target_id: "room", label: "對房間裡的人說話", est_duration_ticks: 1 },
+      ],
+    });
+  }
+  actions.push({
+    action_type: "move_to",
+    options: [
+      ...state.worldConfig.scene.locations.map((location) => ({
+        target_id: location.location_id,
+        label: "前往" + location.name,
+      })),
+      ...state.worldConfig.scene.objects.map((object) => ({
+        target_id: object.object_id,
+        label: "走到" + object.name,
+      })),
+    ],
+  });
+  const localObjects = state.worldConfig.scene.objects.filter((object) =>
+    object.location_id === actor.location_id);
+  if (localObjects.length > 0) {
+    actions.push({
+      action_type: "interact_with",
+      options: localObjects.map((object) => ({
+        target_id: object.object_id,
+        label: object.name,
+        affordance_ids: object.affordances.map((affordance) => affordance.affordance_id),
+        est_duration_ticks: Math.min(...object.affordances.map((affordance) => affordance.duration_ticks)),
+      })) as LegalAction["options"],
+    });
+  }
+  if (actor.inventory.length > 0) {
+    const inventory = [...actor.inventory] as LegalAction["options"][number]["item_ids"];
+    actions.push({
+      action_type: "use_item",
+      options: [
+        { target_id: "none", label: "使用持有物品", item_ids: inventory, item_modes: ["consume", "place"] },
+        ...present.map((character) => ({
+          target_id: character.character_id,
+          label: "把物品交給" + profileName(state, character.character_id),
+          item_ids: inventory,
+          item_modes: ["give" as const],
+        })),
+        ...localObjects.map((object) => ({
+          target_id: object.object_id,
+          label: "把物品放在" + object.name,
+          item_ids: inventory,
+          item_modes: ["place" as const],
+        })),
+      ] as LegalAction["options"],
+    });
+  }
+  actions.push({ action_type: "wait", options: [{ target_id: "none", label: "停下來，什麼都不做" }] });
+  return actions;
+}
+
 export function legalActionsFor(state: EngineState, actorId: string): LegalAction[] {
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    return legacyCoreLegalActionsFor(state, actorId);
+  }
   const actor = characterById(state, actorId);
   if (actor === undefined) return [];
   const present = state.world.characters.filter((character) =>

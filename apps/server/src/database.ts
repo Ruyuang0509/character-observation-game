@@ -18,6 +18,7 @@ import type {
 } from "@cog/contracts";
 import {
   EMPTY_EVENT_CHAIN_HASH,
+  isRulesetVersion,
   nextEventChainHash,
   resumeEvidenceFromState,
   type CanonicalJsonValue,
@@ -559,12 +560,15 @@ function profileVersionsFor(
   return versions;
 }
 
-function legacyVersionsFromState(state: EngineState): RunVersions {
+function legacyVersionsFromState(
+  state: EngineState,
+  recoveredRulesetVersion?: string,
+): RunVersions {
   const rawRuleset = (state.runtime as { readonly rulesetVersion?: unknown }).rulesetVersion;
-  // Rows written immediately before this slice did not persist the private
-  // marker; commit 3927395 is their authoritative rs_m6.2 writer.
+  // If neither the private state nor a matching save identifies the writer,
+  // the only remaining known unmarked shape is commit 3927395's rs_m6.2 row.
   const rulesetVersion = rawRuleset === undefined
-    ? "rs_m6.2"
+    ? recoveredRulesetVersion ?? "rs_m6.2"
     : typeof rawRuleset === "string" && rawRuleset.length > 0
       ? rawRuleset
       : null;
@@ -588,6 +592,40 @@ function legacyVersionsFromState(state: EngineState): RunVersions {
     prompt_template_version: writer?.prompt_template_version ?? null,
     log_template_version: writer?.log_template_version ?? null,
   };
+}
+
+function rulesetFromStoredSnapshots(
+  database: Database.Database,
+  runId: string,
+  seed: string,
+  state: EngineState,
+): string | undefined {
+  const rows = database.prepare(
+    "SELECT snapshot_json FROM saves WHERE run_id = ? ORDER BY created_at DESC, save_id DESC",
+  ).all(runId) as Array<{ snapshot_json: string }>;
+  const candidates: Array<{ ruleset: string; exactState: boolean }> = [];
+  for (const row of rows) {
+    let snapshot: SaveSnapshot;
+    try {
+      snapshot = JSON.parse(row.snapshot_json) as SaveSnapshot;
+    } catch {
+      continue;
+    }
+    const ruleset = snapshot.versions?.ruleset_version;
+    if (snapshot.run_id !== runId || snapshot.seed !== seed ||
+        typeof ruleset !== "string" || LEGACY_WRITER_VERSIONS[ruleset] === undefined) {
+      continue;
+    }
+    candidates.push({
+      ruleset,
+      exactState: snapshot.state?.state_hash === state.world.state_hash,
+    });
+  }
+  const exact = [...new Set(candidates.filter((candidate) => candidate.exactState)
+    .map((candidate) => candidate.ruleset))];
+  if (exact.length === 1) return exact[0];
+  const pinned = [...new Set(candidates.map((candidate) => candidate.ruleset))];
+  return pinned.length === 1 ? pinned[0] : undefined;
 }
 
 function parsedVersions(value: string | null | undefined, state: EngineState): RunVersions {
@@ -616,11 +654,19 @@ function writerEvidenceTraces(evidence: WriterEvidence): readonly ReplayTrace[] 
 
 function parseRun(row: RunRow): StoredRun {
   const parsedState = JSON.parse(row.state_json) as EngineState;
+  const versions = parsedVersions(row.versions_json, parsedState);
+  const hydratedRuleset = typeof versions.ruleset_version === "string" &&
+      isRulesetVersion(versions.ruleset_version)
+    ? versions.ruleset_version
+    : "rs_m6.2";
   // A persisted state without a private ruleset marker predates rs_m6.3.
   const state = parsedState.runtime.rulesetVersion === undefined
     ? {
         ...parsedState,
-        runtime: { ...parsedState.runtime, rulesetVersion: "rs_m6.2" as const },
+        runtime: {
+          ...parsedState.runtime,
+          rulesetVersion: hydratedRuleset,
+        },
       }
     : parsedState;
   return {
@@ -634,7 +680,7 @@ function parseRun(row: RunRow): StoredRun {
     timelineId: row.timeline_id,
     timelineGeneration: row.timeline_generation,
     schedulerMode: row.scheduler_mode ?? "paid",
-    versions: parsedVersions(row.versions_json, state),
+    versions,
     initialStarts: parsedInitialStarts(row.initial_starts_json),
     writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
     writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
@@ -1144,13 +1190,28 @@ export class GameDatabase {
       "SELECT runs.timeline_id FROM runs WHERE runs.run_id = saves.run_id" +
       "), '') WHERE timeline_id = '';",
     );
-    const unversionedRuns = this.raw.prepare(
-      "SELECT run_id, state_json FROM runs WHERE versions_json = ''",
-    ).all() as Array<{ run_id: string; state_json: string }>;
+    const legacyRuns = this.raw.prepare(
+      "SELECT run_id, seed, state_json, versions_json FROM runs",
+    ).all() as Array<{
+      run_id: string;
+      seed: string;
+      state_json: string;
+      versions_json: string;
+    }>;
     const setVersions = this.raw.prepare("UPDATE runs SET versions_json = ? WHERE run_id = ?");
-    for (const run of unversionedRuns) {
+    for (const run of legacyRuns) {
+      const state = JSON.parse(run.state_json) as EngineState;
+      const rawRuleset = (state.runtime as { readonly rulesetVersion?: unknown }).rulesetVersion;
+      const recovered = rawRuleset === undefined
+        ? rulesetFromStoredSnapshots(this.raw, run.run_id, run.seed, state)
+        : undefined;
+      const storedRuleset = run.versions_json === ""
+        ? undefined
+        : (JSON.parse(run.versions_json) as Partial<RunVersions>).ruleset_version;
+      if (run.versions_json !== "" &&
+          (recovered === undefined || storedRuleset === recovered)) continue;
       setVersions.run(
-        JSON.stringify(legacyVersionsFromState(JSON.parse(run.state_json) as EngineState)),
+        JSON.stringify(legacyVersionsFromState(state, recovered)),
         run.run_id,
       );
     }
