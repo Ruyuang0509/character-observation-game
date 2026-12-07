@@ -1,6 +1,14 @@
 {
   "source_commit": "bec591a",
   "capture": "Actual bec591a server output captured with the legacy 87c5eda writer checkout",
+  "provenance": {
+    "verified_at": "2026-12-07",
+    "server_blob": "4b75b20e53b3329ceb2bbc1102b4cfd233e92ead",
+    "database_blob": "59f934baee4e78ba411121e4632bc6522066daf6",
+    "engine_tree": "0caeb9af5ccc0c40ffc5a2713de6ea38eadf80af",
+    "contracts_tree": "72c0d92f12d1ff12f6dfe5000b461be4db2feafd",
+    "capture_vectors": "apps/server/test/server.test.ts core load regressions"
+  },
   "scenarios": {
     "open_lease_at_1081": {
       "status": 200,

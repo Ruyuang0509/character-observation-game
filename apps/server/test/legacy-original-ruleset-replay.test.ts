@@ -350,7 +350,7 @@ async function replayFixture(
     };
     app.gameDatabase.raw.prepare(
       "UPDATE runs SET seed = ?, state_json = ?, versions_json = ?, " +
-      "writer_evidence_json = NULL, writer_started = 0, local_continuation_exception = 0 " +
+      "writer_evidence_json = NULL, writer_started = 0 " +
       "WHERE run_id = ?",
     ).run(snapshot.seed, JSON.stringify(state), JSON.stringify(versions), currentRunId);
   } else {

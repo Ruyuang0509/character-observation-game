@@ -2658,7 +2658,6 @@ function writerEvidenceWithoutUntapedCoreResume(
 function resumeWriterForLegacy(run: StoredRun): WriterEvidence | undefined {
   const existing = writerEvidenceWithoutUntapedCoreResume(run.versions, run.writerEvidence);
   if (existing !== undefined) return existing;
-  if (run.localContinuationException) return undefined;
   if (run.versions.ruleset_version === "rs_core.1") return undefined;
   const prefix = snapshotFor(
     { ...run, writerEvidence: undefined },
@@ -4311,14 +4310,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
     if (request.query.format === undefined) return snapshot;
     if (request.query.format !== "portable") throw new AppError("SCHEMA_INVALID");
-    const ownerId = playerId(request);
-    if (database.getRun(snapshot.run_id, ownerId)?.localContinuationException === true) {
-      refuseLossyRestore([{
-        code: "REPLAY_EVIDENCE_MISSING",
-        detail: "local continuation used a save-tick idle lease fallback",
-      }]);
-    }
-    const evidence = database.getSaveWriterEvidence(request.params.saveId, ownerId);
+    const evidence = database.getSaveWriterEvidence(request.params.saveId, playerId(request));
     if (evidence === undefined && legacyRestoreIssues(snapshot).length > 0) {
       refuseLossyRestore([{
         code: "REPLAY_EVIDENCE_MISSING",
@@ -4359,10 +4351,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const initialStarts = database.getSaveInitialStarts(request.params.saveId, ownerId);
       const savedState = database.getSaveState(request.params.saveId, ownerId);
       const storedEvidence = database.getSaveResumeEvidence(request.params.saveId, ownerId);
-      let writerEvidence = writerEvidenceWithoutUntapedCoreResume(
-        versions,
-        database.getSaveWriterEvidence(request.params.saveId, ownerId),
-      );
+      let writerEvidence = database.getSaveWriterEvidence(request.params.saveId, ownerId);
       if (writerEvidence === undefined && snapshot.versions.contract_revision === "1.1") {
         writerEvidence = validateVersionedReplay(snapshot).evidence;
       }
