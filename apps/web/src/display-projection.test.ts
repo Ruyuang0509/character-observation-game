@@ -9,6 +9,8 @@ import {
   countCompletedAffordance,
   loadSceneArtForWorld,
   reduceLifeTraces,
+  type LifeTraceNotice,
+  type SceneArtV1,
 } from "./scene-art.js";
 
 const ART = loadSceneArtForWorld(BUILT_IN_WORLD_CONFIG);
@@ -287,6 +289,48 @@ describe("map check 12: life-trace state table", () => {
       itemId: "itm_umbrella",
       holder,
     }))).toEqual({ when, visual });
+  });
+
+  it("hides an umbrella held by another location while keeping the genkan exact match", () => {
+    expect(trace("trace_umbrella", projectionWith({
+      itemId: "itm_umbrella",
+      holder: { kind: "location", id: "loc_room_xiaoqing" },
+    }))).toEqual({ when: "location:*", visual: "hidden" });
+    expect(trace("trace_umbrella", projectionWith({
+      itemId: "itm_umbrella",
+      holder: { kind: "location", id: "loc_genkan" },
+    }))).toEqual({ when: "location:loc_genkan", visual: "wet_in_rack" });
+  });
+
+  it("skips an unmapped trace, keeps the other traces, and reports a notice", () => {
+    const baseTrace = ART.traces[0];
+    expect(baseTrace).toBeDefined();
+    if (baseTrace === undefined) throw new Error("missing bundled trace fixture");
+    const missingTrace: SceneArtV1["traces"][number] = {
+      ...baseTrace,
+      trace_id: "trace_synthetic_missing",
+      states: [{ when: "never", visual: "hidden" }],
+    };
+    const art: SceneArtV1 = {
+      ...ART,
+      traces: [missingTrace, ...ART.traces.slice(1)],
+    };
+    const notices: LifeTraceNotice[] = [];
+    let resolved: ReturnType<typeof reduceLifeTraces> = [];
+
+    expect(() => {
+      resolved = reduceLifeTraces(art, projectionWith(), [], {
+        onNotice: (notice) => notices.push(notice),
+      });
+    }).not.toThrow();
+    expect(resolved).toHaveLength(art.traces.length - 1);
+    expect(resolved.some((entry) => entry.trace_id === missingTrace.trace_id)).toBe(false);
+    expect(resolved.some((entry) => entry.trace_id === "trace_az_monitor")).toBe(true);
+    expect(notices).toEqual([{
+      trace_id: missingTrace.trace_id,
+      when: "empty",
+      message: "生活痕跡 trace_synthetic_missing 沒有對應狀態 empty，已略過。",
+    }]);
   });
 
   it.each([
