@@ -582,6 +582,27 @@ async function jsonFixture<T>(relativePath: string): Promise<T> {
   return JSON.parse(await readFile(resolve(relativePath), "utf8")) as T;
 }
 
+async function importCoreWriterCreatePoint(
+  client: Client,
+): Promise<{ readonly runId: string; readonly epoch: number }> {
+  const snapshot = await jsonFixture<SaveSnapshot>(
+    "tests/fixtures/legacy/87c5eda-snapshot-a.json",
+  );
+  expect(snapshot.versions.ruleset_version).toBe("rs_core.1");
+  const imported = await client.post<{ run_id: string }>("/v1/saves/import", snapshot);
+  expect(imported.response.status).toBe(201);
+  const claimed = await client.post<{ run_lock_epoch: number }>(
+    "/v1/runs/" + imported.body.run_id + "/claim",
+    {},
+  );
+  expect(claimed.response.status).toBe(200);
+  return { runId: imported.body.run_id, epoch: claimed.body.run_lock_epoch };
+}
+
+function coreIdleQueue(state: EngineState): PendingDecision[] {
+  return state.pendingDecisions.filter((pending) => pending.reason === "idle");
+}
+
 const TRUNCATION_REPAIR =
   "The previous output was cut off at the token limit and could not be parsed. " +
   "Return only one complete JSON object matching the response format, keeping every text field short.";
@@ -3615,6 +3636,234 @@ describe("Milestone 3 HTTP API", () => {
       reason: "addressed",
       source_event_id: second.source_event_id,
     });
+  });
+
+  it("restores the 87c5eda expired-idle queue locally and rejects its ambiguous bare file", async () => {
+    const source = await startServer();
+    const { app, client } = source;
+    const { runId, epoch } = await importCoreWriterCreatePoint(client);
+    const leased = await client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
+      epoch,
+    );
+    expect(leased.response.status).toBe(201);
+    expect(leased.body.trigger).toEqual({ reason: "idle", source_event_id: null });
+
+    const firstTick = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(firstTick.response.status).toBe(200);
+    expect(firstTick.body.sim_tick).toBe(1081);
+
+    // 87c5eda expired the lease row without requeueing it. Its next tick then
+    // issued Azhe a fresh idle slot at 1082, after the two 1081 slots.
+    const leasedState = storedState(app, runId);
+    app.gameDatabase.commitState(
+      runId,
+      {
+        ...leasedState,
+        runtime: { ...leasedState.runtime, decisions: {} },
+      },
+      leasedState.events.length,
+      leasedState.memories.length,
+    );
+    app.gameDatabase.raw.prepare(
+      "UPDATE decisions SET status = 'expired', outcome = 'expired', outcome_json = 'null' " +
+      "WHERE decision_id = ?",
+    ).run(leased.body.decision_id);
+    const secondTick = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(secondTick.response.status).toBe(200);
+    const expected = [
+      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1082 },
+    ];
+    expect(secondTick.body.pending_decisions).toEqual(expected);
+
+    // This boundary predates transaction-tape evidence; keep it local-only.
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = NULL, writer_started = 1 WHERE run_id = ?",
+    ).run(runId);
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "87c5eda expired idle lease" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const privateBytesBefore = app.gameDatabase.raw.prepare(
+      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
+      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id);
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(coreIdleQueue(storedState(app, runId))).toEqual(expected);
+    expect(app.gameDatabase.raw.prepare(
+      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
+      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id)).toEqual(privateBytesBefore);
+
+    const bare = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(bare.response.status).toBe(200);
+    const cold = await startServer();
+    const beforeRuns = runCount(cold.app);
+    const beforeSaves = saveCount(cold.app);
+    const imported = await cold.client.post<ErrorResponse>("/v1/saves/import", bare.body);
+    expectError(imported, "SCHEMA_INVALID", 422);
+    expect(imported.body.error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "PLAN_EVIDENCE_MISSING",
+      actor_id: "chr_azhe",
+    }));
+    expect(runCount(cold.app)).toBe(beforeRuns);
+    expect(saveCount(cold.app)).toBe(beforeSaves);
+  });
+
+  it("re-enqueues an open 87c5eda idle lease before same-run continuation", async () => {
+    const source = await startServer();
+    const { app, client } = source;
+    const { runId, epoch } = await importCoreWriterCreatePoint(client);
+    const leased = await client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
+      epoch,
+    );
+    expect(leased.response.status).toBe(201);
+    const advanced = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    expect(advanced.body.sim_tick).toBe(1081);
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "87c5eda open idle lease" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const portable = await client.json<ImportBody>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+
+    const loaded = await client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    const continued = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(continued.response.status).toBe(200);
+
+    const cold = await startServer();
+    const imported = await cold.client.post<{ run_id: string }>("/v1/saves/import", portable.body);
+    expect(imported.response.status).toBe(201);
+    const coldQueue = coreIdleQueue(storedState(cold.app, imported.body.run_id));
+    const expected = [
+      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1080 },
+      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+    ];
+    expect(continued.body.pending_decisions).toEqual(expected);
+    expect(continued.body.pending_decisions).toEqual(coldQueue);
+    expect(continued.body.pending_decisions.map((pending) => pending.actor_id)).toEqual([
+      "chr_azhe",
+      "chr_wenwen",
+      "chr_xiaoqing",
+    ]);
+    expect(new Set(continued.body.pending_decisions.map((pending) => pending.actor_id)).size).toBe(3);
+  });
+
+  it("uses a deterministic save-tick fallback for a local core idle lease missing its due tick", async () => {
+    const source = await startServer();
+    const { app, client } = source;
+    const { runId, epoch } = await importCoreWriterCreatePoint(client);
+    const leased = await client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
+      epoch,
+    );
+    expect(leased.response.status).toBe(201);
+    const advanced = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 2 },
+      epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    expect(advanced.body.sim_tick).toBe(1082);
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = NULL, writer_started = 1 WHERE run_id = ?",
+    ).run(runId);
+    const saved = await client.post<{ save_id: string }>(
+      "/v1/runs/" + runId + "/saves",
+      { label: "local missing idle due tick" },
+      epoch,
+    );
+    expect(saved.response.status).toBe(201);
+
+    const privateRow = app.gameDatabase.raw.prepare(
+      "SELECT engine_state_json FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id) as { engine_state_json: string };
+    const privateState = JSON.parse(privateRow.engine_state_json) as EngineState;
+    const privateLease = privateState.runtime.decisions[leased.body.decision_id];
+    if (privateLease === undefined) throw new Error("Expected the saved private idle lease.");
+    delete (privateLease.trigger as unknown as Record<string, unknown>)["not_before_tick"];
+    app.gameDatabase.raw.prepare(
+      "UPDATE saves SET engine_state_json = ?, writer_evidence_json = NULL WHERE save_id = ?",
+    ).run(JSON.stringify(privateState), saved.body.save_id);
+    const saveBytesBefore = app.gameDatabase.raw.prepare(
+      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
+      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id);
+    const expected = [
+      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1082 },
+    ];
+    const observed: PendingDecision[][] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const loaded = await client.post(
+        "/v1/saves/" + saved.body.save_id + "/load",
+        {},
+        epoch,
+      );
+      expect(loaded.response.status).toBe(200);
+      const restored = storedState(app, runId);
+      observed.push(coreIdleQueue(restored));
+      expect((restored.runtime as EngineState["runtime"] & {
+        localContinuationException?: string;
+      }).localContinuationException).toBe("rs_core.1_idle_due_at_save_point");
+    }
+    expect(observed).toEqual([expected, expected, expected]);
+    expect(app.gameDatabase.raw.prepare(
+      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
+      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id)).toEqual(saveBytesBefore);
+
+    const bare = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
+    expect(bare.response.status).toBe(200);
+    const portable = await client.json<ErrorResponse>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expectError(portable, "SCHEMA_INVALID", 422);
+    expect(portable.body.error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "REPLAY_EVIDENCE_MISSING",
+    }));
   });
 
   it("refuses an ambiguous rs_core.1 idle-only history instead of inventing pending slots", async () => {

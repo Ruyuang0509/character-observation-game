@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { PendingDecision, SaveSnapshot } from "@cog/contracts";
+import type { ErrorResponse, PendingDecision, SaveSnapshot } from "@cog/contracts";
 import type { EngineState } from "@cog/engine";
 
 import {
@@ -547,7 +547,7 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
     expect(coreIdleQueue(after)).toEqual(coreIdleQueue(before));
   }, 120_000);
 
-  it("preserves all three core.1 idle turns through same-run load and bare import", async () => {
+  it("preserves all three core.1 idle turns locally and rejects the ambiguous bare import", async () => {
     const fixture = FIXTURES.find((entry) =>
       entry.writer === "87c5eda" && entry.seed === PRIMARY_SEED);
     if (fixture === undefined) throw new Error("Primary core.1 fixture is absent.");
@@ -575,10 +575,20 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
 
     const bare = await replay.client.send("GET", `/v1/saves/${saveId}/export`, null, false);
     expect(bare.status).toBe(200);
+    const beforeRuns = (replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs")
+      .get() as { count: number }).count;
+    const beforeSaves = (replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM saves")
+      .get() as { count: number }).count;
     const imported = await replay.client.send("POST", "/v1/saves/import", bare.body, false);
-    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
-    const importedRunId = (imported.body as { run_id: string }).run_id;
-    expect(coreIdleQueue(persistedState(replay.app, importedRunId))).toEqual(expected);
+    expect(imported.status, JSON.stringify(imported.body)).toBe(422);
+    expect((imported.body as ErrorResponse).error.restore_issues).toContainEqual(expect.objectContaining({
+      code: "PLAN_EVIDENCE_MISSING",
+      actor_id: "chr_azhe",
+    }));
+    expect((replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs")
+      .get() as { count: number }).count).toBe(beforeRuns);
+    expect((replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM saves")
+      .get() as { count: number }).count).toBe(beforeSaves);
   }, 120_000);
 
   it("cold-restores the rs_m6.1 continuation queued at exchange 230", async () => {

@@ -1805,6 +1805,7 @@ function reconstructedCorePending(snapshot: SaveSnapshot): PendingDecision[] | u
     return undefined;
   }
   if (snapshot.state.sim_tick === startTick) return [];
+  if (snapshot.state.sim_tick !== startTick + 1) return undefined;
   // With no committed event and no action, the core.1 tick loop has only one
   // observable outcome after its first tick: one idle turn per active actor.
   return snapshot.state.characters
@@ -1816,6 +1817,20 @@ function reconstructedCorePending(snapshot: SaveSnapshot): PendingDecision[] | u
       not_before_tick: startTick + 1,
     }))
     .sort((left, right) => left.actor_id.localeCompare(right.actor_id));
+}
+
+function ambiguousCoreIdleLeaseActors(snapshot: SaveSnapshot): string[] {
+  const startTick = snapshot.world_config.time.start_tick;
+  if (snapshot.versions.ruleset_version !== "rs_core.1" ||
+      snapshot.events.length !== 0 || snapshot.state.last_event_seq !== 0 ||
+      snapshot.state.sim_tick <= startTick + 1 ||
+      snapshot.state.characters.some((character) => character.current_action !== null)) {
+    return [];
+  }
+  return snapshot.state.characters
+    .filter((character) => character.status === "active")
+    .map((character) => character.character_id)
+    .sort((left, right) => left.localeCompare(right));
 }
 
 interface LegacyPendingCandidate {
@@ -1879,10 +1894,21 @@ function legacyRestoreIssues(snapshot: SaveSnapshot): RestoreIssue[] {
 
   if (snapshot.versions.ruleset_version === "rs_core.1" &&
       reconstructedCorePending(snapshot) === undefined) {
-    addIssue({
-      code: "PLAN_EVIDENCE_MISSING",
-      detail: "bare core.1 history cannot reconstruct the legacy idle queue",
-    });
+    const ambiguousActors = ambiguousCoreIdleLeaseActors(snapshot);
+    if (ambiguousActors.length === 0) {
+      addIssue({
+        code: "PLAN_EVIDENCE_MISSING",
+        detail: "bare core.1 history cannot reconstruct the legacy idle queue",
+      });
+    } else {
+      for (const actorId of ambiguousActors) {
+        addIssue({
+          code: "PLAN_EVIDENCE_MISSING",
+          actor_id: actorId,
+          detail: "bare core.1 history is missing this actor's idle lease evidence",
+        });
+      }
+    }
   }
 
   for (const character of snapshot.state.characters) {
@@ -2420,6 +2446,115 @@ function portableRestoreRules(version: string): PortableRestoreRules {
   };
 }
 
+const CORE_IDLE_LOCAL_CONTINUATION_EXCEPTION = "rs_core.1_idle_due_at_save_point" as const;
+
+function restoredCorePrivateLease(
+  snapshot: SaveSnapshot,
+  value: DecisionRecord,
+): { readonly trigger: PendingDecision; readonly usedSaveTick: boolean } {
+  const rawDecision = value as unknown;
+  const actorId = isRecord(rawDecision) && typeof rawDecision["actorId"] === "string"
+    ? rawDecision["actorId"]
+    : undefined;
+  const actorExists = actorId !== undefined && snapshot.state.characters.some((character) =>
+    character.character_id === actorId);
+  const rawTrigger = isRecord(rawDecision) ? rawDecision["trigger"] : undefined;
+  if (actorExists && isRecord(rawTrigger)) {
+    const triggerActor = rawTrigger["actor_id"];
+    const reason = rawTrigger["reason"];
+    const sourceEventId = rawTrigger["source_event_id"];
+    const notBeforeTick = rawTrigger["not_before_tick"];
+    const reasonIsKnown = typeof reason === "string" && Object.hasOwn(PENDING_PRIORITY, reason);
+    const sourceIsVerified = sourceEventId === null || (
+      typeof sourceEventId === "string" && snapshot.events.some((event) =>
+        event.event_id === sourceEventId && event.run_id === snapshot.run_id)
+    );
+    if (triggerActor === actorId && reasonIsKnown && sourceIsVerified) {
+      if (Number.isInteger(notBeforeTick) && (notBeforeTick as number) >= 0) {
+        return {
+          trigger: {
+            actor_id: actorId,
+            reason: reason as PendingDecision["reason"],
+            source_event_id: sourceEventId as string | null,
+            not_before_tick: notBeforeTick as number,
+          },
+          usedSaveTick: false,
+        };
+      }
+      if (reason === "idle" && sourceEventId === null) {
+        return {
+          trigger: {
+            actor_id: actorId,
+            reason: "idle",
+            source_event_id: null,
+            not_before_tick: snapshot.state.sim_tick,
+          },
+          usedSaveTick: true,
+        };
+      }
+    }
+  }
+  if (actorExists && rawTrigger === undefined && snapshot.events.length === 0) {
+    return {
+      trigger: {
+        actor_id: actorId,
+        reason: "idle",
+        source_event_id: null,
+        not_before_tick: snapshot.state.sim_tick,
+      },
+      usedSaveTick: true,
+    };
+  }
+  refuseLossyRestore([{
+    code: "PLAN_EVIDENCE_MISSING",
+    ...(actorId === undefined ? {} : { actor_id: actorId }),
+    detail: "private core.1 lease does not match its writer, save point, or source",
+  }]);
+  throw new AppError("INTERNAL");
+}
+
+function restoredCorePrivatePending(
+  snapshot: SaveSnapshot,
+  restored: EngineState,
+  privateState: EngineState,
+): EngineState {
+  if (privateState.runtime.rulesetVersion !== undefined &&
+      privateState.runtime.rulesetVersion !== "rs_core.1") {
+    refuseLossyRestore([{
+      code: "VERSION_EVIDENCE_MISSING",
+      detail: "private save state does not match the core.1 writer",
+    }]);
+  }
+  let next: EngineState = {
+    ...restored,
+    pendingDecisions: normalizedDramaticPending(restored, privateState.pendingDecisions),
+  };
+  let localException = privateState.runtime.localContinuationException ===
+    CORE_IDLE_LOCAL_CONTINUATION_EXCEPTION;
+  const leases = Object.values(privateState.runtime.decisions)
+    .map((decision) => restoredCorePrivateLease(snapshot, decision))
+    .sort((left, right) =>
+      left.trigger.not_before_tick - right.trigger.not_before_tick ||
+      left.trigger.actor_id.localeCompare(right.trigger.actor_id) ||
+      left.trigger.reason.localeCompare(right.trigger.reason));
+  for (const lease of leases) {
+    // Ruling 3 local-continuation exception: an otherwise verified legacy idle
+    // lease with no due tick is fixed at the save tick. The marker is durable
+    // private state and must never be promoted to portable replay evidence.
+    localException ||= lease.usedSaveTick;
+    next = enqueuePendingDecision(next, lease.trigger);
+  }
+  return localException
+    ? {
+        ...next,
+        runtime: {
+          ...next.runtime,
+          localContinuationException: CORE_IDLE_LOCAL_CONTINUATION_EXCEPTION,
+        },
+      }
+    : next;
+}
+
 function stateFromSnapshot(
   snapshot: SaveSnapshot,
   runId: string,
@@ -2506,6 +2641,9 @@ function stateFromSnapshot(
       awaitingReply: replyWaits.awaitingReply,
     },
   };
+  if (privateState !== undefined && rules.rulesetVersion === "rs_core.1") {
+    return restoredCorePrivatePending(snapshot, restored, privateState);
+  }
   const pendingCandidates = privateState === undefined
     ? rules.rulesetVersion === "rs_core.1"
       ? reconstructedCorePending(snapshot) ?? []
@@ -2597,6 +2735,7 @@ function attachVersionedEvidence(
 
 function resumeWriterForLegacy(run: StoredRun): WriterEvidence | undefined {
   if (run.writerEvidence !== undefined) return run.writerEvidence;
+  if (run.localContinuationException) return undefined;
   const prefix = snapshotFor(
     { ...run, writerEvidence: undefined },
     "sav_resumeprefix",
@@ -4244,7 +4383,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
     if (request.query.format === undefined) return snapshot;
     if (request.query.format !== "portable") throw new AppError("SCHEMA_INVALID");
-    const evidence = database.getSaveWriterEvidence(request.params.saveId, playerId(request));
+    const ownerId = playerId(request);
+    if (database.getRun(snapshot.run_id, ownerId)?.localContinuationException === true) {
+      refuseLossyRestore([{
+        code: "REPLAY_EVIDENCE_MISSING",
+        detail: "local continuation used a save-tick idle lease fallback",
+      }]);
+    }
+    const evidence = database.getSaveWriterEvidence(request.params.saveId, ownerId);
     if (evidence === undefined && legacyRestoreIssues(snapshot).length > 0) {
       refuseLossyRestore([{
         code: "REPLAY_EVIDENCE_MISSING",
@@ -4323,7 +4469,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         refuseLossyRestore(legacyRestoreIssues(snapshot));
         restored = stateFromSnapshot(snapshot, run.runId, undefined, versions);
       }
-      if (writerEvidence !== undefined) {
+      const localContinuationException = run.localContinuationException ||
+        restored.runtime.localContinuationException === CORE_IDLE_LOCAL_CONTINUATION_EXCEPTION;
+      if (localContinuationException) {
+        writerEvidence = undefined;
+      } else if (writerEvidence !== undefined) {
         writerEvidence = closeWriterLeases(writerEvidence, restored);
         restored = closeReplayStateLeases(restored);
         writerEvidence = writerEvidenceWithHighWater(
@@ -4339,6 +4489,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         initialStarts,
         writerEvidence,
         run.decisionOrderHighWater,
+        localContinuationException,
       );
       return {
         schema_version: "cog.v1",

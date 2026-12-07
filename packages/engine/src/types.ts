@@ -135,6 +135,11 @@ export interface EngineRuntime {
   /** Debug-only cumulative outcomes; populated only with COG_DEBUG_CHAIN=1. */
   readonly chainEndReasonCounts?: ChainEndReasonCounts;
   /**
+   * Local-only continuation marker for a legacy idle lease whose original due
+   * tick was unavailable. It is private state and never portable evidence.
+   */
+  readonly localContinuationException?: "rs_core.1_idle_due_at_save_point";
+  /**
    * Speakers waiting for an answer after a talk_to. Absent in older saves.
    * While waiting they start no routine and get no plan_complete decision,
    * so they do not race the person they just spoke to (spec 5.2).

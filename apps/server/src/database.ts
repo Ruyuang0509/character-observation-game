@@ -40,6 +40,7 @@ interface RunRow {
   initial_starts_json: string | null;
   writer_evidence_json: string | null;
   writer_started: number;
+  local_continuation_exception: number;
   decision_order_high_water: number;
   paid_dispatch_state: PaidDispatchState | null;
   paid_dispatch_cutover_usage_json: string | null;
@@ -217,6 +218,7 @@ export interface StoredRun {
   readonly initialStarts: readonly ResolvedStart[] | undefined;
   readonly writerEvidence: WriterEvidence | undefined;
   readonly writerStarted: boolean;
+  readonly localContinuationException: boolean;
   readonly decisionOrderHighWater: number;
   readonly paidDispatchState: PaidDispatchState;
   readonly paidDispatchCutoverUsage: UsageReport | undefined;
@@ -688,6 +690,7 @@ function parseRun(row: RunRow): StoredRun {
     initialStarts: parsedInitialStarts(row.initial_starts_json),
     writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
     writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
+    localContinuationException: row.local_continuation_exception === 1,
     decisionOrderHighWater: row.decision_order_high_water,
     paidDispatchState: row.paid_dispatch_state ?? "legacy",
     paidDispatchCutoverUsage: row.paid_dispatch_cutover_usage_json === null
@@ -834,6 +837,7 @@ export class GameDatabase {
         initial_starts_json TEXT,
         writer_evidence_json TEXT,
         writer_started INTEGER NOT NULL DEFAULT 0,
+        local_continuation_exception INTEGER NOT NULL DEFAULT 0,
         decision_order_high_water INTEGER NOT NULL DEFAULT 0,
         paid_dispatch_state TEXT NOT NULL DEFAULT 'legacy',
         paid_dispatch_cutover_usage_json TEXT,
@@ -1050,6 +1054,7 @@ export class GameDatabase {
     this.ensureColumn("runs", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "local_continuation_exception", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "paid_dispatch_state", "TEXT NOT NULL DEFAULT 'legacy'");
     this.ensureColumn("runs", "paid_dispatch_cutover_usage_json", "TEXT");
@@ -3216,6 +3221,7 @@ export class GameDatabase {
     initialStarts?: readonly ResolvedStart[],
     writerEvidence?: WriterEvidence,
     decisionOrderHighWater = 0,
+    localContinuationException = false,
   ): void {
     const eventRows = eventsWithChainHashes(state.events);
     const transaction = this.raw.transaction(() => {
@@ -3239,6 +3245,7 @@ export class GameDatabase {
         SET seed = ?, state_json = ?, timeline_id = ?, timeline_generation = ?,
             versions_json = ?, initial_starts_json = ?, writer_evidence_json = ?,
             writer_started = MAX(writer_started, ?),
+            local_continuation_exception = MAX(local_continuation_exception, ?),
             decision_order_high_water = MAX(decision_order_high_water, ?)
         WHERE run_id = ?
       `).run(
@@ -3250,6 +3257,7 @@ export class GameDatabase {
         initialStarts === undefined ? null : JSON.stringify(initialStarts),
         writerEvidence === undefined ? null : JSON.stringify(writerEvidence),
         writerEvidence === undefined ? 0 : 1,
+        Number(localContinuationException),
         decisionOrderHighWater,
         runId,
       );
