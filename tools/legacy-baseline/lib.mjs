@@ -62,12 +62,12 @@ async function freePort() {
   return port;
 }
 
-export async function startServer(checkoutRoot, databasePath, logPath) {
-  const port = await freePort();
+export async function startServer(checkoutRoot, databasePath, logPath, requestedPort) {
+  const port = requestedPort ?? await freePort();
   const spawnCwd = process.cwd();
   const loader = "./" + path.relative(
     spawnCwd,
-    path.join(checkoutRoot, "apps", "server", "scripts", "typescript-loader.mjs"),
+    path.join(spawnCwd, "tools", "legacy-baseline", "typescript-loader.mjs"),
   ).replaceAll("\\", "/");
   const entry = "./" + path.relative(
     spawnCwd,
@@ -88,6 +88,7 @@ export async function startServer(checkoutRoot, databasePath, logPath) {
         PORT: String(port),
         COG_DATABASE_PATH: databasePath,
         COG_DEBUG_ERRORS: "0",
+        COG_LEGACY_CHECKOUT_ROOT: checkoutRoot,
         NODE_NO_WARNINGS: "1",
       }),
       windowsHide: true,

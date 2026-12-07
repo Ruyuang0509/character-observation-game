@@ -125,6 +125,7 @@ export function characterById(state: EngineState, characterId: string): Characte
  */
 export function canActorDecideNow(state: EngineState, actorId: string): boolean {
   const actor = characterById(state, actorId);
+  if (state.runtime.rulesetVersion === "rs_core.1") return actor?.status === "active";
   return actor?.status === "active" && actor.current_action?.interruptible !== false;
 }
 
@@ -137,6 +138,7 @@ function deferredTickFor(state: EngineState, pending: PendingDecision): number {
 
 /** Keeps queued work, but makes its due tick agree with an uninterruptible action. */
 export function deferBusyPendingDecisions(state: EngineState): EngineState {
+  if (state.runtime.rulesetVersion === "rs_core.1") return state;
   let changed = false;
   const pendingDecisions = state.pendingDecisions.map((pending) => {
     const notBeforeTick = deferredTickFor(state, pending);

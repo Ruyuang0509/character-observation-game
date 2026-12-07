@@ -3,14 +3,14 @@ import { register } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { HttpRecorder, jsonText, positionKey, sha256, startServer, writeJson } from "./lib.mjs";
+import { HttpRecorder, jsonText, positionKey, sha256, startServer } from "./lib.mjs";
 import { mockOutput } from "./mock-providers.mjs";
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(TOOL_DIR, "..", "..");
 const FIXTURE_DIR = path.join(ROOT, "tests", "fixtures", "legacy");
 const TEMP_PARENT = path.join(ROOT, ".codex-run");
-const MANIFEST_PATH = path.join(FIXTURE_DIR, "manifest.json");
+const BASE_MANIFEST_NAME = "manifest.json";
 const MAX_SEARCH_TICKS = 2_000;
 const TAPE_TARGET_BYTES = 850 * 1024;
 const SEEDS = ["5f2c9a7e13b40d68", "a17c0de5b1a5e001"];
@@ -30,6 +30,12 @@ const WRITERS = [
     ruleset: "rs_m6.1",
     root: path.join(ROOT, ".codex-run", "legacy", "42d04b5"),
     mockSource: ".codex-run/legacy/42d04b5/apps/web/src/mock-provider.ts",
+  },
+  {
+    commit: "3927395",
+    ruleset: "rs_m6.2",
+    root: path.join(ROOT, ".codex-run", "legacy", "3927395"),
+    mockSource: ".codex-run/legacy/3927395/apps/web/src/mock-provider.ts",
   },
 ];
 
@@ -616,7 +622,7 @@ function fileRecord(fileName, writer, seed, role, text, description) {
   };
 }
 
-async function writeEvidence(runs, snapshotsByWriter, divergences) {
+async function writeEvidence(writers, runs, snapshotsByWriter, divergences) {
   const files = [];
   for (const run of runs) {
     const chunks = tapeChunks(run);
@@ -653,7 +659,7 @@ async function writeEvidence(runs, snapshotsByWriter, divergences) {
       };
       const text = jsonText(body);
       const fileName = tapeNames[index];
-      await writeFile(path.join(FIXTURE_DIR, fileName), text, "utf8");
+      await writeFile(path.join(FIXTURE_DIR, fileName), text, { encoding: "utf8", flag: "wx" });
       files.push(fileRecord(
         fileName,
         run.writer,
@@ -674,7 +680,7 @@ async function writeEvidence(runs, snapshotsByWriter, divergences) {
       entries: run.digests,
     };
     const digestText = jsonText(digestBody);
-    await writeFile(path.join(FIXTURE_DIR, digestName), digestText, "utf8");
+    await writeFile(path.join(FIXTURE_DIR, digestName), digestText, { encoding: "utf8", flag: "wx" });
     files.push(fileRecord(
       digestName,
       run.writer,
@@ -685,14 +691,14 @@ async function writeEvidence(runs, snapshotsByWriter, divergences) {
     ));
   }
 
-  for (const writer of WRITERS) {
+  for (const writer of writers) {
     const snapshots = snapshotsByWriter.get(writer.commit);
     for (const role of ["snapshot-a", "snapshot-b", "snapshot-c", "snapshot-d"]) {
       const captured = snapshots.get(role);
       if (captured === undefined) continue;
       const fileName = `${writer.commit}-${role}.json`;
       const text = jsonText(captured.snapshot);
-      await writeFile(path.join(FIXTURE_DIR, fileName), text, "utf8");
+      await writeFile(path.join(FIXTURE_DIR, fileName), text, { encoding: "utf8", flag: "wx" });
       files.push(fileRecord(
         fileName,
         writer,
@@ -705,11 +711,11 @@ async function writeEvidence(runs, snapshotsByWriter, divergences) {
   }
 
   for (const divergence of divergences) {
-    const writer = WRITERS.find((entry) => entry.commit === divergence.writer_commit);
+    const writer = writers.find((entry) => entry.commit === divergence.writer_commit);
     if (writer === undefined) throw new Error(`Unknown divergence writer ${divergence.writer_commit}.`);
     const fileName = `${writer.commit}-${divergence.seed}-divergence.json`;
     const text = jsonText(divergence);
-    await writeFile(path.join(FIXTURE_DIR, fileName), text, "utf8");
+    await writeFile(path.join(FIXTURE_DIR, fileName), text, { encoding: "utf8", flag: "wx" });
     const description = divergence.possible
       ? divergence.first_divergence === null
         ? "Current rs_m6.3 replay matched every recorded digest."
@@ -725,16 +731,16 @@ function formatBytes(bytes) {
   return `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
-function readmeText(files, snapshotsByWriter, divergences) {
+function readmeText(writers, files, snapshotsByWriter, divergences) {
   const lines = [
     "# Legacy baseline fixtures",
     "",
-    "這批檔案是 QA 在修改任何 save reader 之前，直接啟動兩個唯讀 legacy checkout，僅透過 localhost HTTP API 錄下的證據。交易帶、逐次提交 digest 與裸存檔均由 `tools/legacy-baseline/collect.mjs` 一次寫出；請勿手改 fixture 內容。",
+    `這批檔案是 QA 直接啟動 ${writers.length} 個唯讀 legacy checkout，僅透過 localhost HTTP API 錄下的證據。交易帶、逐次提交 digest 與裸存檔均由 \`tools/legacy-baseline/collect.mjs\` 寫出；請勿手改 fixture 內容。`,
     "",
     "## 寫者與產生方式",
     "",
-    "- `87c5eda` 的 `apps/server/src/server.ts` 實際匯出 `rs_core.1`。",
-    "- `42d04b5` 的 `apps/server/src/server.ts` 實際匯出 `rs_m6.1`。",
+    ...writers.map((writer) =>
+      `- \`${writer.commit}\` 的 \`apps/server/src/server.ts\` 實際匯出 \`${writer.ruleset}\`。`),
     "- 每個寫者使用 seed `5f2c9a7e13b40d68` 與 `a17c0de5b1a5e001`，各搜尋 2,000 ticks。",
     "- model proposal 使用同一 checkout 的 `apps/web/src/mock-provider.ts` normal-mode 邏輯；已逐版原樣移植到 `tools/legacy-baseline/mock-providers.mjs`，只移除 TypeScript 型別與未使用的錯誤模式。未讀取 API key，亦未連外。",
     "- 每局依序實際呼叫 create、claim、advance、decisions、proposal、abandon/fallback、save、export；每個 HTTP exchange 都依發生順序寫入 tape。digest 在每個 create/advance/proposal/fallback 回應當下獨立抄錄，包含無事件的 advance。",
@@ -760,7 +766,7 @@ function readmeText(files, snapshotsByWriter, divergences) {
     "snapshot-c": "c：繞開佔位者的已承諾路徑",
     "snapshot-d": "d：holder 與 owner 不同",
   };
-  for (const writer of WRITERS) {
+  for (const writer of writers) {
     const snapshots = snapshotsByWriter.get(writer.commit);
     for (const role of Object.keys(labels)) {
       const captured = snapshots.get(role);
@@ -811,10 +817,27 @@ async function loadBuiltIns(writer) {
 async function collect() {
   await access(FIXTURE_DIR);
   const existing = await readdir(FIXTURE_DIR);
-  if (existing.length > 0) {
-    throw new Error(`Refusing to overwrite read-only evidence in ${FIXTURE_DIR}. Move the existing fixture set before regenerating.`);
+  const manifestNames = existing
+    .filter((name) => /^manifest(?:-[a-z0-9_.-]+)?\.json$/u.test(name))
+    .sort();
+  if (existing.length > 0 && manifestNames.length === 0) {
+    throw new Error(`Refusing to add evidence beside an unmanifested fixture set in ${FIXTURE_DIR}.`);
   }
-  for (const writer of WRITERS) {
+  const recordedWriters = new Set();
+  for (const manifestName of manifestNames) {
+    const manifest = JSON.parse(await readFile(path.join(FIXTURE_DIR, manifestName), "utf8"));
+    if (manifest.schema_version !== "legacy-baseline-manifest.v1" ||
+        !Array.isArray(manifest.writers) || !Array.isArray(manifest.files)) {
+      throw new Error(`Unsupported or malformed legacy fixture manifest: ${manifestName}.`);
+    }
+    for (const writer of manifest.writers) recordedWriters.add(writer.commit);
+  }
+  const writersToCollect = WRITERS.filter((writer) => !recordedWriters.has(writer.commit));
+  if (writersToCollect.length === 0) {
+    console.log("all configured legacy writers are already recorded; no files changed");
+    return;
+  }
+  for (const writer of writersToCollect) {
     const actual = await confirmedRuleset(writer);
     console.log(`${writer.commit}: confirmed ${actual}`);
   }
@@ -825,9 +848,9 @@ async function collect() {
 
   const tempDir = await mkdtemp(path.join(TEMP_PARENT, "legacy-baseline-"));
   console.log(`temporary data: ${tempDir}`);
-  const snapshotsByWriter = new Map(WRITERS.map((writer) => [writer.commit, new Map()]));
+  const snapshotsByWriter = new Map(writersToCollect.map((writer) => [writer.commit, new Map()]));
   const runs = [];
-  for (const writer of WRITERS) {
+  for (const writer of writersToCollect) {
     const builtIns = await loadBuiltIns(writer);
     for (const seed of SEEDS) {
       console.log(`collecting ${writer.commit} seed ${seed}...`);
@@ -838,7 +861,7 @@ async function collect() {
   }
 
   const divergences = [];
-  for (const writer of WRITERS) {
+  for (const writer of writersToCollect) {
     const run = runs.find((entry) => entry.writer.commit === writer.commit && entry.seed === SEEDS[0]);
     console.log(`replaying ${writer.commit} under rs_m6.3...`);
     const divergence = await replayAgainstCurrent(writer, run, tempDir);
@@ -852,10 +875,10 @@ async function collect() {
     }
   }
 
-  const files = await writeEvidence(runs, snapshotsByWriter, divergences);
+  const files = await writeEvidence(writersToCollect, runs, snapshotsByWriter, divergences);
   const manifest = {
     schema_version: "legacy-baseline-manifest.v1",
-    writers: WRITERS.map((writer) => ({
+    writers: writersToCollect.map((writer) => ({
       commit: writer.commit,
       ruleset: writer.ruleset,
       server_source: `.codex-run/legacy/${writer.commit}/apps/server/src/server.ts`,
@@ -865,13 +888,22 @@ async function collect() {
     search_limit_ticks_per_seed: MAX_SEARCH_TICKS,
     files,
   };
-  await writeJson(MANIFEST_PATH, manifest, true);
+  const manifestName = manifestNames.length === 0
+    ? BASE_MANIFEST_NAME
+    : `manifest-${writersToCollect.map((writer) => writer.ruleset).join("-")}.json`;
   await writeFile(
-    path.join(FIXTURE_DIR, "README.md"),
-    readmeText(files, snapshotsByWriter, divergences),
-    "utf8",
+    path.join(FIXTURE_DIR, manifestName),
+    jsonText(manifest, true),
+    { encoding: "utf8", flag: "wx" },
   );
-  console.log(`wrote ${files.length} evidence files plus manifest and README`);
+  if (manifestNames.length === 0) {
+    await writeFile(
+      path.join(FIXTURE_DIR, "README.md"),
+      readmeText(writersToCollect, files, snapshotsByWriter, divergences),
+      { encoding: "utf8", flag: "wx" },
+    );
+  }
+  console.log(`wrote ${files.length} evidence files plus ${manifestName}`);
 }
 
 register(

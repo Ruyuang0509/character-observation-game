@@ -1217,11 +1217,24 @@ function normalizedDramaticPending(
 ): PendingDecision[] {
   const seen = new Set<string>();
   const pending: PendingDecision[] = [];
+  // rs_core.1 predates dramatic-only scheduling. Its writer leased idle work
+  // without a source event, so preserve that queue exactly at this boundary.
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    for (const candidate of candidates) {
+      const key = candidate.actor_id + "\u0000" + candidate.reason;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pending.push(candidate);
+    }
+    return pending;
+  }
   const legal = candidates
     .filter((candidate) =>
       isDramaticPendingDecision(candidate) &&
       hasCommittedSource(state, candidate) &&
-      planCompletePendingAllowed(state, candidate))
+      (state.runtime.rulesetVersion === "rs_core.1" ||
+        state.runtime.rulesetVersion === "rs_m6.1" ||
+        planCompletePendingAllowed(state, candidate)))
     .sort((left, right) =>
       PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
       left.not_before_tick - right.not_before_tick ||
@@ -1259,6 +1272,7 @@ function nextDramaticTrigger(state: EngineState, actorId: string): PendingDecisi
 }
 
 function storedDecisionHasCause(state: EngineState, decision: StoredDecision): boolean {
+  if (state.runtime.rulesetVersion === "rs_core.1") return true;
   const trigger: PendingDecision = {
     actor_id: decision.actorId,
     reason: decision.context.trigger.reason,
@@ -1267,7 +1281,14 @@ function storedDecisionHasCause(state: EngineState, decision: StoredDecision): b
   };
   return isDramaticPendingDecision(trigger) &&
     hasCommittedSource(state, trigger) &&
-    planCompletePendingAllowed(state, trigger);
+    (state.runtime.rulesetVersion === "rs_m6.1" ||
+      planCompletePendingAllowed(state, trigger));
+}
+
+function publishedPendingDecisions(state: EngineState): PendingDecision[] {
+  return state.runtime.rulesetVersion === "rs_core.1"
+    ? state.pendingDecisions
+    : readyPendingDecisions(state);
 }
 
 function storedDecisionCauseIsPending(state: EngineState, decision: StoredDecision): boolean {
@@ -1327,7 +1348,7 @@ function commitResult(before: EngineState, after: EngineState, events: EngineSta
     events: events as CommitResult["events"],
     changed: changedBetween(before, after),
     memories_written: after.memories.slice(before.memories.length).map((memory) => memory.memory_id),
-    pending_decisions: readyPendingDecisions(after),
+    pending_decisions: publishedPendingDecisions(after),
     state_hash: after.world.state_hash,
   };
   if (!commitResultValidator(result)) throw selfCheckFailure("commitResultValidator", commitResultValidator.errors);
@@ -3209,13 +3230,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     outcome: "model" | "fallback",
     result: CommitResult,
     abandon?: AbandonRequest,
-  ): DramaticDecisionRecord {
+  ): DramaticDecisionRecord | undefined {
     if (decision.sourceEventId === null || !isDramaticPendingDecision({
       actor_id: decision.actorId,
       reason: decision.reason as PendingDecision["reason"],
       source_event_id: decision.sourceEventId,
       not_before_tick: decision.issuedTick,
     })) {
+      // rs_core.1 also leased idle decisions. They resolve normally, but are
+      // intentionally absent from the later dramatic-decision evidence type.
+      if (run.versions.ruleset_version === "rs_core.1" && decision.reason === "idle") return undefined;
       throw new AppError("INTERNAL");
     }
     const dispatchIds = database.budgetRequests(run.runId)
@@ -3479,7 +3503,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           state_version: run.state.world.state_version,
           sim_tick: run.state.world.sim_tick,
           events: [],
-          pending_decisions: readyPendingDecisions(run.state),
+          pending_decisions: publishedPendingDecisions(run.state),
           stopped_by: "budget",
           state_hash: run.state.world.state_hash,
         });
@@ -3521,9 +3545,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         new Set(open.map((decision) => decision.decisionId)),
       );
       const leasedActorIds = new Set(open.map((decision) => decision.actorId));
-      const hasActionableDramaticWork = readyPendingDecisions(reconciledState)
-        .some((pending) =>
-          isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id));
+      const hasActionableDramaticWork = reconciledState.runtime.rulesetVersion !== "rs_core.1" &&
+        readyPendingDecisions(reconciledState)
+          .some((pending) =>
+            isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id));
       const remaining = hasActionableDramaticWork
         ? 0
         : open.length === 0
@@ -3537,7 +3562,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           state_version: reconciledState.world.state_version,
           sim_tick: reconciledState.world.sim_tick,
           events: [],
-          pending_decisions: readyPendingDecisions(reconciledState),
+          pending_decisions: publishedPendingDecisions(reconciledState),
           stopped_by: "decision_grace",
           state_hash: reconciledState.world.state_hash,
         };
@@ -3559,9 +3584,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         ticks,
         new SeededRng(reconciledState.world.rng_state),
         {
-          stopWhen: (candidate) => readyPendingDecisions(candidate)
-            .some((pending) =>
-              isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id)),
+          stopWhen: (candidate) => candidate.runtime.rulesetVersion !== "rs_core.1" &&
+            readyPendingDecisions(candidate)
+              .some((pending) =>
+                isDramaticPendingDecision(pending) && !leasedActorIds.has(pending.actor_id)),
         },
       );
       const advancedTicks = advanced.newState.world.sim_tick - reconciledState.world.sim_tick;
@@ -3579,7 +3605,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         state_version: advanced.newState.world.state_version,
         sim_tick: advanced.newState.world.sim_tick,
         events: advanced.events,
-        pending_decisions: readyPendingDecisions(advanced.newState),
+        pending_decisions: publishedPendingDecisions(advanced.newState),
         stopped_by: advancedTicks < body.max_ticks ? "decision_grace" : "max_ticks",
         state_hash: advanced.newState.world.state_hash,
       };
@@ -3785,10 +3811,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         decisionId,
         turnId: decisionOrder,
         leaseExpiresAt: expiresAt.toISOString(),
-          trigger,
-          maxModelCalls,
-          ...(negotiatedPaidDispatch ? { semanticAttemptLimit } : {}),
-        });
+        trigger,
+        maxModelCalls,
+        ...(decisionState.runtime.rulesetVersion === "rs_core.1"
+          ? { issueProfile: "legacy" as const }
+          : {}),
+        ...(negotiatedPaidDispatch ? { semanticAttemptLimit } : {}),
+      });
       const context = issued.context;
       if (!decisionContextValidator(context)) throw selfCheckFailure("decisionContextValidator", decisionContextValidator.errors);
       const decision: StoredDecision = {
@@ -3966,15 +3995,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           run.state,
           applied.newState,
         );
-        writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
+        if (record !== undefined) writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
       }
       database.commitState(run.runId, applied.newState, run.state.events.length, run.state.memories.length, {
         decisionId: decision.decisionId,
         proposal: { proposalId: proposal.proposal_id, proposalHash: hash, result },
-        decisionOutcome: {
-          kind: "model",
-          value: record,
-        },
+        ...(record === undefined
+          ? {}
+          : { decisionOutcome: { kind: "model", value: record } }),
         writerEvidence,
       });
       return result;
@@ -4066,14 +4094,13 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           decision_id: decision.decisionId,
           proposal_id: fallbackProposalId,
         }, decisionState, applied.newState);
-        writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
+        if (record !== undefined) writerEvidence = appendWriterDecisionRecord(writerEvidence, record);
       }
       database.commitState(run.runId, applied.newState, decisionState.events.length, decisionState.memories.length, {
         decisionId: decision.decisionId,
-        decisionOutcome: {
-          kind: "fallback",
-          value: record,
-        },
+        ...(record === undefined
+          ? {}
+          : { decisionOutcome: { kind: "fallback", value: record } }),
         writerEvidence,
       });
       return result;

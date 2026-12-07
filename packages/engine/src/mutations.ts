@@ -112,6 +112,32 @@ function sortPendingDecisions(pending: readonly PendingDecision[]): PendingDecis
     left.actor_id.localeCompare(right.actor_id));
 }
 
+function enqueueLegacyPendingDecision(
+  state: EngineState,
+  pending: PendingDecision,
+  busyUntil: number | null,
+): EngineState {
+  const rulesetVersion = state.runtime.rulesetVersion;
+  const existingIndex = state.pendingDecisions.findIndex((entry) =>
+    entry.actor_id === pending.actor_id && entry.reason === pending.reason);
+  const deferUntil = rulesetVersion === "rs_core.1" ? null : busyUntil;
+  const queued = existingIndex < 0
+    ? [
+        ...state.pendingDecisions,
+        deferUntil === null
+          ? pending
+          : { ...pending, not_before_tick: Math.max(pending.not_before_tick, deferUntil) },
+      ]
+    : state.pendingDecisions.map((entry, index) => index === existingIndex &&
+        deferUntil !== null && entry.not_before_tick < deferUntil
+      ? { ...entry, not_before_tick: deferUntil }
+      : entry);
+  return {
+    ...state,
+    pendingDecisions: sortPendingDecisions(queued),
+  };
+}
+
 /**
  * Applies the authoritative live enqueue order to an immutable state. Replay
  * uses this too so superseded chain work is removed before duplicate checks.
@@ -121,6 +147,10 @@ export function enqueuePendingDecision(
   pending: PendingDecision,
   options: EnqueuePendingDecisionOptions = {},
 ): EngineState {
+  if (state.runtime.rulesetVersion === "rs_core.1" ||
+      state.runtime.rulesetVersion === "rs_m6.1") {
+    return enqueueLegacyPendingDecision(state, pending, options.busyUntil ?? null);
+  }
   const runtime = runtimeWithPlanCompleteReset(state, pending);
   const stateWithReset = runtime === state.runtime ? state : { ...state, runtime };
   let queued = state.pendingDecisions.filter((candidate) =>

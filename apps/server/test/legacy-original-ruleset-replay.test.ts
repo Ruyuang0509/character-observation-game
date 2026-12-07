@@ -1,6 +1,7 @@
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -9,23 +10,29 @@ import type { SaveSnapshot } from "@cog/contracts";
 import { createServer, type CogServer } from "../src/index.js";
 
 /**
- * M7 #6: a legacy transaction tape must replay under its original ruleset.
- *
- * The 42d04b5 writer exported rs_m6.1. Its tape (tests/fixtures/legacy) records
- * every HTTP exchange from create-run onward, and its digest file records the
- * state hash after each committed transition. New runs are always created
- * under the current ruleset, so the replay starts from the writer's own export
- * at the create point (snapshot a, state_version 0), which pins rs_m6.1, and
- * then sends the rest of the tape unchanged. Only identifiers the server
- * generates (run, decision, save, base version, context digest) are mapped;
- * model output and transition order are the tape's own. The test fails at the
- * first digest that differs and names it.
+ * M7 #6: every legacy transaction tape must replay under its own writer's
+ * ruleset. Generated run, decision and save ids are mapped; recorded model
+ * output, transaction boundaries (including empty advances) and order are not.
  */
 
 const LEGACY_DIR = resolve("tests/fixtures/legacy");
-const WRITER = "42d04b5";
-const SEED = "5f2c9a7e13b40d68";
-const ORIGINAL_RULESET = "rs_m6.1";
+const PRIMARY_SEED = "5f2c9a7e13b40d68";
+
+interface LegacyFixture {
+  readonly writer: string;
+  readonly ruleset: "rs_core.1" | "rs_m6.1" | "rs_m6.2";
+  readonly seed: string;
+  readonly expectedDigests: number;
+}
+
+const FIXTURES: readonly LegacyFixture[] = [
+  { writer: "87c5eda", ruleset: "rs_core.1", seed: PRIMARY_SEED, expectedDigests: 801 },
+  { writer: "87c5eda", ruleset: "rs_core.1", seed: "a17c0de5b1a5e001", expectedDigests: 801 },
+  { writer: "42d04b5", ruleset: "rs_m6.1", seed: PRIMARY_SEED, expectedDigests: 1_725 },
+  { writer: "42d04b5", ruleset: "rs_m6.1", seed: "a17c0de5b1a5e001", expectedDigests: 1_926 },
+  { writer: "3927395", ruleset: "rs_m6.2", seed: PRIMARY_SEED, expectedDigests: 924 },
+  { writer: "3927395", ruleset: "rs_m6.2", seed: "a17c0de5b1a5e001", expectedDigests: 198 },
+];
 
 interface TapeExchange {
   readonly index: number;
@@ -52,11 +59,32 @@ interface DigestEntry {
   readonly sim_tick: number;
 }
 
+interface DigestFile {
+  readonly writer_commit: string;
+  readonly ruleset: string;
+  readonly seed: string;
+  readonly entries: readonly DigestEntry[];
+}
+
 interface Divergence {
-  readonly kind: string;
+  readonly kind: "decision_mapping_missing" | "save_mapping_missing" | "http_status" |
+    "digest" | "events" | "pending";
   readonly exchange_index: number;
   readonly last_matched_state_version: number | null;
+  readonly expected_state_version?: number;
   readonly detail: string;
+}
+
+interface ReplayOptions {
+  readonly throughExchange?: number;
+  readonly transformRequest?: (exchange: TapeExchange, requestBody: unknown) => unknown;
+}
+
+interface ReplayResult {
+  readonly firstDivergence: Divergence | null;
+  readonly compared: number;
+  readonly digestCount: number;
+  readonly currentBodies: ReadonlyMap<number, unknown>;
 }
 
 const servers: { app: CogServer; directory: string }[] = [];
@@ -74,15 +102,15 @@ async function readJson<T>(name: string): Promise<T> {
   return JSON.parse(await readFile(join(LEGACY_DIR, name), "utf8")) as T;
 }
 
-async function loadTape(): Promise<TapeExchange[]> {
-  const prefix = `${WRITER}-${SEED}-tape-`;
+async function loadTape(fixture: LegacyFixture): Promise<TapeExchange[]> {
+  const prefix = `${fixture.writer}-${fixture.seed}-tape-`;
   const names = (await readdir(LEGACY_DIR)).filter((name) => name.startsWith(prefix)).sort();
   const segments = await Promise.all(names.map((name) => readJson<TapeSegment>(name)));
   expect(segments.length).toBeGreaterThan(0);
   for (const [position, segment] of segments.entries()) {
-    expect(segment.writer_commit).toBe(WRITER);
-    expect(segment.ruleset).toBe(ORIGINAL_RULESET);
-    expect(segment.seed).toBe(SEED);
+    expect(segment.writer_commit).toBe(fixture.writer);
+    expect(segment.ruleset).toBe(fixture.ruleset);
+    expect(segment.seed).toBe(fixture.seed);
     expect(segment.segment).toMatchObject({ index: position + 1, count: segments.length });
   }
   const exchanges = segments.flatMap((segment) => segment.exchanges);
@@ -114,8 +142,73 @@ function eventSummary(body: unknown): string {
     tick: event["tick"],
     type: event["type"],
     actor_id: event["actor_id"],
+    source: event["source"],
+    decision_id: event["decision_id"],
+    cause_event_ids: event["cause_event_ids"],
     payload: event["payload"],
   })));
+}
+
+function responseArray(body: unknown, key: "events" | "pending_decisions"): readonly unknown[] | undefined {
+  if (body === null || typeof body !== "object") return undefined;
+  const value = (body as Record<string, unknown>)[key];
+  return Array.isArray(value) ? value : undefined;
+}
+
+function normalizeGeneratedIds(
+  value: unknown,
+  currentRunId: string,
+  legacyRunId: string,
+  currentDecisionIds: ReadonlyMap<string, string>,
+): unknown {
+  if (typeof value === "string") {
+    if (value === currentRunId) return legacyRunId;
+    return currentDecisionIds.get(value) ?? value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) =>
+      normalizeGeneratedIds(entry, currentRunId, legacyRunId, currentDecisionIds));
+  }
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+    key,
+    normalizeGeneratedIds(entry, currentRunId, legacyRunId, currentDecisionIds),
+  ]));
+}
+
+function transitionEvents(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((entry) => {
+    if (entry === null || typeof entry !== "object") return entry;
+    const { log_text: _presentationText, ...transition } = entry as Record<string, unknown>;
+    return transition;
+  });
+}
+
+function firstDifference(expected: unknown, actual: unknown, path = "$"): string {
+  if (Object.is(expected, actual)) return "no scalar difference";
+  if (Array.isArray(expected) && Array.isArray(actual)) {
+    if (expected.length !== actual.length) {
+      return `${path}.length: expected ${expected.length}, current ${actual.length}`;
+    }
+    for (let index = 0; index < expected.length; index += 1) {
+      if (!isDeepStrictEqual(expected[index], actual[index])) {
+        return firstDifference(expected[index], actual[index], `${path}[${index}]`);
+      }
+    }
+  }
+  if (expected !== null && actual !== null &&
+      typeof expected === "object" && typeof actual === "object") {
+    const expectedRecord = expected as Record<string, unknown>;
+    const actualRecord = actual as Record<string, unknown>;
+    const keys = [...new Set([...Object.keys(expectedRecord), ...Object.keys(actualRecord)])].sort();
+    for (const key of keys) {
+      if (!isDeepStrictEqual(expectedRecord[key], actualRecord[key])) {
+        return firstDifference(expectedRecord[key], actualRecord[key], `${path}.${key}`);
+      }
+    }
+  }
+  return `${path}: expected ${JSON.stringify(expected)}, current ${JSON.stringify(actual)}`;
 }
 
 class TapeClient {
@@ -144,151 +237,309 @@ class TapeClient {
   }
 }
 
-describe("M7 #6 legacy tape under its original ruleset", () => {
-  it("replays the 42d04b5 rs_m6.1 tape on the current engine with no first divergence", async () => {
-    const exchanges = await loadTape();
-    const digests = await readJson<{ ruleset: string; entries: DigestEntry[] }>(
-      `${WRITER}-${SEED}-digests.json`,
+function createPointSnapshot(
+  base: SaveSnapshot,
+  fixture: LegacyFixture,
+  create: TapeExchange,
+): SaveSnapshot {
+  const response = create.response_body as {
+    run_id: string;
+    state: SaveSnapshot["state"];
+    events: SaveSnapshot["events"];
+    event_chain_head: string;
+  };
+  expect(response.events).toEqual([]);
+  if (fixture.seed === base.seed) {
+    expect(base.run_id).toBe(response.run_id);
+    expect(base.state).toEqual(response.state);
+    return structuredClone(base);
+  }
+  return {
+    ...structuredClone(base),
+    run_id: response.run_id,
+    seed: fixture.seed,
+    state: structuredClone(response.state),
+    memories: [],
+    events: [],
+    event_chain_head: response.event_chain_head,
+  };
+}
+
+async function replayFixture(
+  fixture: LegacyFixture,
+  options: ReplayOptions = {},
+): Promise<ReplayResult> {
+  const exchanges = await loadTape(fixture);
+  const digests = await readJson<DigestFile>(`${fixture.writer}-${fixture.seed}-digests.json`);
+  expect(digests).toMatchObject({
+    writer_commit: fixture.writer,
+    ruleset: fixture.ruleset,
+    seed: fixture.seed,
+  });
+  expect(digests.entries).toHaveLength(fixture.expectedDigests);
+  const baseSnapshot = await readJson<SaveSnapshot>(`${fixture.writer}-snapshot-a.json`);
+  expect(baseSnapshot.versions.ruleset_version).toBe(fixture.ruleset);
+
+  const create = exchanges[0];
+  if (create === undefined || create.method !== "POST" || create.path !== "/v1/runs") {
+    throw new Error("Tape does not start with create-run.");
+  }
+  const createDigest = digests.entries.find((entry) => entry.exchange_index === 0);
+  expect(createDigest).toBeDefined();
+  const snapshot = createPointSnapshot(baseSnapshot, fixture, create);
+  expect(snapshot.state.state_version).toBe(0);
+  expect(snapshot.state.state_hash).toBe(createDigest?.state_hash);
+  expect(snapshot.events).toEqual([]);
+
+  const directory = await mkdtemp(join(tmpdir(), "cog-legacy-replay-"));
+  const app = await createServer({ databasePath: join(directory, "game.sqlite") });
+  servers.push({ app, directory });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");
+  const client = new TapeClient("http://127.0.0.1:" + address.port);
+
+  const imported = await client.send("POST", "/v1/saves/import", snapshot, false);
+  expect(imported.status, JSON.stringify(imported.body)).toBe(201);
+  const importedBody = imported.body as { run_id: string; state_hash: string };
+  expect(importedBody.state_hash).toBe(createDigest?.state_hash);
+  const currentRunId = importedBody.run_id;
+  const pinned = app.gameDatabase.raw
+    .prepare("SELECT versions_json, state_json FROM runs WHERE run_id = ?")
+    .get(currentRunId) as { versions_json: string; state_json: string } | undefined;
+  if (pinned === undefined) throw new Error("Imported run was not stored.");
+  expect((JSON.parse(pinned.versions_json) as { ruleset_version: string }).ruleset_version)
+    .toBe(fixture.ruleset);
+  expect((JSON.parse(pinned.state_json) as { runtime: { rulesetVersion: string } }).runtime.rulesetVersion)
+    .toBe(fixture.ruleset);
+
+  const legacyRunId = (create.response_body as { run_id: string }).run_id;
+  const legacyDigestByExchange = new Map(digests.entries.map((entry) => [entry.exchange_index, entry]));
+  const decisions = new Map<string, { decision_id: string; base_state_version: number; context_digest: string }>();
+  const currentDecisionIds = new Map<string, string>();
+  const saves = new Map<string, string>();
+  const currentBodies = new Map<number, unknown>();
+  let firstDivergence: Divergence | null = null;
+  let lastMatched: number | null = 0;
+  let compared = 1;
+
+  for (const legacy of exchanges.slice(1)) {
+    if (options.throughExchange !== undefined && legacy.index > options.throughExchange) break;
+    let path = legacy.path.replace(`/v1/runs/${legacyRunId}`, `/v1/runs/${currentRunId}`);
+    let body: unknown = structuredClone(legacy.request_body);
+    const legacyDecisionId = legacy.path.match(/\/decisions\/(dec_[0-9a-z]+)\/(?:proposals|abandon)$/u)?.[1];
+    if (legacyDecisionId !== undefined) {
+      const mapped = decisions.get(legacyDecisionId);
+      if (mapped === undefined) {
+        firstDivergence = {
+          kind: "decision_mapping_missing",
+          exchange_index: legacy.index,
+          last_matched_state_version: lastMatched,
+          detail: `no current decision for ${legacyDecisionId}`,
+        };
+        break;
+      }
+      path = path.replace(legacyDecisionId, mapped.decision_id);
+      if (legacy.path.endsWith("/proposals")) {
+        body = {
+          ...(body as Record<string, unknown>),
+          run_id: currentRunId,
+          decision_id: mapped.decision_id,
+          base_state_version: mapped.base_state_version,
+          context_digest: mapped.context_digest,
+        };
+      }
+    }
+    const legacySaveId = legacy.path.match(/^\/v1\/saves\/(sav_[0-9a-z]+)\/export$/u)?.[1];
+    if (legacySaveId !== undefined) {
+      const mappedSave = saves.get(legacySaveId);
+      if (mappedSave === undefined) {
+        firstDivergence = {
+          kind: "save_mapping_missing",
+          exchange_index: legacy.index,
+          last_matched_state_version: lastMatched,
+          detail: `no current save for ${legacySaveId}`,
+        };
+        break;
+      }
+      path = path.replace(legacySaveId, mappedSave);
+    }
+    body = options.transformRequest?.(legacy, body) ?? body;
+    const lock = legacy.method === "POST" &&
+      path.startsWith(`/v1/runs/${currentRunId}/`) &&
+      !path.endsWith("/claim");
+    const current = await client.send(legacy.method, path, body, lock);
+    currentBodies.set(legacy.index, current.body);
+    if (legacy.path.endsWith("/claim") && current.status === 200) {
+      client.lockEpoch = (current.body as { run_lock_epoch: number }).run_lock_epoch;
+    }
+    if (current.status !== legacy.status) {
+      firstDivergence = {
+        kind: "http_status",
+        exchange_index: legacy.index,
+        last_matched_state_version: lastMatched,
+        detail: `${legacy.method} ${legacy.path}: legacy ${legacy.status}, current ${current.status} ` +
+          (JSON.stringify(current.body) ?? "undefined").slice(0, 400),
+      };
+      break;
+    }
+    if (legacy.path.endsWith("/decisions") && legacy.status === 201) {
+      const legacyDecision = legacy.response_body as { decision_id: string };
+      const currentDecision = current.body as {
+        decision_id: string;
+        base_state_version: number;
+        context_digest: string;
+      };
+      decisions.set(legacyDecision.decision_id, currentDecision);
+      currentDecisionIds.set(currentDecision.decision_id, legacyDecision.decision_id);
+    }
+    if (legacy.path.endsWith("/saves") && legacy.status === 201) {
+      saves.set(
+        (legacy.response_body as { save_id: string }).save_id,
+        (current.body as { save_id: string }).save_id,
+      );
+    }
+    const legacyDigest = legacyDigestByExchange.get(legacy.index);
+    if (legacyDigest === undefined) continue;
+    const currentDigest = digestOf(current.body);
+    compared += 1;
+    if (currentDigest === null ||
+        currentDigest.state_version !== legacyDigest.state_version ||
+        currentDigest.state_hash !== legacyDigest.state_hash) {
+      firstDivergence = {
+        kind: "digest",
+        exchange_index: legacy.index,
+        last_matched_state_version: lastMatched,
+        expected_state_version: legacyDigest.state_version,
+        detail: `${legacyDigest.source} at legacy state_version ${legacyDigest.state_version} ` +
+          `${legacyDigest.state_hash}; current ${JSON.stringify(currentDigest)}; ` +
+          `legacy events ${eventSummary(legacy.response_body)}; current events ${eventSummary(current.body)}`,
+      };
+      break;
+    }
+    const legacyResponseEvents = responseArray(legacy.response_body, "events");
+    if (legacyResponseEvents !== undefined) {
+      const legacyEvents = transitionEvents(legacyResponseEvents);
+      const currentEvents = transitionEvents(normalizeGeneratedIds(
+        responseArray(current.body, "events"),
+        currentRunId,
+        legacyRunId,
+        currentDecisionIds,
+      ));
+      if (!isDeepStrictEqual(currentEvents, legacyEvents)) {
+        firstDivergence = {
+          kind: "events",
+          exchange_index: legacy.index,
+          last_matched_state_version: lastMatched,
+          expected_state_version: legacyDigest.state_version,
+          detail: `committed events differ at ${firstDifference(legacyEvents, currentEvents)}; ` +
+            `legacy ${eventSummary(legacy.response_body)}; current ${eventSummary(current.body)}`,
+        };
+        break;
+      }
+    }
+    const legacyPending = responseArray(legacy.response_body, "pending_decisions");
+    if (legacyPending !== undefined) {
+      const currentPending = responseArray(current.body, "pending_decisions");
+      if (!isDeepStrictEqual(currentPending, legacyPending)) {
+        firstDivergence = {
+          kind: "pending",
+          exchange_index: legacy.index,
+          last_matched_state_version: lastMatched,
+          expected_state_version: legacyDigest.state_version,
+          detail: `pending decisions differ: legacy ${JSON.stringify(legacyPending)}; ` +
+            `current ${JSON.stringify(currentPending)}`,
+        };
+        break;
+      }
+    }
+    lastMatched = legacyDigest.state_version;
+  }
+
+  return { firstDivergence, compared, digestCount: digests.entries.length, currentBodies };
+}
+
+describe("M7 #6 legacy tapes under their original rulesets", () => {
+  it("discovers every recorded writer/seed digest fixture", async () => {
+    const actual = (await readdir(LEGACY_DIR))
+      .filter((name) => name.endsWith("-digests.json"))
+      .sort();
+    const expected = FIXTURES
+      .map((fixture) => `${fixture.writer}-${fixture.seed}-digests.json`)
+      .sort();
+    expect(actual).toEqual(expected);
+  });
+
+  it("preserves the rs_m6.1 pending trigger at the original first-divergence boundary", async () => {
+    const fixture = FIXTURES.find((entry) =>
+      entry.writer === "42d04b5" && entry.seed === PRIMARY_SEED);
+    if (fixture === undefined) throw new Error("Primary rs_m6.1 fixture is absent.");
+    const replay = await replayFixture(fixture, { throughExchange: 206 });
+    expect(replay.firstDivergence).toBeNull();
+
+    expect(replay.currentBodies.get(202)).toMatchObject({
+      sim_tick: 1318,
+      state_version: 180,
+      pending_decisions: expect.arrayContaining([{
+        actor_id: "chr_xiaoqing",
+        reason: "plan_complete",
+        source_event_id: "evt_000102",
+        not_before_tick: 1318,
+      }]),
+    });
+    expect(replay.currentBodies.get(205)).toMatchObject({
+      sim_tick: 1318,
+      state_version: 181,
+      stopped_by: "decision_grace",
+      events: [],
+    });
+    expect(replay.currentBodies.get(206)).toMatchObject({
+      actor_id: "chr_xiaoqing",
+      trigger: {
+        reason: "plan_complete",
+        source_event_id: "evt_000102",
+      },
+    });
+  }, 120_000);
+
+  it("reports the exact first divergence when a mid-tape model output is altered", async () => {
+    const fixture = FIXTURES.find((entry) =>
+      entry.writer === "42d04b5" && entry.seed === PRIMARY_SEED);
+    if (fixture === undefined) throw new Error("Primary rs_m6.1 fixture is absent.");
+    const replay = await replayFixture(fixture, {
+      throughExchange: 201,
+      transformRequest(exchange, requestBody) {
+        if (exchange.index !== 201 || requestBody === null || typeof requestBody !== "object") {
+          return requestBody;
+        }
+        const request = requestBody as { output: Record<string, unknown> };
+        return {
+          ...request,
+          output: {
+            ...request.output,
+            appraisal: { target_id: "chr_xiaoqing", feeling: "cooler" },
+          },
+        };
+      },
+    });
+    expect(replay.firstDivergence).toMatchObject({
+      kind: "digest",
+      exchange_index: 201,
+      last_matched_state_version: 179,
+      expected_state_version: 180,
+    });
+  }, 120_000);
+
+  for (const fixture of FIXTURES) {
+    it(
+      `replays ${fixture.writer} ${fixture.ruleset} seed ${fixture.seed} with every digest equal`,
+      async () => {
+        const replay = await replayFixture(fixture);
+        expect(replay.firstDivergence).toBeNull();
+        expect(replay.compared).toBe(fixture.expectedDigests);
+        expect(replay.compared).toBe(replay.digestCount);
+      },
+      900_000,
     );
-    expect(digests.ruleset).toBe(ORIGINAL_RULESET);
-    const snapshot = await readJson<SaveSnapshot>(`${WRITER}-snapshot-a.json`);
-    expect(snapshot.versions.ruleset_version).toBe(ORIGINAL_RULESET);
-    expect(snapshot.seed).toBe(SEED);
-
-    const create = exchanges[0];
-    if (create === undefined || create.method !== "POST" || create.path !== "/v1/runs") {
-      throw new Error("Tape does not start with create-run.");
-    }
-    const createDigest = digests.entries.find((entry) => entry.exchange_index === 0);
-    expect(createDigest).toBeDefined();
-    expect(snapshot.state.state_version).toBe(0);
-    expect(snapshot.state.state_hash).toBe(createDigest?.state_hash);
-    expect(snapshot.events).toEqual([]);
-
-    const directory = await mkdtemp(join(tmpdir(), "cog-legacy-replay-"));
-    const app = await createServer({ databasePath: join(directory, "game.sqlite") });
-    servers.push({ app, directory });
-    await app.listen({ host: "127.0.0.1", port: 0 });
-    const address = app.server.address();
-    if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");
-    const client = new TapeClient("http://127.0.0.1:" + address.port);
-
-    const imported = await client.send("POST", "/v1/saves/import", snapshot, false);
-    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
-    const importedBody = imported.body as { run_id: string; state_hash: string };
-    expect(importedBody.state_hash).toBe(createDigest?.state_hash);
-    const currentRunId = importedBody.run_id;
-    const pinned = app.gameDatabase.raw
-      .prepare("SELECT versions_json, state_json FROM runs WHERE run_id = ?")
-      .get(currentRunId) as { versions_json: string; state_json: string } | undefined;
-    if (pinned === undefined) throw new Error("Imported run was not stored.");
-    // Both the recorded run versions and the engine runtime must carry the
-    // original ruleset; the runtime value is what selects behaviour parameters.
-    expect((JSON.parse(pinned.versions_json) as { ruleset_version: string }).ruleset_version)
-      .toBe(ORIGINAL_RULESET);
-    expect((JSON.parse(pinned.state_json) as { runtime: { rulesetVersion: string } }).runtime.rulesetVersion)
-      .toBe(ORIGINAL_RULESET);
-
-    const legacyRunId = (create.response_body as { run_id: string }).run_id;
-    const legacyDigestByExchange = new Map(digests.entries.map((entry) => [entry.exchange_index, entry]));
-    const decisions = new Map<string, { decision_id: string; base_state_version: number; context_digest: string }>();
-    const saves = new Map<string, string>();
-    let firstDivergence: Divergence | null = null;
-    let lastMatched: number | null = 0;
-    let compared = 1;
-
-    for (const legacy of exchanges.slice(1)) {
-      let path = legacy.path.replace(`/v1/runs/${legacyRunId}`, `/v1/runs/${currentRunId}`);
-      let body: unknown = structuredClone(legacy.request_body);
-      const legacyDecisionId = legacy.path.match(/\/decisions\/(dec_[0-9a-z]+)\/(?:proposals|abandon)$/u)?.[1];
-      if (legacyDecisionId !== undefined) {
-        const mapped = decisions.get(legacyDecisionId);
-        if (mapped === undefined) {
-          firstDivergence = {
-            kind: "decision_mapping_missing",
-            exchange_index: legacy.index,
-            last_matched_state_version: lastMatched,
-            detail: `no current decision for ${legacyDecisionId}`,
-          };
-          break;
-        }
-        path = path.replace(legacyDecisionId, mapped.decision_id);
-        if (legacy.path.endsWith("/proposals")) {
-          body = {
-            ...(body as Record<string, unknown>),
-            run_id: currentRunId,
-            decision_id: mapped.decision_id,
-            base_state_version: mapped.base_state_version,
-            context_digest: mapped.context_digest,
-          };
-        }
-      }
-      const legacySaveId = legacy.path.match(/^\/v1\/saves\/(sav_[0-9a-z]+)\/export$/u)?.[1];
-      if (legacySaveId !== undefined) {
-        const mappedSave = saves.get(legacySaveId);
-        if (mappedSave === undefined) {
-          firstDivergence = {
-            kind: "save_mapping_missing",
-            exchange_index: legacy.index,
-            last_matched_state_version: lastMatched,
-            detail: `no current save for ${legacySaveId}`,
-          };
-          break;
-        }
-        path = path.replace(legacySaveId, mappedSave);
-      }
-      const lock = legacy.method === "POST" &&
-        path.startsWith(`/v1/runs/${currentRunId}/`) &&
-        !path.endsWith("/claim");
-      const current = await client.send(legacy.method, path, body, lock);
-      if (legacy.path.endsWith("/claim") && current.status === 200) {
-        client.lockEpoch = (current.body as { run_lock_epoch: number }).run_lock_epoch;
-      }
-      if (current.status !== legacy.status) {
-        firstDivergence = {
-          kind: "http_status",
-          exchange_index: legacy.index,
-          last_matched_state_version: lastMatched,
-          detail: `${legacy.method} ${legacy.path}: legacy ${legacy.status}, current ${current.status} ` +
-            JSON.stringify(current.body).slice(0, 400),
-        };
-        break;
-      }
-      if (legacy.path.endsWith("/decisions") && legacy.status === 201) {
-        const legacyDecision = legacy.response_body as { decision_id: string };
-        decisions.set(legacyDecision.decision_id, current.body as {
-          decision_id: string;
-          base_state_version: number;
-          context_digest: string;
-        });
-      }
-      if (legacy.path.endsWith("/saves") && legacy.status === 201) {
-        saves.set(
-          (legacy.response_body as { save_id: string }).save_id,
-          (current.body as { save_id: string }).save_id,
-        );
-      }
-      const legacyDigest = legacyDigestByExchange.get(legacy.index);
-      if (legacyDigest === undefined) continue;
-      const currentDigest = digestOf(current.body);
-      compared += 1;
-      if (currentDigest === null ||
-          currentDigest.state_version !== legacyDigest.state_version ||
-          currentDigest.state_hash !== legacyDigest.state_hash) {
-        firstDivergence = {
-          kind: "digest",
-          exchange_index: legacy.index,
-          last_matched_state_version: lastMatched,
-          detail: `${legacyDigest.source} at legacy state_version ${legacyDigest.state_version} ` +
-            `${legacyDigest.state_hash}; current ${JSON.stringify(currentDigest)}; ` +
-            `legacy events ${eventSummary(legacy.response_body)}; current events ${eventSummary(current.body)}`,
-        };
-        break;
-      }
-      lastMatched = legacyDigest.state_version;
-    }
-
-    expect(firstDivergence).toBeNull();
-    expect(compared).toBe(digests.entries.length);
-  }, 600_000);
+  }
 });

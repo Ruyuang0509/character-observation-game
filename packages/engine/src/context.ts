@@ -66,7 +66,9 @@ function requiredTrigger(
   if (options.issueProfile !== "legacy" && !isPending) {
     throw new Error("The dramatic decision trigger does not match pending work.");
   }
-  if (!planCompletePendingAllowed(state, trigger)) {
+  if (state.runtime.rulesetVersion !== "rs_core.1" &&
+      state.runtime.rulesetVersion !== "rs_m6.1" &&
+      !planCompletePendingAllowed(state, trigger)) {
     throw new Error("The plan_complete chain has no remaining model-decision slot.");
   }
   return trigger;
@@ -430,7 +432,10 @@ export function issueDecision(
       state.world.characters.map((character) => [character.character_id, { ...character.position }]),
     ),
   };
-  const runtime = runtimeWithPlanCompleteReset(state, trigger);
+  const runtime = state.runtime.rulesetVersion === "rs_core.1" ||
+      state.runtime.rulesetVersion === "rs_m6.1"
+    ? state.runtime
+    : runtimeWithPlanCompleteReset(state, trigger);
   return {
     context,
     newState: {

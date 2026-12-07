@@ -59,6 +59,30 @@ export function applyFallback(
       newState: state,
     };
   }
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    const proposal: ActionProposal = {
+      schema_version: "cog.v1",
+      run_id: state.world.run_id,
+      decision_id: decisionId,
+      proposal_id: proposalId,
+      base_state_version: state.world.state_version,
+      context_digest: contextDigest,
+      attempt: 1,
+      output: emptyOutput(),
+      client_meta: {
+        provider: "mock",
+        model: "rule-fallback",
+        latency_ms: 0,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    };
+    return apply(
+      state,
+      proposal,
+      new SeededRng(state.world.rng_state),
+      { source: "fallback", proposalId: null },
+    );
+  }
   if (!canActorDecideNow(state, decision.actorId)) {
     const actor = characterById(state, decision.actorId);
     const violation = actor?.status === "asleep"

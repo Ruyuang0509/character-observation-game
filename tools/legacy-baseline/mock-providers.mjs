@@ -1,8 +1,9 @@
 /*
  * The normal-mode decision logic below is ported verbatim from each writer's
  * apps/web/src/mock-provider.ts. Type annotations and the unused error modes
- * are the only omissions. Keeping the two variants separate is intentional:
- * 42d04b5 changed option flattening, repair hashing, and item-mode preference.
+ * are the only omissions. Keeping the writer variants explicit is
+ * intentional: 42d04b5 changed option flattening, repair hashing, and
+ * item-mode preference; 3927395 retained that exact normal-mode logic.
  */
 
 function digestNumber(value) {
@@ -160,6 +161,8 @@ function normalOutput42(context, repair) {
 
 export function mockOutput(writerCommit, context, repair) {
   if (writerCommit === "87c5eda") return normalOutput87(context, repair);
-  if (writerCommit === "42d04b5") return normalOutput42(context, repair);
+  if (writerCommit === "42d04b5" || writerCommit === "3927395") {
+    return normalOutput42(context, repair);
+  }
   throw new Error(`Unsupported legacy writer: ${writerCommit}`);
 }

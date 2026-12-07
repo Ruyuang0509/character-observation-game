@@ -58,6 +58,7 @@ import {
   writeMemoriesForEvent,
   type MutableEngineState,
 } from "./mutations.js";
+import { advanceCore1 } from "./legacy-core-advance.js";
 import { SeededRng } from "./rng.js";
 import { CURRENT_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
 import {
@@ -683,6 +684,21 @@ function completeAction(draft: MutableEngineState, actorId: string): CommittedEv
   clearAction(draft, actorId);
   const spokeToSomeone = output.action_type === "talk_to" &&
     perceivedBy.some((id) => id !== actorId);
+  if (draft.runtime.rulesetVersion === "rs_core.1" ||
+      draft.runtime.rulesetVersion === "rs_m6.1") {
+    if (spokeToSomeone) {
+      setAwaitingReply(draft, actorId, completion.event_id);
+    } else if (hadIntent) {
+      replaceCharacter(draft, actorId, (entry) => ({ ...entry, short_term_intent: null }));
+      addPending(draft, {
+        actor_id: actorId,
+        reason: "plan_complete",
+        source_event_id: completion.event_id,
+        not_before_tick: draft.world.sim_tick,
+      });
+    }
+    return completion;
+  }
   const continuation: PendingDecision = {
     actor_id: actorId,
     reason: "plan_complete",
@@ -1132,6 +1148,9 @@ export function advance(
   rng: SeededRng,
   options: AdvanceOptions = {},
 ): AdvanceResult {
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    return advanceCore1(state, ticks, rng);
+  }
   if (!Number.isInteger(ticks) || ticks < 0) throw new Error("ticks must be a non-negative integer.");
   if (ticks === 0) return { events: [], newState: deferBusyPendingDecisions(state) };
   const oldEventCount = state.events.length;
@@ -1171,6 +1190,23 @@ export function advance(
       const awaiting = draft.runtime.awaitingReply?.[character.character_id];
       if (awaiting !== undefined) {
         if (draft.world.sim_tick < awaiting.untilTick) continue;
+        if (draft.runtime.rulesetVersion === "rs_core.1" ||
+            draft.runtime.rulesetVersion === "rs_m6.1") {
+          clearAwaitingReply(draft, character.character_id);
+          if (character.short_term_intent !== null) {
+            replaceCharacter(draft, character.character_id, (entry) => ({
+              ...entry,
+              short_term_intent: null,
+            }));
+          }
+          addPending(draft, {
+            actor_id: character.character_id,
+            reason: "plan_complete",
+            source_event_id: awaiting.sourceEventId,
+            not_before_tick: draft.world.sim_tick,
+          });
+          continue;
+        }
         // Nobody answered. A deadline may consume one remaining slot, but it
         // never reopens a capped chain.
         clearAwaitingReply(draft, character.character_id);
