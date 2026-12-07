@@ -3205,6 +3205,13 @@ export class GameDatabase {
     return parsedWriterEvidence(row?.writer_evidence_json);
   }
 
+  getSaveTimelineId(saveId: string, playerId: string): string | undefined {
+    const row = this.raw.prepare(
+      "SELECT timeline_id FROM saves WHERE save_id = ? AND player_id = ?",
+    ).get(saveId, playerId) as { timeline_id: string } | undefined;
+    return row?.timeline_id;
+  }
+
   decisionRecords(runId: string): DramaticDecisionRecord[] {
     const rows = this.raw.prepare(`
       SELECT record_json FROM decision_records WHERE run_id = ?

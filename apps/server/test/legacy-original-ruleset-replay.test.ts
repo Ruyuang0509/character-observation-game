@@ -5,7 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { ErrorResponse, PendingDecision, SaveSnapshot } from "@cog/contracts";
+import type {
+  ErrorResponse,
+  PendingDecision,
+  SaveSnapshot,
+} from "@cog/contracts";
 import type { EngineState } from "@cog/engine";
 
 import {
@@ -305,11 +309,54 @@ async function replayFixture(
   if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");
   const client = new TapeClient("http://127.0.0.1:" + address.port);
 
-  const imported = await client.send("POST", "/v1/saves/import", snapshot, false);
+  const imported = fixture.ruleset === "rs_core.1"
+    ? await client.send("POST", "/v1/runs", create.request_body, false)
+    : await client.send("POST", "/v1/saves/import", snapshot, false);
   expect(imported.status, JSON.stringify(imported.body)).toBe(201);
   const importedBody = imported.body as { run_id: string; state_hash: string };
-  expect(importedBody.state_hash).toBe(createDigest?.state_hash);
   const currentRunId = importedBody.run_id;
+  if (fixture.ruleset === "rs_core.1") {
+    const row = app.gameDatabase.raw.prepare("SELECT state_json FROM runs WHERE run_id = ?")
+      .get(currentRunId) as { state_json: string } | undefined;
+    if (row === undefined) throw new Error("Created core replay run was not stored.");
+    const current = JSON.parse(row.state_json) as EngineState;
+    const state: EngineState = {
+      ...current,
+      profiles: structuredClone(snapshot.profiles),
+      world: { ...structuredClone(snapshot.state), run_id: currentRunId },
+      memories: structuredClone(snapshot.memories),
+      events: structuredClone(snapshot.events),
+      pendingDecisions: [],
+      eventChainHead: snapshot.event_chain_head,
+      runtime: {
+        ...current.runtime,
+        decisions: {},
+        inFlight: {},
+        lastModelDecisionTick: {},
+        rulesetVersion: "rs_core.1",
+      },
+    };
+    const versions = {
+      engine_version: snapshot.versions.engine_version,
+      ruleset_version: snapshot.versions.ruleset_version,
+      content_version: snapshot.versions.content_version,
+      scene_template_version: snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
+      profile_versions: Object.fromEntries(snapshot.profiles.map((profile) => [
+        profile.character_id,
+        profile.profile_version,
+      ])),
+      prompt_template_version: snapshot.versions.prompt_template_version,
+      log_template_version: snapshot.versions.log_template_version,
+    };
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET seed = ?, state_json = ?, versions_json = ?, " +
+      "writer_evidence_json = NULL, writer_started = 0, local_continuation_exception = 0 " +
+      "WHERE run_id = ?",
+    ).run(snapshot.seed, JSON.stringify(state), JSON.stringify(versions), currentRunId);
+  } else {
+    expect(importedBody.state_hash).toBe(createDigest?.state_hash);
+  }
+  expect(persistedState(app, currentRunId).world.state_hash).toBe(createDigest?.state_hash);
   const pinned = app.gameDatabase.raw
     .prepare("SELECT versions_json, state_json FROM runs WHERE run_id = ?")
     .get(currentRunId) as { versions_json: string; state_json: string } | undefined;
@@ -522,7 +569,7 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
     expect(FIXTURES.reduce((sum, fixture) => sum + fixture.expectedDigests, 0)).toBe(6_375);
   });
 
-  it("round-trips the first committed core.1 idle turn through portable replay", async () => {
+  it("does not promote an untaped core.1 prefix into a portable resume start", async () => {
     const fixture = FIXTURES.find((entry) =>
       entry.writer === "87c5eda" && entry.seed === PRIMARY_SEED);
     if (fixture === undefined) throw new Error("Primary core.1 fixture is absent.");
@@ -531,20 +578,30 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
     const saveId = [...replay.currentSaveIds.values()].at(-1);
     if (saveId === undefined) throw new Error("Exchange 8 save was not mapped.");
 
-    const exported = await replay.client.send(
+    const portable = await replay.client.send(
       "GET",
       `/v1/saves/${saveId}/export?format=portable`,
       null,
       false,
     );
-    expect(exported.status, JSON.stringify(exported.body)).toBe(200);
-    const imported = await replay.client.send("POST", "/v1/saves/import", exported.body, false);
-    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
-    const importedRunId = (imported.body as { run_id: string }).run_id;
-    const before = persistedState(replay.app, replay.currentRunId);
-    const after = persistedState(replay.app, importedRunId);
-    expect(after.world.state_hash).toBe(before.world.state_hash);
-    expect(coreIdleQueue(after)).toEqual(coreIdleQueue(before));
+    expect(portable.status, JSON.stringify(portable.body)).toBe(422);
+    expect((portable.body as ErrorResponse).error.restore_issues).toContainEqual(
+      expect.objectContaining({ code: "REPLAY_EVIDENCE_MISSING" }),
+    );
+
+    const bare = await replay.client.send("GET", `/v1/saves/${saveId}/export`, null, false);
+    expect(bare.status).toBe(200);
+    const beforeRuns = (replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs")
+      .get() as { count: number }).count;
+    const beforeSaves = (replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM saves")
+      .get() as { count: number }).count;
+    const imported = await replay.client.send("POST", "/v1/saves/import", bare.body, false);
+    expect(imported.status, JSON.stringify(imported.body)).toBe(422);
+    expect((imported.body as ErrorResponse).error.restore_issues).not.toHaveLength(0);
+    expect((replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM runs")
+      .get() as { count: number }).count).toBe(beforeRuns);
+    expect((replay.app.gameDatabase.raw.prepare("SELECT COUNT(*) AS count FROM saves")
+      .get() as { count: number }).count).toBe(beforeSaves);
   }, 120_000);
 
   it("preserves all three core.1 idle turns locally and rejects the ambiguous bare import", async () => {
