@@ -1295,6 +1295,105 @@ function assertOrCapture(name: string, actual: unknown, expected: unknown): void
   expect(actual).toEqual(expected);
 }
 
+// Regression baselines checked through the real HTTP routes: both tests below
+// pass on 6535d69 and fail on 3eba460.
+describe("same-run saves made after a load", () => {
+  it("keeps D's 060 and 061 after loading, resaving, leasing 060, and loading again", async () => {
+    const scenario = await prepareScenarioDOrE("D");
+    const firstLoad = await scenario.source.client.post(
+      "/v1/saves/" + scenario.savePoint.saveId + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(firstLoad.response.status).toBe(200);
+
+    const secondSave = await scenario.source.client.post<{ save_id: string }>(
+      "/v1/runs/" + scenario.boundary.runId + "/saves",
+      { label: "D after first same-run load" },
+      scenario.boundary.epoch,
+    );
+    expect(secondSave.response.status).toBe(201);
+
+    const leased = await openDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+    );
+    expect(leased.response.status).toBe(201);
+    expect(leased.body.trigger.source_event_id).toBe(source060);
+
+    const secondLoad = await scenario.source.client.post(
+      "/v1/saves/" + secondSave.body.save_id + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(secondLoad.response.status).toBe(200);
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+      "secondsaved",
+    )).toEqual(expectedDispatch(wenwen, source060, source061));
+  });
+
+  it("keeps Wenwen's shared 109 and 113 after Azhe commits 109 and the loaded run is resaved", async () => {
+    const scenario = await prepareSharedSource();
+    const firstLoad = await scenario.source.client.post(
+      "/v1/saves/" + scenario.savePoint.saveId + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(firstLoad.response.status).toBe(200);
+
+    const azhe109 = await openDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe,
+    );
+    expect(azhe109.response.status).toBe(201);
+    expect(azhe109.body.trigger.source_event_id).toBe(source109);
+    const committed = await submitDecision(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe109.body,
+      "prp_secondsaveaz109001",
+    );
+    expect(committed.response.status).toBe(200);
+
+    const secondSave = await scenario.source.client.post<{ save_id: string }>(
+      "/v1/runs/" + scenario.boundary.runId + "/saves",
+      { label: "shared sources after Azhe commits 109" },
+      scenario.boundary.epoch,
+    );
+    expect(secondSave.response.status).toBe(201);
+    const secondLoad = await scenario.source.client.post(
+      "/v1/saves/" + secondSave.body.save_id + "/load",
+      {},
+      scenario.boundary.epoch,
+    );
+    expect(secondLoad.response.status).toBe(200);
+
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      azhe,
+      "secondsharedazhe",
+    )).toEqual(expectedDispatch(azhe, source113));
+    expect(await dispatchActor(
+      scenario.source.client,
+      scenario.boundary.runId,
+      scenario.boundary.epoch,
+      wenwen,
+      "secondsharedwenwen",
+    )).toEqual(expectedDispatch(wenwen, source109, source113));
+  });
+});
+
 describe("076e4d8 resume-order characterization", () => {
   it("records scenarios D and E across uninterrupted, same-run load, and cold portable import", async () => {
     assertOrCapture(

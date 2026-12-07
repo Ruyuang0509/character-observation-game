@@ -2217,19 +2217,64 @@ function matchedSavePointLeaseDecisionIds(
   database: GameDatabase,
   runId: string,
   savedState: EngineState,
+  writerEvidence: WriterEvidence | undefined,
 ): readonly string[] | undefined {
-  const matched: string[] = [];
-  for (const [decisionId, decision] of Object.entries(savedState.runtime.decisions)) {
+  const matched = new Set<string>();
+  const matchesStoredDecision = (
+    decisionId: string,
+    trigger: Pick<PendingDecision, "actor_id" | "reason" | "source_event_id">,
+  ): boolean => {
     const stored = database.getDecision(runId, decisionId);
-    if (stored === undefined ||
-        stored.actorId !== decision.actorId ||
-        stored.context.trigger.reason !== decision.trigger.reason ||
-        stored.context.trigger.source_event_id !== decision.trigger.source_event_id) {
-      return undefined;
-    }
-    matched.push(decisionId);
+    return stored !== undefined &&
+      stored.actorId === trigger.actor_id &&
+      stored.context.trigger.reason === trigger.reason &&
+      stored.context.trigger.source_event_id === trigger.source_event_id;
+  };
+  for (const [decisionId, decision] of Object.entries(savedState.runtime.decisions)) {
+    if (!matchesStoredDecision(decisionId, {
+      actor_id: decision.actorId,
+      reason: decision.trigger.reason,
+      source_event_id: decision.trigger.source_event_id,
+    })) return undefined;
+    matched.add(decisionId);
   }
-  return matched.sort((left, right) => left.localeCompare(right));
+
+  if (writerEvidence !== undefined) {
+    type IssueStep = Extract<ReplayStep, { readonly op: "issue" }>;
+    const issues = new Map<string, IssueStep>();
+    const requeuedByKey = new Map<string, IssueStep>();
+    const pendingKeys = new Set(savedState.pendingDecisions
+      .filter((pending) =>
+        pending.source_event_id !== null && isDramaticPendingDecision(pending))
+      .map(dramaticLeaseKey));
+    for (const trace of writerTraces(writerEvidence)) {
+      for (const step of trace.steps) {
+        if (step.op === "issue") {
+          issues.set(step.decision_id, step);
+          continue;
+        }
+        if (step.op !== "close_lease" || !step.requeue) continue;
+        const issue = issues.get(step.decision_id);
+        if (issue === undefined ||
+            issue.trigger.source_event_id === null ||
+            !isDramaticPendingDecision(issue.trigger)) {
+          continue;
+        }
+        const key = dramaticLeaseKey(issue.trigger);
+        if (!pendingKeys.has(key)) continue;
+        const previous = requeuedByKey.get(key);
+        if (previous === undefined || issue.order > previous.order) {
+          requeuedByKey.set(key, issue);
+        }
+      }
+    }
+    for (const issue of requeuedByKey.values()) {
+      if (!matchesStoredDecision(issue.decision_id, issue.trigger)) return undefined;
+      matched.add(issue.decision_id);
+    }
+  }
+
+  return [...matched].sort((left, right) => left.localeCompare(right));
 }
 
 function historicalContinuationAllowed(
@@ -4391,6 +4436,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (writerEvidence === undefined && snapshot.versions.contract_revision === "1.1") {
         writerEvidence = validateVersionedReplay(snapshot).evidence;
       }
+      const savePointWriterEvidence = writerEvidence;
       let restored: EngineState;
       const restoreOptions = {
         rulesetVersion: versions.ruleset_version as RulesetVersion,
@@ -4436,7 +4482,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const savePointLeaseDecisionIds = versions.ruleset_version === "rs_core.1" ||
           !savedStateMatchesSnapshot(savedState, snapshot)
         ? undefined
-        : matchedSavePointLeaseDecisionIds(database, run.runId, savedState);
+        : matchedSavePointLeaseDecisionIds(
+            database,
+            run.runId,
+            savedState,
+            savePointWriterEvidence,
+          );
       database.loadSave(
         run.runId,
         restored,
