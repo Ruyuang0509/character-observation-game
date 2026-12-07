@@ -2269,7 +2269,7 @@ function matchedSavePointLeaseDecisionIds(
       }
     }
     for (const issue of requeuedByKey.values()) {
-      if (!matchesStoredDecision(issue.decision_id, issue.trigger)) return undefined;
+      if (!matchesStoredDecision(issue.decision_id, issue.trigger)) continue;
       matched.add(issue.decision_id);
     }
   }

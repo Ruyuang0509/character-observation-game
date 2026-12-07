@@ -398,6 +398,14 @@ function openLeases(app: CogServer, runId: string): OpenLeaseEntry[] {
   }));
 }
 
+function decisionOutcome(app: CogServer, runId: string, decisionId: string): string | null {
+  const row = app.gameDatabase.raw.prepare(
+    "SELECT outcome FROM decisions WHERE run_id = ? AND decision_id = ?",
+  ).get(runId, decisionId) as { outcome: string | null } | undefined;
+  if (row === undefined) throw new Error("Missing stored decision.");
+  return row.outcome;
+}
+
 async function dispatchActor(
   client: HttpClient,
   runId: string,
@@ -769,6 +777,53 @@ async function measureSharedSource(): Promise<SharedSourceMeasurement> {
       dispatch_by_actor: coldDispatch,
     },
   };
+}
+
+async function portableWithOnlyAzheLeasingSharedSource(): Promise<ImportBody> {
+  const source = await startServer({ decisionGraceTicks: 50 });
+  const run = await createNaturalRun(source, "wld_resume_single_shared_lease", 3, "loc_kitchen");
+  for (let attempt = 0; attempt < 90; attempt += 1) {
+    const advanced = await advanceRun(source, run.runId, run.epoch, 30);
+    expect(advanced.response.status).toBe(200);
+    const state = storedState(source.app, run.runId);
+    const shared = state.events.find((event) =>
+      event.payload.kind === "env_package_arrives" &&
+      event.perceived_by.some((actorId) => actorId === azhe) &&
+      event.perceived_by.some((actorId) => actorId === wenwen));
+    if (shared !== undefined) {
+      expect(shared.event_id).toBe(source109);
+      const leased = await openDecision(source.client, run.runId, run.epoch, azhe);
+      expect(leased.response.status).toBe(201);
+      expect(leased.body.trigger.source_event_id).toBe(shared.event_id);
+      expect((await advanceRun(source, run.runId, run.epoch, 1)).response.status).toBe(200);
+      expect((await advanceRun(source, run.runId, run.epoch, 5)).response.status).toBe(200);
+      const savePoint = await saveAndExport(
+        source,
+        run.runId,
+        run.epoch,
+        "only Azhe leased the shared source",
+      );
+      return savePoint.portable;
+    }
+
+    const handled = new Set<string>();
+    for (const pending of state.pendingDecisions) {
+      if (pending.not_before_tick > state.world.sim_tick || handled.has(pending.actor_id)) continue;
+      handled.add(pending.actor_id);
+      const opened = await openDecision(source.client, run.runId, run.epoch, pending.actor_id);
+      if (opened.response.status !== 201) continue;
+      setupProposalNumber += 1;
+      const submitted = await submitDecision(
+        source.client,
+        run.runId,
+        run.epoch,
+        opened.body,
+        "prp_seeksingleshared" + String(setupProposalNumber).padStart(6, "0"),
+      );
+      expect(submitted.response.status).toBe(200);
+    }
+  }
+  throw new Error("Natural package events did not produce a shared source for Azhe and Wenwen.");
 }
 
 async function measureDrainedSharedSource(
@@ -1391,6 +1446,46 @@ describe("same-run saves made after a load", () => {
       wenwen,
       "secondsharedwenwen",
     )).toEqual(expectedDispatch(wenwen, source109, source113));
+  });
+
+  // Checked test-first on d934228: before the server fix this received
+  // load_invalidated instead of load_discarded.
+  it("discards Wenwen's post-save lease when imported evidence only records Azhe's shared lease", async () => {
+    const imported = await importPortable(await portableWithOnlyAzheLeasingSharedSource());
+    const localSave = await imported.fixture.client.post<{ save_id: string }>(
+      "/v1/runs/" + imported.runId + "/saves",
+      { label: "before Wenwen leases the imported shared source" },
+      imported.epoch,
+    );
+    expect(localSave.response.status).toBe(201);
+
+    const wenwen109 = await openDecision(
+      imported.fixture.client,
+      imported.runId,
+      imported.epoch,
+      wenwen,
+    );
+    expect(wenwen109.response.status).toBe(201);
+    expect(wenwen109.body.trigger.source_event_id).toBe(source109);
+
+    const loaded = await imported.fixture.client.post(
+      "/v1/saves/" + localSave.body.save_id + "/load",
+      {},
+      imported.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(decisionOutcome(imported.fixture.app, imported.runId, wenwen109.body.decision_id))
+      .toBe("load_discarded");
+    expect(await dispatchActors(
+      imported.fixture.client,
+      imported.runId,
+      imported.epoch,
+      [azhe, wenwen],
+      "importedpostsave",
+    )).toEqual({
+      [azhe]: expectedDispatch(azhe, source109),
+      [wenwen]: expectedDispatch(wenwen, source109),
+    });
   });
 });
 
