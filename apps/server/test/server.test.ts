@@ -38,12 +38,16 @@ import {
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
   advance,
+  appendReplayDecisionRecord,
+  appendReplayStep,
   apply,
   canonicalJson,
   createBuiltInSample,
+  createReplayTrace,
   enqueuePendingDecision,
   issueDecision,
   nextEventChainHash,
+  resumeEvidenceFromState,
   runtimeWithPlanCompleteReset,
   sha256,
   stateHash,
@@ -1075,6 +1079,194 @@ function enqueuePowerFlicker(
   const pending = enqueuePowerFlickerForWitnesses(app, runId, [actorId])[0];
   if (pending === undefined) throw new Error("Missing power-flicker trigger.");
   return pending;
+}
+
+interface OrderedPendingView {
+  readonly actor_id: string;
+  readonly reason: PendingDecision["reason"];
+  readonly source_event_id: string | null;
+  readonly not_before_tick: number;
+}
+
+function fullOrderedPending(app: CogServer, runId: string): OrderedPendingView[] {
+  return resumeEvidenceFromState(storedState(app, runId)).pending_decisions.map((pending) => ({
+    actor_id: pending.actor_id,
+    reason: pending.reason,
+    source_event_id: pending.source_event_id,
+    not_before_tick: pending.not_before_tick,
+  }));
+}
+
+interface DecisionDispatchView {
+  readonly status: 201 | 204;
+  readonly actor_id: string;
+  readonly reason: PendingDecision["reason"] | null;
+  readonly source_event_id: string | null;
+}
+
+async function drainActorDecisions(
+  fixture: Fixture,
+  runId: string,
+  epoch: number,
+  actorId: string,
+  proposalPrefix: string,
+): Promise<DecisionDispatchView[]> {
+  const sequence: DecisionDispatchView[] = [];
+  for (let index = 1; index <= 8; index += 1) {
+    const queueBeforeDispatch = fullOrderedPending(fixture.app, runId);
+    const opened = await fixture.client.post<DecisionContext>(
+      "/v1/runs/" + runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+      epoch,
+    );
+    if (opened.response.status === 204) {
+      expect(
+        fullOrderedPending(fixture.app, runId),
+        "204 must coincide with the full pending queue becoming empty",
+      ).toEqual([]);
+      sequence.push({
+        status: 204,
+        actor_id: actorId,
+        reason: null,
+        source_event_id: null,
+      });
+      return sequence;
+    }
+    expect(opened.response.status).toBe(201);
+    sequence.push({
+      status: 201,
+      actor_id: opened.body.actor_id,
+      reason: opened.body.trigger.reason,
+      source_event_id: opened.body.trigger.source_event_id,
+    });
+    const committed = await submit(
+      fixture.client,
+      runId,
+      epoch,
+      opened.body,
+      proposal(opened.body, proposalPrefix + String(index).padStart(2, "0")),
+    );
+    expect(committed.response.status, JSON.stringify(committed.body)).toBe(200);
+    expect(fullOrderedPending(fixture.app, runId)).toEqual(
+      queueBeforeDispatch.filter((pending) =>
+        pending.actor_id !== opened.body.actor_id ||
+        pending.reason !== opened.body.trigger.reason ||
+        pending.source_event_id !== opened.body.trigger.source_event_id),
+    );
+  }
+  throw new Error("Decision queue did not terminate with 204.");
+}
+
+function resumedFlickerEvidence(
+  app: CogServer,
+  runId: string,
+  prefixSnapshot: SaveSnapshot,
+  boundaryState: EngineState,
+  first: PendingDecision,
+  context: DecisionContext,
+  committed?: {
+    readonly proposal: ActionProposal;
+    readonly record: DramaticDecisionRecord;
+  },
+): {
+  readonly kind: "resumed";
+  readonly prefixSnapshot: SaveSnapshot;
+  readonly resumeStart: ResumedLegacyEnvelope["resume_start"];
+  readonly replaySegments: ResumedLegacyEnvelope["replay_segments"];
+} {
+  const stored = app.gameDatabase.getDecision(runId, context.decision_id);
+  if (stored === undefined) throw new Error("Missing flicker decision row.");
+  const { [context.decision_id]: _open, ...otherDecisions } = boundaryState.runtime.decisions;
+  const initial: EngineState = {
+    ...boundaryState,
+    pendingDecisions: [
+      first,
+      ...boundaryState.pendingDecisions.filter((pending) =>
+        pending.actor_id !== first.actor_id ||
+        pending.reason !== first.reason ||
+        pending.source_event_id !== first.source_event_id),
+    ],
+    runtime: { ...boundaryState.runtime, decisions: otherDecisions },
+  };
+  const issued = issueDecision(initial, {
+    actorId: first.actor_id,
+    decisionId: context.decision_id,
+    turnId: stored.order,
+    leaseExpiresAt: new Date(stored.expiresAtMs).toISOString(),
+    trigger: first,
+    maxModelCalls: stored.maxModelCalls,
+    issueProfile: "dramatic",
+    ...(context.semantic_attempt_limit === undefined
+      ? {}
+      : { semanticAttemptLimit: context.semantic_attempt_limit }),
+  });
+  let trace = appendReplayStep(
+    createReplayTrace(initial),
+    {
+      op: "issue",
+      decision_id: context.decision_id,
+      trigger: first,
+      issue_profile: "dramatic",
+      ...(issued.context.semantic_attempt_limit === undefined
+        ? {}
+        : { semantic_attempt_limit: issued.context.semantic_attempt_limit }),
+      order: stored.order,
+      lease_expires_at: new Date(stored.expiresAtMs).toISOString(),
+      max_model_calls: stored.maxModelCalls,
+    },
+    initial,
+    issued.newState,
+  );
+  if (committed !== undefined) {
+    const replayProposal: ActionProposal = {
+      ...structuredClone(committed.proposal),
+      base_state_version: issued.context.base_state_version,
+      context_digest: issued.context.context_digest,
+    };
+    const applied = apply(
+      issued.newState,
+      replayProposal,
+      new SeededRng(issued.newState.world.rng_state),
+    );
+    if (!applied.ok) throw new Error("Flicker replay proposal failed: " + applied.error.code);
+    trace = appendReplayStep(
+      trace,
+      { op: "model", proposal: replayProposal },
+      issued.newState,
+      applied.newState,
+    );
+    trace = appendReplayDecisionRecord(trace, committed.record);
+  }
+  const firstVersion = prefixSnapshot.events[0]?.state_version ??
+    prefixSnapshot.state.state_version;
+  return {
+    kind: "resumed",
+    prefixSnapshot: { ...structuredClone(prefixSnapshot), events: [] },
+    resumeStart: {
+      contract_revision: "1.1",
+      prefix_through_seq: prefixSnapshot.state.last_event_seq,
+      prefix_state_version: prefixSnapshot.state.state_version,
+      prefix_sim_tick: prefixSnapshot.state.sim_tick,
+      prefix_state_hash: prefixSnapshot.state.state_hash,
+      prefix_event_chain_head: prefixSnapshot.event_chain_head,
+      prefix_ruleset_version: prefixSnapshot.versions.ruleset_version,
+      unverified_state_versions: {
+        from: firstVersion,
+        to: prefixSnapshot.state.state_version,
+      },
+    },
+    replaySegments: [trace],
+  };
+}
+
+function installSaveWriterEvidence(
+  app: CogServer,
+  saveId: string,
+  evidence: ReturnType<typeof resumedFlickerEvidence>,
+): void {
+  app.gameDatabase.raw.prepare(
+    "UPDATE saves SET writer_evidence_json = ? WHERE save_id = ?",
+  ).run(JSON.stringify(evidence), saveId);
 }
 
 function seedHistoricalPermits(
@@ -9582,6 +9774,231 @@ describe("Milestone 3 HTTP API", () => {
       targetSequence.push([targetLease.body.actor_id, targetLease.body.trigger, targetLease.body.turn_id]);
     }
     expect(targetSequence).toEqual(sourceSequence);
+  });
+
+  it("preserves scenario D open-lease flickers in 001-002 order across live, load, and portable import", async () => {
+    const source = await startServer();
+    const actorId = "chr_xiaoqing";
+    const run = await createRun(source.client, "wld_resume_order_open_lease");
+    const first = enqueuePowerFlicker(source.app, run.runId, actorId);
+    const opened = await source.client.post<DecisionContext>(
+      "/v1/runs/" + run.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+      run.epoch,
+    );
+    expect(opened.response.status).toBe(201);
+    expect(opened.body.trigger).toEqual({
+      reason: first.reason,
+      source_event_id: first.source_event_id,
+    });
+    const second = enqueuePowerFlicker(source.app, run.runId, actorId);
+    const boundary = storedState(source.app, run.runId);
+    const pendingView = (pending: PendingDecision): OrderedPendingView => ({
+      actor_id: pending.actor_id,
+      reason: pending.reason,
+      source_event_id: pending.source_event_id,
+      not_before_tick: pending.not_before_tick,
+    });
+    const expectedQueue = [pendingView(first), pendingView(second)];
+    expect(fullOrderedPending(source.app, run.runId)).toEqual(expectedQueue);
+
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + run.runId + "/saves",
+      { label: "scenario D open flicker lease" },
+      run.epoch,
+    );
+    expect(saved.response.status).toBe(201);
+    const bare = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    const evidence = resumedFlickerEvidence(
+      source.app,
+      run.runId,
+      bare.body,
+      boundary,
+      first,
+      opened.body,
+    );
+    installSaveWriterEvidence(source.app, saved.body.save_id, evidence);
+    const portable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+
+    const bareTarget = await startServer();
+    const bareImport = await bareTarget.client.post<ErrorResponse>(
+      "/v1/saves/import",
+      bare.body,
+    );
+    expectError(bareImport, "SCHEMA_INVALID", 422);
+    expect(runCount(bareTarget.app)).toBe(0);
+    expect(saveCount(bareTarget.app)).toBe(0);
+
+    const liveSequence = await drainActorDecisions(
+      source,
+      run.runId,
+      run.epoch,
+      actorId,
+      "prp_dlivecase",
+    );
+    const loaded = await source.client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      run.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(fullOrderedPending(source.app, run.runId)).toEqual(expectedQueue);
+    const loadedSequence = await drainActorDecisions(
+      source,
+      run.runId,
+      run.epoch,
+      actorId,
+      "prp_dloadcase",
+    );
+
+    const target = await startServer();
+    const imported = await target.client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      portable.body,
+    );
+    expect(imported.response.status, JSON.stringify(imported.body)).toBe(201);
+    const targetClaim = await target.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    expect(fullOrderedPending(target.app, imported.body.run_id)).toEqual(expectedQueue);
+    const importedSequence = await drainActorDecisions(
+      target,
+      imported.body.run_id,
+      targetClaim.body.run_lock_epoch,
+      actorId,
+      "prp_dimportcase",
+    );
+    const expectedSequence: DecisionDispatchView[] = [
+      { status: 201, actor_id: actorId, reason: "perceived_event", source_event_id: first.source_event_id },
+      { status: 201, actor_id: actorId, reason: "perceived_event", source_event_id: second.source_event_id },
+      { status: 204, actor_id: actorId, reason: null, source_event_id: null },
+    ];
+    expect(liveSequence).toEqual(expectedSequence);
+    expect(loadedSequence).toEqual(expectedSequence);
+    expect(importedSequence).toEqual(expectedSequence);
+  });
+
+  it("preserves scenario E post-commit flicker queue across live, load, and portable import", async () => {
+    const source = await startServer();
+    const actorId = "chr_xiaoqing";
+    const run = await createRun(source.client, "wld_resume_order_committed_lease");
+    const first = enqueuePowerFlicker(source.app, run.runId, actorId);
+    const opened = await source.client.post<DecisionContext>(
+      "/v1/runs/" + run.runId + "/decisions",
+      { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+      run.epoch,
+    );
+    expect(opened.response.status).toBe(201);
+    const second = enqueuePowerFlicker(source.app, run.runId, actorId);
+    const prefixBoundary = storedState(source.app, run.runId);
+    const prefixSave = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + run.runId + "/saves",
+      { label: "scenario E replay prefix" },
+      run.epoch,
+    );
+    const prefix = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + prefixSave.body.save_id + "/export",
+    );
+
+    const firstProposal = proposal(opened.body, "prp_ecommitcase01");
+    const firstCommit = await submit(
+      source.client,
+      run.runId,
+      run.epoch,
+      opened.body,
+      firstProposal,
+    );
+    expect(firstCommit.response.status, JSON.stringify(firstCommit.body)).toBe(200);
+    const resolved = source.app.gameDatabase.getDecision(run.runId, opened.body.decision_id);
+    if (resolved?.outcome !== "model" || resolved.outcomeJson === null) {
+      throw new Error("Missing committed flicker decision record.");
+    }
+    const record = resolved.outcomeJson as DramaticDecisionRecord;
+    const expectedQueue: OrderedPendingView[] = [{
+      actor_id: second.actor_id,
+      reason: second.reason,
+      source_event_id: second.source_event_id,
+      not_before_tick: second.not_before_tick,
+    }];
+    expect(fullOrderedPending(source.app, run.runId)).toEqual(expectedQueue);
+
+    const saved = await source.client.post<{ save_id: string }>(
+      "/v1/runs/" + run.runId + "/saves",
+      { label: "scenario E committed first flicker" },
+      run.epoch,
+    );
+    const bare = await source.client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    const evidence = resumedFlickerEvidence(
+      source.app,
+      run.runId,
+      prefix.body,
+      prefixBoundary,
+      first,
+      opened.body,
+      { proposal: firstProposal, record },
+    );
+    installSaveWriterEvidence(source.app, saved.body.save_id, evidence);
+    const portable = await source.client.json<ResumedLegacyEnvelope>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
+    );
+    expect(portable.response.status).toBe(200);
+
+    const liveSequence = await drainActorDecisions(
+      source,
+      run.runId,
+      run.epoch,
+      actorId,
+      "prp_elivecase",
+    );
+    const loaded = await source.client.post(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      run.epoch,
+    );
+    expect(loaded.response.status).toBe(200);
+    expect(fullOrderedPending(source.app, run.runId)).toEqual(expectedQueue);
+    const loadedSequence = await drainActorDecisions(
+      source,
+      run.runId,
+      run.epoch,
+      actorId,
+      "prp_eloadcase",
+    );
+
+    const target = await startServer();
+    const imported = await target.client.post<{ run_id: string }>(
+      "/v1/saves/import",
+      portable.body,
+    );
+    expect(imported.response.status, JSON.stringify(imported.body)).toBe(201);
+    const targetClaim = await target.client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + imported.body.run_id + "/claim",
+      {},
+    );
+    expect(fullOrderedPending(target.app, imported.body.run_id)).toEqual(expectedQueue);
+    const importedSequence = await drainActorDecisions(
+      target,
+      imported.body.run_id,
+      targetClaim.body.run_lock_epoch,
+      actorId,
+      "prp_eimportcase",
+    );
+    const expectedSequence: DecisionDispatchView[] = [
+      { status: 201, actor_id: actorId, reason: "perceived_event", source_event_id: second.source_event_id },
+      { status: 204, actor_id: actorId, reason: null, source_event_id: null },
+    ];
+    expect(liveSequence).toEqual(expectedSequence);
+    expect(loadedSequence).toEqual(expectedSequence);
+    expect(importedSequence).toEqual(expectedSequence);
+    expect(bare.body.versions.contract_revision).toBeUndefined();
   });
 
   it("cross-review finding 1: production negotiates paid dispatch only for the requesting upgraded tab", async () => {
