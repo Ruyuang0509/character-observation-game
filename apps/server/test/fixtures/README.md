@@ -12,9 +12,13 @@ SHA-256: `1219290cb2c5c7f7af1bd7f8bf92321df315cc68d7aeda490ea07a517ce393b0`
 
 The archive was produced by the capture-only test invoked from
 `node tools/legacy-baseline/generate-resume-order-fixture.mjs`. The generator
-refuses to overwrite an existing archive. Run and decision IDs come from the
-server, so replacing the archival response intentionally requires updating
-both this digest and the characterization table.
+first compares the complete `apps/server/src` and `packages` file set and Git
+blob hashes with `076e4d8`, using only read-only `git ls-tree` and
+`git hash-object` commands. It refuses to run unless those server and package
+sources are byte-identical to that baseline, and it also refuses to overwrite
+an existing archive. Run and decision IDs come from the server, so replacing
+the archival response intentionally requires updating both this digest and the
+characterization table.
 
 ## `bec591a` core load baseline
 

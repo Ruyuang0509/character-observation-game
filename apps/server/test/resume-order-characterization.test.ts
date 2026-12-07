@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -18,7 +18,6 @@ import type {
 import {
   BUILT_IN_PROFILES,
   BUILT_IN_WORLD_CONFIG,
-  resumeEvidenceFromState,
   type EngineState,
 } from "@cog/engine";
 import {
@@ -39,14 +38,6 @@ class HttpClient {
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl;
-  }
-
-  sessionCookie(): string | undefined {
-    return this.cookie;
-  }
-
-  useSessionCookie(cookie: string): void {
-    this.cookie = cookie;
   }
 
   async raw(path: string, init: RequestInit = {}): Promise<Response> {
@@ -79,21 +70,16 @@ class HttpClient {
 interface ServerFixture {
   readonly app: CogServer;
   readonly client: HttpClient;
-  readonly databasePath: string;
   readonly directory: string;
-  readonly options: Omit<ServerOptions, "databasePath">;
 }
 
 const fixtures: ServerFixture[] = [];
 
 async function startServer(
   options: Omit<ServerOptions, "databasePath"> = {},
-  databasePath?: string,
 ): Promise<ServerFixture> {
-  const directory = databasePath === undefined
-    ? await mkdtemp(join(tmpdir(), "cog-resume-order-"))
-    : resolve(databasePath, "..");
-  const path = databasePath ?? join(directory, "game.sqlite");
+  const directory = await mkdtemp(join(tmpdir(), "cog-resume-order-"));
+  const path = join(directory, "game.sqlite");
   const app = await createServer({ ...options, databasePath: path });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const address = app.server.address();
@@ -101,9 +87,7 @@ async function startServer(
   const fixture = {
     app,
     client: new HttpClient("http://127.0.0.1:" + address.port),
-    databasePath: path,
     directory,
-    options,
   };
   fixtures.push(fixture);
   return fixture;
@@ -391,12 +375,26 @@ interface DispatchEntry {
   readonly source_event_id: string | null;
 }
 
+interface OpenLeaseEntry {
+  readonly actor_id: string;
+  readonly source_event_id: string | null;
+  readonly issued_tick: number;
+}
+
 function pendingQueue(app: CogServer, runId: string): QueueEntry[] {
-  return resumeEvidenceFromState(storedState(app, runId)).pending_decisions.map((pending) => ({
+  return storedState(app, runId).pendingDecisions.map((pending) => ({
     actor_id: pending.actor_id,
     reason: pending.reason,
     source_event_id: pending.source_event_id,
     not_before_tick: pending.not_before_tick,
+  }));
+}
+
+function openLeases(app: CogServer, runId: string): OpenLeaseEntry[] {
+  return app.gameDatabase.openDecisions(runId).map((decision) => ({
+    actor_id: decision.actorId,
+    source_event_id: decision.sourceEventId,
+    issued_tick: decision.issuedTick,
   }));
 }
 
@@ -453,34 +451,14 @@ async function dispatchActors(
   return result;
 }
 
-interface SavePointBranches {
-  readonly uninterrupted: ServerFixture;
-  readonly sameRun: ServerFixture;
-}
-
-async function branchSavedDatabase(source: ServerFixture): Promise<SavePointBranches> {
-  const cookie = source.client.sessionCookie();
-  if (cookie === undefined) throw new Error("Expected the source session cookie.");
-  await source.app.close();
-  const sameRunDirectory = await mkdtemp(join(tmpdir(), "cog-resume-order-branch-"));
-  const sameRunPath = join(sameRunDirectory, "game.sqlite");
-  await copyFile(source.databasePath, sameRunPath);
-  const uninterrupted = await startServer(source.options, source.databasePath);
-  uninterrupted.client.useSessionCookie(cookie);
-  const sameRun = await startServer(source.options, sameRunPath);
-  sameRun.client.useSessionCookie(cookie);
-  return { uninterrupted, sameRun };
-}
-
 interface ExportedSavePoint {
   readonly runId: string;
   readonly saveId: string;
   readonly bare: SaveSnapshot;
   readonly portable: ImportBody;
-  readonly branches: SavePointBranches;
 }
 
-async function saveAndBranch(
+async function saveAndExport(
   source: ServerFixture,
   runId: string,
   epoch: number,
@@ -505,7 +483,6 @@ async function saveAndBranch(
     saveId: saved.body.save_id,
     bare: bare.body,
     portable: portable.body,
-    branches: await branchSavedDatabase(source),
   };
 }
 
@@ -560,6 +537,7 @@ async function importPortable(body: ImportBody): Promise<{
 
 interface PathMeasurement {
   readonly pending_queue: readonly QueueEntry[];
+  readonly open_leases: readonly OpenLeaseEntry[];
   readonly dispatch: readonly DispatchEntry[];
 }
 
@@ -571,10 +549,15 @@ interface ThreePathMeasurement {
   readonly drained_then_same_run_load?: PathMeasurement;
 }
 
-async function measureScenarioDOrE(kind: "D" | "E"): Promise<ThreePathMeasurement> {
+interface ScenarioDOrESavePoint {
+  readonly source: ServerFixture;
+  readonly boundary: NaturalBoundary;
+  readonly savePoint: ExportedSavePoint;
+}
+
+async function prepareScenarioDOrE(kind: "D" | "E"): Promise<ScenarioDOrESavePoint> {
   const source = await startServer({ decisionGraceTicks: 50 });
   const boundary = await findNaturalBoundary(source, "wld_resume_order_" + kind.toLowerCase());
-  const actorId = boundary.actorId;
   if (kind === "E") {
     const committed = await submitDecision(
       source.client,
@@ -585,64 +568,75 @@ async function measureScenarioDOrE(kind: "D" | "E"): Promise<ThreePathMeasuremen
     );
     expect(committed.response.status).toBe(200);
   }
-  const savePoint = await saveAndBranch(
+  return {
     source,
-    boundary.runId,
-    boundary.epoch,
-    "resume-order scenario " + kind,
-  );
-  const bareImport = await recordBareImport(savePoint.bare);
+    boundary,
+    savePoint: await saveAndExport(
+      source,
+      boundary.runId,
+      boundary.epoch,
+      "resume-order scenario " + kind,
+    ),
+  };
+}
 
-  const uninterruptedEpoch = await claimRun(
-    savePoint.branches.uninterrupted.client,
-    savePoint.runId,
-  );
-  const uninterruptedQueue = pendingQueue(savePoint.branches.uninterrupted.app, savePoint.runId);
+async function measureScenarioDOrE(kind: "D" | "E"): Promise<ThreePathMeasurement> {
+  const live = await prepareScenarioDOrE(kind);
+  const actorId = live.boundary.actorId;
+  const bareImport = await recordBareImport(live.savePoint.bare);
+
+  const uninterruptedQueue = pendingQueue(live.source.app, live.boundary.runId);
+  const uninterruptedOpenLeases = openLeases(live.source.app, live.boundary.runId);
   const uninterruptedDispatch = await dispatchActor(
-    savePoint.branches.uninterrupted.client,
-    savePoint.runId,
-    uninterruptedEpoch,
+    live.source.client,
+    live.boundary.runId,
+    live.boundary.epoch,
     actorId,
     "resume" + kind.toLowerCase() + "live",
   );
   let drainedThenLoaded: PathMeasurement | undefined;
   if (kind === "D") {
-    const loadedAfterDrain = await savePoint.branches.uninterrupted.client.post(
-      "/v1/saves/" + savePoint.saveId + "/load",
+    const loadedAfterDrain = await live.source.client.post(
+      "/v1/saves/" + live.savePoint.saveId + "/load",
       {},
-      uninterruptedEpoch,
+      live.boundary.epoch,
     );
     expect(loadedAfterDrain.response.status).toBe(200);
     drainedThenLoaded = {
-      pending_queue: pendingQueue(savePoint.branches.uninterrupted.app, savePoint.runId),
+      pending_queue: pendingQueue(live.source.app, live.boundary.runId),
+      open_leases: openLeases(live.source.app, live.boundary.runId),
       dispatch: await dispatchActor(
-        savePoint.branches.uninterrupted.client,
-        savePoint.runId,
-        uninterruptedEpoch,
+        live.source.client,
+        live.boundary.runId,
+        live.boundary.epoch,
         actorId,
         "resumeddrainload",
       ),
     };
   }
 
-  const sameRunEpoch = await claimRun(savePoint.branches.sameRun.client, savePoint.runId);
-  const loaded = await savePoint.branches.sameRun.client.post(
-    "/v1/saves/" + savePoint.saveId + "/load",
+  // The live run has been mutated by dispatch. Recreate the same deterministic
+  // boundary through HTTP, then load immediately on that original server.
+  const sameRun = await prepareScenarioDOrE(kind);
+  const loaded = await sameRun.source.client.post(
+    "/v1/saves/" + sameRun.savePoint.saveId + "/load",
     {},
-    sameRunEpoch,
+    sameRun.boundary.epoch,
   );
   expect(loaded.response.status).toBe(200);
-  const sameRunQueue = pendingQueue(savePoint.branches.sameRun.app, savePoint.runId);
+  const sameRunQueue = pendingQueue(sameRun.source.app, sameRun.boundary.runId);
+  const sameRunOpenLeases = openLeases(sameRun.source.app, sameRun.boundary.runId);
   const sameRunDispatch = await dispatchActor(
-    savePoint.branches.sameRun.client,
-    savePoint.runId,
-    sameRunEpoch,
+    sameRun.source.client,
+    sameRun.boundary.runId,
+    sameRun.boundary.epoch,
     actorId,
     "resume" + kind.toLowerCase() + "load",
   );
 
-  const cold = await importPortable(savePoint.portable);
+  const cold = await importPortable(live.savePoint.portable);
   const coldQueue = pendingQueue(cold.fixture.app, cold.runId);
+  const coldOpenLeases = openLeases(cold.fixture.app, cold.runId);
   const coldDispatch = await dispatchActor(
     cold.fixture.client,
     cold.runId,
@@ -652,11 +646,20 @@ async function measureScenarioDOrE(kind: "D" | "E"): Promise<ThreePathMeasuremen
   );
   return {
     bare_import: bareImport,
-    uninterrupted: { pending_queue: uninterruptedQueue, dispatch: uninterruptedDispatch },
-    same_run_load: { pending_queue: sameRunQueue, dispatch: sameRunDispatch },
+    uninterrupted: {
+      pending_queue: uninterruptedQueue,
+      open_leases: uninterruptedOpenLeases,
+      dispatch: uninterruptedDispatch,
+    },
+    same_run_load: {
+      pending_queue: sameRunQueue,
+      open_leases: sameRunOpenLeases,
+      dispatch: sameRunDispatch,
+    },
     cold_portable_import: {
       import_status: cold.status,
       pending_queue: coldQueue,
+      open_leases: coldOpenLeases,
       dispatch: coldDispatch,
     },
     ...(drainedThenLoaded === undefined ? {} : { drained_then_same_run_load: drainedThenLoaded }),
@@ -665,6 +668,7 @@ async function measureScenarioDOrE(kind: "D" | "E"): Promise<ThreePathMeasuremen
 
 interface SharedSourcePath {
   readonly pending_queue: readonly QueueEntry[];
+  readonly open_leases: readonly OpenLeaseEntry[];
   readonly dispatch_by_actor: Readonly<Record<string, readonly DispatchEntry[]>>;
 }
 
@@ -675,49 +679,63 @@ interface SharedSourceMeasurement {
   readonly cold_portable_import: SharedSourcePath & { readonly import_status: number };
 }
 
-async function measureSharedSource(): Promise<SharedSourceMeasurement> {
+interface SharedSourceSavePoint {
+  readonly source: ServerFixture;
+  readonly boundary: SharedNaturalBoundary;
+  readonly savePoint: ExportedSavePoint;
+}
+
+async function prepareSharedSource(): Promise<SharedSourceSavePoint> {
   const source = await startServer({ decisionGraceTicks: 50 });
   const boundary = await findSharedNaturalBoundary(source, "wld_resume_shared_source");
-  const actors = boundary.actorIds;
-  const savePoint = await saveAndBranch(
+  return {
     source,
-    boundary.runId,
-    boundary.epoch,
-    "two witnesses with a shared open source",
-  );
-  const bareImport = await recordBareImport(savePoint.bare);
+    boundary,
+    savePoint: await saveAndExport(
+      source,
+      boundary.runId,
+      boundary.epoch,
+      "two witnesses with a shared open source",
+    ),
+  };
+}
 
-  const uninterruptedEpoch = await claimRun(
-    savePoint.branches.uninterrupted.client,
-    savePoint.runId,
-  );
-  const uninterruptedQueue = pendingQueue(savePoint.branches.uninterrupted.app, savePoint.runId);
+async function measureSharedSource(): Promise<SharedSourceMeasurement> {
+  const live = await prepareSharedSource();
+  const actors = live.boundary.actorIds;
+  const bareImport = await recordBareImport(live.savePoint.bare);
+
+  const uninterruptedQueue = pendingQueue(live.source.app, live.boundary.runId);
+  const uninterruptedOpenLeases = openLeases(live.source.app, live.boundary.runId);
   const uninterruptedDispatch = await dispatchActors(
-    savePoint.branches.uninterrupted.client,
-    savePoint.runId,
-    uninterruptedEpoch,
+    live.source.client,
+    live.boundary.runId,
+    live.boundary.epoch,
     actors,
     "sharedlive",
   );
 
-  const sameRunEpoch = await claimRun(savePoint.branches.sameRun.client, savePoint.runId);
-  const loaded = await savePoint.branches.sameRun.client.post(
-    "/v1/saves/" + savePoint.saveId + "/load",
+  const sameRun = await prepareSharedSource();
+  expect(sameRun.boundary.actorIds).toEqual(actors);
+  const loaded = await sameRun.source.client.post(
+    "/v1/saves/" + sameRun.savePoint.saveId + "/load",
     {},
-    sameRunEpoch,
+    sameRun.boundary.epoch,
   );
   expect(loaded.response.status).toBe(200);
-  const sameRunQueue = pendingQueue(savePoint.branches.sameRun.app, savePoint.runId);
+  const sameRunQueue = pendingQueue(sameRun.source.app, sameRun.boundary.runId);
+  const sameRunOpenLeases = openLeases(sameRun.source.app, sameRun.boundary.runId);
   const sameRunDispatch = await dispatchActors(
-    savePoint.branches.sameRun.client,
-    savePoint.runId,
-    sameRunEpoch,
+    sameRun.source.client,
+    sameRun.boundary.runId,
+    sameRun.boundary.epoch,
     actors,
     "sharedload",
   );
 
-  const cold = await importPortable(savePoint.portable);
+  const cold = await importPortable(live.savePoint.portable);
   const coldQueue = pendingQueue(cold.fixture.app, cold.runId);
+  const coldOpenLeases = openLeases(cold.fixture.app, cold.runId);
   const coldDispatch = await dispatchActors(
     cold.fixture.client,
     cold.runId,
@@ -729,12 +747,18 @@ async function measureSharedSource(): Promise<SharedSourceMeasurement> {
     bare_import: bareImport,
     uninterrupted: {
       pending_queue: uninterruptedQueue,
+      open_leases: uninterruptedOpenLeases,
       dispatch_by_actor: uninterruptedDispatch,
     },
-    same_run_load: { pending_queue: sameRunQueue, dispatch_by_actor: sameRunDispatch },
+    same_run_load: {
+      pending_queue: sameRunQueue,
+      open_leases: sameRunOpenLeases,
+      dispatch_by_actor: sameRunDispatch,
+    },
     cold_portable_import: {
       import_status: cold.status,
       pending_queue: coldQueue,
+      open_leases: coldOpenLeases,
       dispatch_by_actor: coldDispatch,
     },
   };
@@ -750,11 +774,13 @@ interface DoubleExpiryMeasurement {
     readonly second_export: number;
     readonly second_import: number;
   };
-  readonly open_leases_before_advance: number;
-  readonly open_leases_after_advance: number;
+  readonly open_leases_before_advance: readonly OpenLeaseEntry[];
+  readonly open_leases_after_advance: readonly OpenLeaseEntry[];
   readonly after_advance_queue: readonly QueueEntry[];
   readonly first_import_queue: readonly QueueEntry[];
+  readonly first_import_open_leases: readonly OpenLeaseEntry[];
   readonly second_import_queue: readonly QueueEntry[];
+  readonly second_import_open_leases: readonly OpenLeaseEntry[];
   readonly second_import_dispatch_by_actor: Readonly<Record<string, readonly DispatchEntry[]>>;
 }
 
@@ -764,17 +790,13 @@ async function measureDoubleExpiry(): Promise<DoubleExpiryMeasurement> {
   const options = { clock, leaseSeconds: 60, decisionGraceTicks: 50 } as const;
   const source = await startServer(options);
   const boundary = await findSharedNaturalBoundary(source, "wld_resume_double_expiry");
-  const beforeCount = Object.keys(
-    storedState(source.app, boundary.runId).runtime.decisions,
-  ).length;
-  expect(beforeCount).toBe(2);
+  const beforeLeases = openLeases(source.app, boundary.runId);
+  expect(beforeLeases).toHaveLength(2);
   now += 61_000;
   const advanced = await advanceRun(source, boundary.runId, boundary.epoch, 1);
   expect(advanced.response.status).toBe(200);
-  const afterCount = Object.keys(
-    storedState(source.app, boundary.runId).runtime.decisions,
-  ).length;
-  expect(afterCount).toBe(0);
+  const afterLeases = openLeases(source.app, boundary.runId);
+  expect(afterLeases).toHaveLength(0);
   const afterAdvanceQueue = pendingQueue(source.app, boundary.runId);
 
   const firstSave = await source.client.post<{ save_id: string }>(
@@ -794,6 +816,7 @@ async function measureDoubleExpiry(): Promise<DoubleExpiryMeasurement> {
   );
   expect(firstImport.response.status).toBe(201);
   const firstQueue = pendingQueue(firstTarget.app, firstImport.body.run_id);
+  const firstOpenLeases = openLeases(firstTarget.app, firstImport.body.run_id);
   const firstEpoch = await claimRun(firstTarget.client, firstImport.body.run_id);
   const secondSave = await firstTarget.client.post<{ save_id: string }>(
     "/v1/runs/" + firstImport.body.run_id + "/saves",
@@ -812,6 +835,7 @@ async function measureDoubleExpiry(): Promise<DoubleExpiryMeasurement> {
   );
   expect(secondImport.response.status).toBe(201);
   const secondQueue = pendingQueue(secondTarget.app, secondImport.body.run_id);
+  const secondOpenLeases = openLeases(secondTarget.app, secondImport.body.run_id);
   const secondEpoch = await claimRun(secondTarget.client, secondImport.body.run_id);
   return {
     statuses: {
@@ -823,11 +847,13 @@ async function measureDoubleExpiry(): Promise<DoubleExpiryMeasurement> {
       second_export: secondExport.response.status,
       second_import: secondImport.response.status,
     },
-    open_leases_before_advance: beforeCount,
-    open_leases_after_advance: afterCount,
+    open_leases_before_advance: beforeLeases,
+    open_leases_after_advance: afterLeases,
     after_advance_queue: afterAdvanceQueue,
     first_import_queue: firstQueue,
+    first_import_open_leases: firstOpenLeases,
     second_import_queue: secondQueue,
+    second_import_open_leases: secondOpenLeases,
     second_import_dispatch_by_actor: await dispatchActors(
       secondTarget.client,
       secondImport.body.run_id,
@@ -898,9 +924,11 @@ interface ArchivedFixtureMeasurement {
   readonly sha256: string;
   readonly first_import_status: number;
   readonly first_import_queue: readonly QueueEntry[];
+  readonly first_import_open_leases: readonly OpenLeaseEntry[];
   readonly first_import_dispatch: readonly DispatchEntry[];
   readonly second_import_status: number;
   readonly second_import_queue: readonly QueueEntry[];
+  readonly second_import_open_leases: readonly OpenLeaseEntry[];
   readonly second_import_dispatch: readonly DispatchEntry[];
 }
 
@@ -911,6 +939,7 @@ async function measureArchivedFixture(): Promise<ArchivedFixtureMeasurement> {
   const firstImport = await first.client.post<{ run_id: string }>("/v1/saves/import", body);
   expect(firstImport.response.status).toBe(201);
   const firstQueue = pendingQueue(first.app, firstImport.body.run_id);
+  const firstOpenLeases = openLeases(first.app, firstImport.body.run_id);
   const firstEpoch = await claimRun(first.client, firstImport.body.run_id);
   const resaved = await first.client.post<{ save_id: string }>(
     "/v1/runs/" + firstImport.body.run_id + "/saves",
@@ -936,6 +965,7 @@ async function measureArchivedFixture(): Promise<ArchivedFixtureMeasurement> {
   );
   expect(secondImport.response.status).toBe(201);
   const secondQueue = pendingQueue(second.app, secondImport.body.run_id);
+  const secondOpenLeases = openLeases(second.app, secondImport.body.run_id);
   const secondEpoch = await claimRun(second.client, secondImport.body.run_id);
   const secondDispatch = await dispatchActor(
     second.client,
@@ -948,9 +978,11 @@ async function measureArchivedFixture(): Promise<ArchivedFixtureMeasurement> {
     sha256: createHash("sha256").update(bytes).digest("hex"),
     first_import_status: firstImport.response.status,
     first_import_queue: firstQueue,
+    first_import_open_leases: firstOpenLeases,
     first_import_dispatch: firstDispatch,
     second_import_status: secondImport.response.status,
     second_import_queue: secondQueue,
+    second_import_open_leases: secondOpenLeases,
     second_import_dispatch: secondDispatch,
   };
 }
@@ -980,6 +1012,18 @@ function expectedDispatch(actorId: string, ...sourceEventIds: string[]): Dispatc
   ];
 }
 
+function expectedLease(
+  actorId: string,
+  sourceEventId: string,
+  issuedTick: number,
+): OpenLeaseEntry {
+  return {
+    actor_id: actorId,
+    source_event_id: sourceEventId,
+    issued_tick: issuedTick,
+  };
+}
+
 const acceptedBareImport: BareImportResult = {
   status: 201,
   error_code: null,
@@ -1007,6 +1051,12 @@ const sharedSecondQueue = [
   expectedQueue(azhe, source113, 1303),
   expectedQueue(wenwen, source113, 1304),
 ];
+const noOpenLeases: readonly OpenLeaseEntry[] = [];
+const dOpenLeases = [expectedLease(wenwen, source060, 1276)];
+const sharedOpenLeases = [
+  expectedLease(azhe, source109, 1300),
+  expectedLease(wenwen, source109, 1301),
+];
 
 // Captured through the real HTTP routes on the ticket's 076e4d8 baseline.
 // Every path is kept in one exported table so intentional differences are reviewable.
@@ -1015,20 +1065,24 @@ export const RESUME_ORDER_076E4D8 = {
     D: {
       bare_import: acceptedBareImport,
       uninterrupted: {
-        pending_queue: dQueue,
+        pending_queue: eQueue,
+        open_leases: dOpenLeases,
         dispatch: expectedDispatch(wenwen, source060, source061),
       },
       same_run_load: {
         pending_queue: dQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source060, source061),
       },
       cold_portable_import: {
         import_status: 201,
         pending_queue: eQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source061),
       },
       drained_then_same_run_load: {
         pending_queue: dQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source060),
       },
     },
@@ -1036,15 +1090,18 @@ export const RESUME_ORDER_076E4D8 = {
       bare_import: acceptedBareImport,
       uninterrupted: {
         pending_queue: eQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source061),
       },
       same_run_load: {
         pending_queue: eQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source061),
       },
       cold_portable_import: {
         import_status: 201,
         pending_queue: eQueue,
+        open_leases: noOpenLeases,
         dispatch: expectedDispatch(wenwen, source061),
       },
     },
@@ -1052,7 +1109,8 @@ export const RESUME_ORDER_076E4D8 = {
   shared_source: {
     bare_import: acceptedBareImport,
     uninterrupted: {
-      pending_queue: sharedQueue,
+      pending_queue: sharedSecondQueue,
+      open_leases: sharedOpenLeases,
       dispatch_by_actor: {
         [azhe]: expectedDispatch(azhe, source109, source113),
         [wenwen]: expectedDispatch(wenwen, source109, source113),
@@ -1060,6 +1118,7 @@ export const RESUME_ORDER_076E4D8 = {
     },
     same_run_load: {
       pending_queue: sharedQueue,
+      open_leases: noOpenLeases,
       dispatch_by_actor: {
         [azhe]: expectedDispatch(azhe, source109, source113),
         [wenwen]: expectedDispatch(wenwen, source109, source113),
@@ -1068,6 +1127,7 @@ export const RESUME_ORDER_076E4D8 = {
     cold_portable_import: {
       import_status: 201,
       pending_queue: sharedSecondQueue,
+      open_leases: noOpenLeases,
       dispatch_by_actor: {
         [azhe]: expectedDispatch(azhe, source113),
         [wenwen]: expectedDispatch(wenwen, source113),
@@ -1084,11 +1144,13 @@ export const RESUME_ORDER_076E4D8 = {
       second_export: 200,
       second_import: 201,
     },
-    open_leases_before_advance: 2,
-    open_leases_after_advance: 0,
+    open_leases_before_advance: sharedOpenLeases,
+    open_leases_after_advance: noOpenLeases,
     after_advance_queue: sharedSecondQueue,
     first_import_queue: sharedSecondQueue,
+    first_import_open_leases: noOpenLeases,
     second_import_queue: sharedSecondQueue,
+    second_import_open_leases: noOpenLeases,
     second_import_dispatch_by_actor: {
       [azhe]: expectedDispatch(azhe, source113),
       [wenwen]: expectedDispatch(wenwen, source113),
@@ -1098,9 +1160,11 @@ export const RESUME_ORDER_076E4D8 = {
     sha256: "1219290cb2c5c7f7af1bd7f8bf92321df315cc68d7aeda490ea07a517ce393b0",
     first_import_status: 201,
     first_import_queue: [],
+    first_import_open_leases: noOpenLeases,
     first_import_dispatch: expectedDispatch(wenwen),
     second_import_status: 201,
     second_import_queue: [],
+    second_import_open_leases: noOpenLeases,
     second_import_dispatch: expectedDispatch(wenwen),
   },
 } as const;
@@ -1110,9 +1174,8 @@ const capture = process.env["COG_CAPTURE_RESUME_ORDER"] === "1";
 function assertOrCapture(name: string, actual: unknown, expected: unknown): void {
   if (capture) {
     console.log("RESUME_ORDER_CAPTURE " + name + " " + JSON.stringify(actual, null, 2));
-  } else {
-    expect(actual).toEqual(expected);
   }
+  expect(actual).toEqual(expected);
 }
 
 describe("076e4d8 resume-order characterization", () => {
