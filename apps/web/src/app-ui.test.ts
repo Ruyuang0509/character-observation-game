@@ -18,6 +18,7 @@ import {
   isEventLogNearBottom,
   playbackStatusTransition,
   presentRestoreIssue,
+  providerModeControl,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
   textOnlyPlaybackEntries,
@@ -266,6 +267,32 @@ describe("observation start eligibility", () => {
 
   it("rejects continue after a background pause during replay", () => {
     expect(isObservationStartEligible({ ...ELIGIBLE, replaying: true })).toBe(false);
+  });
+});
+
+describe("provider mode control", () => {
+  it.each([
+    ["mock", "anthropic", "Claude"],
+    ["anthropic", "mock", "模擬"],
+  ] as const)(
+    "locks a loaded %s run and offers an explicit new %s run",
+    (current, target, targetLabel) => {
+      const control = providerModeControl(current, true);
+
+      expect(control.locked).toBe(true);
+      expect(control.switchTarget).toBe(target);
+      expect(control.explanation).toContain("固定使用");
+      expect(control.switchActionLabel).toBe(`改用${targetLabel}並建立新遊戲局`);
+    },
+  );
+
+  it("keeps the selector editable before a run is loaded", () => {
+    expect(providerModeControl("mock", false)).toEqual({
+      locked: false,
+      switchTarget: null,
+      explanation: null,
+      switchActionLabel: null,
+    });
   });
 });
 

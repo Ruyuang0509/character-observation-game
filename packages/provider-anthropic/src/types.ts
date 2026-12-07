@@ -56,6 +56,7 @@ export type PermitRefusalReason =
   | "authorization_mismatch"
   | "insufficient_bound"
   | "invalid_identity"
+  | "repair_too_large"
   | "pricing_unavailable";
 
 export interface PermitRefusal {

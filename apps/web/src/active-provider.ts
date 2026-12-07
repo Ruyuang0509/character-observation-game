@@ -1,4 +1,5 @@
 import type { DecisionContext } from "@cog/contracts";
+import type { ProposalProvider as AnthropicProposalProvider } from "@cog/provider-anthropic";
 
 import type {
   ProposalProvider,
@@ -10,9 +11,9 @@ import type {
 
 /** Stable scheduler dependency whose delegate can be changed from the settings panel. */
 export class ActiveProvider implements ProposalProvider {
-  #delegate: ProposalProvider;
+  #delegate: ProposalProvider | AnthropicProposalProvider;
 
-  constructor(initial: ProposalProvider) {
+  constructor(initial: ProposalProvider | AnthropicProposalProvider) {
     this.#delegate = initial;
   }
 
@@ -24,7 +25,7 @@ export class ActiveProvider implements ProposalProvider {
     return this.#delegate.rateLimits;
   }
 
-  select(provider: ProposalProvider): void {
+  select(provider: ProposalProvider | AnthropicProposalProvider): void {
     this.#delegate = provider;
   }
 
@@ -33,6 +34,11 @@ export class ActiveProvider implements ProposalProvider {
     repair?: RepairInstruction,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResult> {
-    return await this.#delegate.request(context, repair, options);
+    const request = this.#delegate.request as unknown as (
+      requestContext: DecisionContext,
+      requestRepair?: RepairInstruction,
+      requestOptions?: ProviderRequestOptions,
+    ) => Promise<ProviderResult>;
+    return await request.call(this.#delegate, context, repair, options);
   }
 }
