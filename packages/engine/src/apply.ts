@@ -96,13 +96,15 @@ function releaseAction(
   const event = emit(draft, {
     type: "action_interrupted",
     actorId: characterId,
-    payload: {
-      action_type: character.current_action.action_type,
-      position: { ...settledCharacter.position },
-      path: [{ ...settledCharacter.position }],
-      end_tick: draft.world.sim_tick,
-      ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
-    },
+    payload: draft.runtime.rulesetVersion === "rs_core.1"
+      ? { action_type: character.current_action.action_type }
+      : {
+          action_type: character.current_action.action_type,
+          position: { ...settledCharacter.position },
+          path: [{ ...settledCharacter.position }],
+          end_tick: draft.world.sim_tick,
+          ticks_per_tile: draft.worldConfig.time.ticks_per_tile,
+        },
     source: "rule",
     decisionId,
     proposalId,
@@ -384,6 +386,7 @@ export function apply(
     : options.proposalId;
   const oldEventCount = state.events.length;
   const draft = beginBatch(state);
+  const legacyCore = draft.runtime.rulesetVersion === "rs_core.1";
   draft.runtime = runtimeWithCommittedPlanComplete(
     draft,
     validated.decision.trigger,
@@ -397,8 +400,8 @@ export function apply(
       [],
       validated.proposal.decision_id,
       committedProposalId,
-      false,
-      false,
+      legacyCore,
+      legacyCore,
     );
   }
   for (const objectId of validated.reservedObjectIds) {
@@ -436,13 +439,16 @@ export function apply(
     source,
     decisionId: validated.proposal.decision_id,
     proposalId: committedProposalId,
-    causeEventIds: validated.decision.trigger.source_event_id === null
+    causeEventIds: draft.runtime.rulesetVersion === "rs_core.1" ||
+        validated.decision.trigger.source_event_id === null
       ? []
       : [validated.decision.trigger.source_event_id],
     perceivedBy,
-    logText: actionStartedText(draft, actorId, output),
+    logText: legacyCore
+      ? profileName(draft, actorId) + "開始" + output.action_type + "。"
+      : actionStartedText(draft, actorId, output),
   });
-  if (validated.path.length > 1) {
+  if (draft.runtime.rulesetVersion !== "rs_core.1" && validated.path.length > 1) {
     emit(draft, {
       type: "environment_event",
       actorId,
@@ -481,7 +487,7 @@ export function apply(
       ? {}
       : { short_term_intent: { text: output.intent, set_tick: draft.world.sim_tick, set_by_event_id: started.event_id } }),
   }));
-  if (!currentAction.interruptible) {
+  if (!legacyCore && !currentAction.interruptible) {
     deferActorPendingDecisions(draft, actorId, currentAction.end_tick);
   }
   const inFlight: InFlightAction = {
@@ -507,12 +513,15 @@ export function apply(
     ...draft.runtime,
     decisions,
     inFlight: { ...draft.runtime.inFlight, [actorId]: inFlight },
-    lastModelDecisionTick: {
-      ...draft.runtime.lastModelDecisionTick,
-      [actorId]: draft.world.sim_tick,
-    },
+    lastModelDecisionTick: source === "fallback" &&
+        draft.runtime.rulesetVersion === "rs_core.1"
+      ? draft.runtime.lastModelDecisionTick
+      : {
+          ...draft.runtime.lastModelDecisionTick,
+          [actorId]: draft.world.sim_tick,
+        },
   };
-  reconcileReservations(draft);
+  if (!legacyCore) reconcileReservations(draft);
   // Acting again (answering a bystander, walking off, ...) ends any wait for a reply.
   clearAwaitingReply(draft, actorId);
 

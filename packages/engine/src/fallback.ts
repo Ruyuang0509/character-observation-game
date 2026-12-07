@@ -26,6 +26,42 @@ function emptyOutput(): ModelOutput {
 
 /** Selects through the same seeded routine selector used by advance. */
 export function fallbackOutputFor(state: EngineState, actorId: string): ModelOutput {
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    const actor = characterById(state, actorId);
+    if (actor === undefined) return emptyOutput();
+    const need = Object.entries(actor.needs)
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))[0]?.[0] as
+        | keyof typeof actor.needs
+        | undefined;
+    if (need === undefined || actor.needs[need] <= 85) return emptyOutput();
+
+    const candidates = state.worldConfig.scene.objects
+      .filter((object) => object.location_id === actor.location_id)
+      .flatMap((object) => object.affordances
+        .filter((affordance) => {
+          const runtime = state.world.objects.find((entry) => entry.object_id === object.object_id);
+          const hasRequiredItem = affordance.requires_item_tag === undefined || actor.inventory.some((itemId) =>
+            (state.runtime.items[itemId]?.definition.tags as readonly string[] | undefined)
+              ?.includes(affordance.requires_item_tag ?? "") ?? false);
+          return (affordance.effects[need] ?? 0) < 0 &&
+            (runtime?.occupied_by.length ?? 0) < affordance.capacity &&
+            hasRequiredItem;
+        })
+        .map((affordance) => ({ object, affordance })));
+    candidates.sort((left, right) =>
+      (left.affordance.effects[need] ?? 0) - (right.affordance.effects[need] ?? 0) ||
+      left.object.object_id.localeCompare(right.object.object_id) ||
+      left.affordance.affordance_id.localeCompare(right.affordance.affordance_id));
+    const chosen = candidates[0];
+    if (chosen === undefined) return emptyOutput();
+    return {
+      ...emptyOutput(),
+      action_type: "interact_with",
+      target_id: chosen.object.object_id,
+      affordance_id: chosen.affordance.affordance_id,
+      wait_minutes: 0,
+    };
+  }
   const decisionEntry = Object.entries(state.runtime.decisions)
     .filter(([, decision]) => decision.actorId === actorId)
     .sort(([left], [right]) => left.localeCompare(right))[0];
@@ -58,6 +94,40 @@ export function applyFallback(
       events: [],
       newState: state,
     };
+  }
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    let proposal: ActionProposal = {
+      schema_version: "cog.v1",
+      run_id: state.world.run_id,
+      decision_id: decisionId,
+      proposal_id: proposalId,
+      base_state_version: state.world.state_version,
+      context_digest: contextDigest,
+      attempt: 1,
+      output: fallbackOutputFor(state, decision.actorId),
+      client_meta: {
+        provider: "mock",
+        model: "rule-fallback",
+        latency_ms: 0,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    };
+    let result = apply(
+      state,
+      proposal,
+      new SeededRng(state.world.rng_state),
+      { source: "fallback", proposalId: null },
+    );
+    if (!result.ok && proposal.output.action_type !== "wait") {
+      proposal = { ...proposal, output: emptyOutput() };
+      result = apply(
+        state,
+        proposal,
+        new SeededRng(state.world.rng_state),
+        { source: "fallback", proposalId: null },
+      );
+    }
+    return result;
   }
   if (!canActorDecideNow(state, decision.actorId)) {
     const actor = characterById(state, decision.actorId);

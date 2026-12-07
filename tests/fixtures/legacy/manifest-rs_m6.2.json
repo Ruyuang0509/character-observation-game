@@ -1,0 +1,118 @@
+{
+  "schema_version": "legacy-baseline-manifest.v1",
+  "writers": [
+    {
+      "commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "server_source": ".codex-run/legacy/3927395/apps/server/src/server.ts",
+      "mock_provider_source": ".codex-run/legacy/3927395/apps/web/src/mock-provider.ts"
+    }
+  ],
+  "seeds": [
+    "5f2c9a7e13b40d68",
+    "a17c0de5b1a5e001"
+  ],
+  "search_limit_ticks_per_seed": 2000,
+  "files": [
+    {
+      "path": "3927395-5f2c9a7e13b40d68-digests.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "digests",
+      "bytes": 209492,
+      "sha256": "abee467408be771ca7a03bc44b8b3623aee98aa9776470f78f99df833ca80600",
+      "description": "Independent response-time digest list with 924 committed batches."
+    },
+    {
+      "path": "3927395-5f2c9a7e13b40d68-divergence.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "divergence",
+      "bytes": 67438,
+      "sha256": "419c97f1c935a17fc2a5f2f4823c580c427d0a60b2b26052a6aedd7d9d233d68",
+      "description": "Current rs_m6.3 replay first diverged at state_version 172."
+    },
+    {
+      "path": "3927395-5f2c9a7e13b40d68-tape-001.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 677980,
+      "sha256": "592a8c99332041a439d4be09e6f993fb9819bae48be7d0ff0b27462276cc8fa9",
+      "description": "Transaction tape segment 1/2, exchanges 0-870."
+    },
+    {
+      "path": "3927395-5f2c9a7e13b40d68-tape-002.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "tape",
+      "bytes": 777485,
+      "sha256": "7ef384485a09605fb69358ed5c3a183528fe363644e087c75fa79967ff831213",
+      "description": "Transaction tape segment 2/2, exchanges 871-955."
+    },
+    {
+      "path": "3927395-a17c0de5b1a5e001-digests.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "a17c0de5b1a5e001",
+      "role": "digests",
+      "bytes": 44818,
+      "sha256": "5a3bacd79f8b9a649232e802f3f93795ae3aa7faf7f1c97e85095dcbd2611259",
+      "description": "Independent response-time digest list with 198 committed batches."
+    },
+    {
+      "path": "3927395-a17c0de5b1a5e001-tape-001.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 868529,
+      "sha256": "f4ac99a042e53d8843ba03863eb92674498edda8f67368296ed8b625b75c52c2",
+      "description": "Transaction tape segment 1/2, exchanges 0-165."
+    },
+    {
+      "path": "3927395-a17c0de5b1a5e001-tape-002.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "a17c0de5b1a5e001",
+      "role": "tape",
+      "bytes": 603317,
+      "sha256": "2395293d678520fb4733debbfac166f15b1dbd81341148d11c19946f43bddb8e",
+      "description": "Transaction tape segment 2/2, exchanges 166-259."
+    },
+    {
+      "path": "3927395-snapshot-a.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-a",
+      "bytes": 15246,
+      "sha256": "6c0e8b794d089a19daf21ab6e71b0d1ea3f8240e8aceec345f8ba348e2e62ec7",
+      "description": "建局及 claim 後、第一次 advance 前的普通切點；沒有進行中的動作或事件。"
+    },
+    {
+      "path": "3927395-snapshot-b.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-b",
+      "bytes": 65544,
+      "sha256": "e6a355963785baa2f00f725b6d4d9575bb9829dc8aadfa594f9497fb7f7a8656",
+      "description": "角色 chr_azhe 正在執行非發話動作 move_to；意圖由 evt_000069 設定，完成事件尚未發生。"
+    },
+    {
+      "path": "3927395-snapshot-c.json",
+      "writer_commit": "3927395",
+      "ruleset": "rs_m6.2",
+      "seed": "5f2c9a7e13b40d68",
+      "role": "snapshot-c",
+      "bytes": 230929,
+      "sha256": "705c6d9cd814de831f24dd862fc5fa1a2fb76bdda1fd888465471b68aa5a1b5c",
+      "description": "chr_xiaoqing 的原承諾路徑含 chr_wenwen 當下佔用格 7,8；path_rerouted 後仍在行走。"
+    }
+  ]
+}

@@ -15,7 +15,7 @@ import {
   pathToObjectSeat,
   staticGridFor,
 } from "./movement.js";
-import { pathToRange, type GridMap } from "./pathfinding.js";
+import { findPath, pathToRange, type GridMap } from "./pathfinding.js";
 import { planCompletePendingAllowed } from "./plan-chain.js";
 import {
   characterById,
@@ -55,8 +55,19 @@ function failure(code: ErrorCode, violations: RuleViolation[] = []): ValidationR
 }
 
 export function gridFor(state: EngineState, actorId: string, allowCharacterId?: string): GridMap {
-  void actorId;
-  void allowCharacterId;
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    const characterTiles = state.world.characters
+      .filter((character) =>
+        character.character_id !== actorId &&
+        character.character_id !== allowCharacterId &&
+        character.status !== "away")
+      .map((character) => character.position);
+    return {
+      width: state.worldConfig.scene.grid.width,
+      height: state.worldConfig.scene.grid.height,
+      blocked: [...state.worldConfig.scene.grid.blocked_tiles, ...characterTiles],
+    };
+  }
   return staticGridFor(state);
 }
 
@@ -77,6 +88,23 @@ function isSameTickObjectContention(
 }
 
 export function pathToLocation(state: EngineState, actor: CharacterState, locationId: string): Position[] | null {
+  if (state.runtime.rulesetVersion === "rs_core.1") {
+    const location = state.worldConfig.scene.locations.find((entry) => entry.location_id === locationId);
+    if (location === undefined) return null;
+    const grid = gridFor(state, actor.character_id);
+    const candidates: Position[][] = [];
+    for (let y = location.bounds.y; y < location.bounds.y + location.bounds.h; y += 1) {
+      for (let x = location.bounds.x; x < location.bounds.x + location.bounds.w; x += 1) {
+        const path = findPath(grid, actor.position, { x, y });
+        if (path !== null) candidates.push(path);
+      }
+    }
+    candidates.sort((left, right) =>
+      left.length - right.length ||
+      (left[left.length - 1]?.y ?? 0) - (right[right.length - 1]?.y ?? 0) ||
+      (left[left.length - 1]?.x ?? 0) - (right[right.length - 1]?.x ?? 0));
+    return candidates[0] ?? null;
+  }
   return staticPathToLocation(state, actor, locationId);
 }
 
@@ -176,7 +204,9 @@ export function validateProposal(state: EngineState, input: unknown): Validation
   const decision = state.runtime.decisions[proposal.decision_id];
   if (decision === undefined) return failure("DECISION_NOT_FOUND");
   if (proposal.context_digest !== decision.contextDigest) return failure("CONTEXT_DIGEST_MISMATCH");
-  if (!planCompletePendingAllowed(state, decision.trigger)) return failure("STALE_CONTEXT");
+  if (state.runtime.rulesetVersion !== "rs_core.1" &&
+      state.runtime.rulesetVersion !== "rs_m6.1" &&
+      !planCompletePendingAllowed(state, decision.trigger)) return failure("STALE_CONTEXT");
   if (isDecisionStale(state, decision, proposal.output.action_type) &&
       !isSameTickObjectContention(state, decision, proposal)) return failure("STALE_CONTEXT");
   const actor = characterById(state, decision.actorId);
@@ -243,7 +273,9 @@ export function validateProposal(state: EngineState, input: unknown): Validation
       ? state.world.characters.filter((character) =>
           character.character_id !== actor.character_id &&
           character.location_id === actor.location_id &&
-          character.status === "active")
+          (state.runtime.rulesetVersion === "rs_core.1"
+            ? character.status !== "away"
+            : character.status === "active"))
       : [characterById(state, output.target_id)].filter((entry): entry is CharacterState => entry !== undefined);
     if (targets.length === 0) {
       return failure("ILLEGAL_ACTION", [violation("TARGET_NOT_FOUND", "/output/target_id", "The conversation target does not exist.")]);
@@ -265,10 +297,12 @@ export function validateProposal(state: EngineState, input: unknown): Validation
       if (path.length === 0) return failure("NO_PATH");
       destination = path[path.length - 1] ?? actor.position;
     }
-    duration = Math.max(
-      1 + Math.floor(Array.from(output.utterance).length / 40),
-      Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
-    );
+    duration = state.runtime.rulesetVersion === "rs_core.1"
+      ? 1 + Math.floor(Array.from(output.utterance).length / 40)
+      : Math.max(
+          1 + Math.floor(Array.from(output.utterance).length / 40),
+          Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
+        );
     if (output.share_fact_id !== "none" && !state.world.knowledge.some((knowledge) =>
       knowledge.character_id === actor.character_id && knowledge.fact_id === output.share_fact_id)) {
       return failure("ILLEGAL_ACTION", [violation("FACT_NOT_KNOWN", "/output/share_fact_id", "The speaker does not know this fact.")]);
@@ -283,14 +317,17 @@ export function validateProposal(state: EngineState, input: unknown): Validation
     if (affordance === undefined) {
       return failure("ILLEGAL_ACTION", [violation("AFFORDANCE_NOT_ON_TARGET", "/output/affordance_id", "The target does not offer this affordance.")]);
     }
-    const sameTickContenders = new Set(Object.entries(state.runtime.inFlight)
-      .filter(([, action]) =>
-        action.output.action_type === "interact_with" &&
-        action.output.target_id === objectDef.object_id &&
-        (action.reservationStartedTick ?? Number.NEGATIVE_INFINITY) === state.world.sim_tick)
-      .map(([actorId]) => actorId));
-    const fixedOccupants = objectState.occupied_by.filter((actorId) =>
-      !sameTickContenders.has(actorId));
+    const sameTickContenders = new Set(state.runtime.rulesetVersion === "rs_core.1"
+      ? []
+      : Object.entries(state.runtime.inFlight)
+          .filter(([, action]) =>
+            action.output.action_type === "interact_with" &&
+            action.output.target_id === objectDef.object_id &&
+            (action.reservationStartedTick ?? Number.NEGATIVE_INFINITY) === state.world.sim_tick)
+          .map(([actorId]) => actorId));
+    const fixedOccupants = state.runtime.rulesetVersion === "rs_core.1"
+      ? objectState.occupied_by
+      : objectState.occupied_by.filter((actorId) => !sameTickContenders.has(actorId));
     if (fixedOccupants.length >= affordance.capacity) {
       return failure("TARGET_BUSY", [violation("OBJECT_AT_CAPACITY", "/output/target_id", "The object is at capacity.")]);
     }
@@ -301,14 +338,18 @@ export function validateProposal(state: EngineState, input: unknown): Validation
         return failure("ILLEGAL_ACTION", [violation("AFFORDANCE_REQUIRES_ITEM", "/output/affordance_id", "A required item is not held.")]);
       }
     }
-    path = pathToObjectSeat(state, actor.position, objectDef.object_id) ?? [];
+    path = state.runtime.rulesetVersion === "rs_core.1"
+      ? pathToRange(gridFor(state, actor.character_id), actor.position, objectDef.tile, 1) ?? []
+      : pathToObjectSeat(state, actor.position, objectDef.object_id) ?? [];
     if (path.length === 0) return failure("NO_PATH");
     destination = path[path.length - 1] ?? actor.position;
     targetLocationId = objectDef.location_id;
-    duration = Math.max(
-      affordance.duration_ticks,
-      Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
-    );
+    duration = state.runtime.rulesetVersion === "rs_core.1"
+      ? affordance.duration_ticks
+      : Math.max(
+          affordance.duration_ticks,
+          Math.max(1, Math.ceil((path.length - 1) * state.worldConfig.time.ticks_per_tile)),
+        );
     reservedObjectIds = [objectDef.object_id];
   } else if (output.action_type === "use_item") {
     if (!(actor.inventory as readonly string[]).includes(output.item_id)) {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { open, readFile, writeFile } from "node:fs/promises";
+import { access, open, readFile, readdir, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -45,6 +45,26 @@ export function safeChildEnvironment(extra = {}) {
   return { ...environment, ...extra };
 }
 
+export async function findLegacyCheckout(writer, repositoryRoot = process.cwd()) {
+  const direct = path.join(repositoryRoot, ".codex-run", "legacy", writer);
+  const candidates = [direct];
+  const worktreeParent = path.dirname(repositoryRoot);
+  const siblings = await readdir(worktreeParent, { withFileTypes: true }).catch(() => []);
+  for (const sibling of siblings) {
+    if (!sibling.isDirectory()) continue;
+    candidates.push(path.join(worktreeParent, sibling.name, ".codex-run", "legacy", writer));
+  }
+  for (const candidate of candidates) {
+    try {
+      await access(path.join(candidate, "apps", "server", "src", "main.ts"));
+      return candidate;
+    } catch {
+      // Keep looking: legacy checkouts may live in a sibling evidence worktree.
+    }
+  }
+  throw new Error(`Legacy checkout ${writer} was not found under ${worktreeParent}.`);
+}
+
 async function freePort() {
   const server = net.createServer();
   server.unref();
@@ -62,12 +82,12 @@ async function freePort() {
   return port;
 }
 
-export async function startServer(checkoutRoot, databasePath, logPath) {
-  const port = await freePort();
+export async function startServer(checkoutRoot, databasePath, logPath, requestedPort) {
+  const port = requestedPort ?? await freePort();
   const spawnCwd = process.cwd();
   const loader = "./" + path.relative(
     spawnCwd,
-    path.join(checkoutRoot, "apps", "server", "scripts", "typescript-loader.mjs"),
+    path.join(spawnCwd, "tools", "legacy-baseline", "typescript-loader.mjs"),
   ).replaceAll("\\", "/");
   const entry = "./" + path.relative(
     spawnCwd,
@@ -88,6 +108,7 @@ export async function startServer(checkoutRoot, databasePath, logPath) {
         PORT: String(port),
         COG_DATABASE_PATH: databasePath,
         COG_DEBUG_ERRORS: "0",
+        COG_LEGACY_CHECKOUT_ROOT: checkoutRoot,
         NODE_NO_WARNINGS: "1",
       }),
       windowsHide: true,
