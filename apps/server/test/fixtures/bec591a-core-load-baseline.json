@@ -1,0 +1,87 @@
+{
+  "source_commit": "bec591a",
+  "capture": "Actual bec591a server output captured with the legacy 87c5eda writer checkout",
+  "scenarios": {
+    "open_lease_at_1081": {
+      "status": 200,
+      "sim_tick": 1081,
+      "state_version": 1,
+      "event_count": 0,
+      "pending_decisions": [
+        {
+          "actor_id": "chr_azhe",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_wenwen",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_xiaoqing",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        }
+      ],
+      "open_decisions": []
+    },
+    "expired_lease_at_1082": {
+      "status": 200,
+      "sim_tick": 1082,
+      "state_version": 2,
+      "event_count": 0,
+      "pending_decisions": [
+        {
+          "actor_id": "chr_azhe",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_wenwen",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_xiaoqing",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        }
+      ],
+      "open_decisions": []
+    },
+    "rewind_to_1082_after_advance_to_1083": {
+      "status": 200,
+      "sim_tick": 1082,
+      "state_version": 2,
+      "event_count": 0,
+      "pending_decisions": [
+        {
+          "actor_id": "chr_azhe",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_wenwen",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        },
+        {
+          "actor_id": "chr_xiaoqing",
+          "reason": "idle",
+          "source_event_id": null,
+          "not_before_tick": 1081
+        }
+      ],
+      "open_decisions": []
+    }
+  }
+}

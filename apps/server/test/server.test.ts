@@ -27,6 +27,7 @@ import type {
   PendingDecision,
   ResolvedStart,
   ResumedLegacyEnvelope,
+  RestoreWithEvidence,
   RunSummary,
   SaveSnapshot,
   WorldConfig,
@@ -580,6 +581,124 @@ function saveCount(app: CogServer): number {
 
 async function jsonFixture<T>(relativePath: string): Promise<T> {
   return JSON.parse(await readFile(resolve(relativePath), "utf8")) as T;
+}
+
+interface CapturedCoreLoadScenario {
+  readonly status: number;
+  readonly sim_tick: number;
+  readonly state_version: number;
+  readonly event_count: number;
+  readonly pending_decisions: readonly PendingDecision[];
+  readonly open_decisions: readonly unknown[];
+}
+
+interface CapturedCoreLoadBaseline {
+  readonly source_commit: "bec591a";
+  readonly scenarios: Readonly<Record<string, CapturedCoreLoadScenario>>;
+}
+
+async function capturedCoreLoadScenario(name: string): Promise<CapturedCoreLoadScenario> {
+  const baseline = await jsonFixture<CapturedCoreLoadBaseline>(
+    "apps/server/test/fixtures/bec591a-core-load-baseline.json",
+  );
+  const scenario = baseline.scenarios[name];
+  if (scenario === undefined) throw new Error("Missing captured bec591a scenario: " + name);
+  return scenario;
+}
+
+function expectCapturedCoreLoad(
+  loaded: JsonResponse<{
+    readonly state_version: number;
+    readonly sim_tick: number;
+    readonly state_hash: string;
+    readonly event_count: number;
+  }>,
+  state: EngineState,
+  snapshot: SaveSnapshot,
+  baseline: CapturedCoreLoadScenario,
+): void {
+  expect(loaded.response.status).toBe(baseline.status);
+  expect(loaded.body).toMatchObject({
+    state_version: baseline.state_version,
+    sim_tick: baseline.sim_tick,
+    event_count: baseline.event_count,
+  });
+  expect(state.world.state_version).toBe(baseline.state_version);
+  expect(state.world.sim_tick).toBe(baseline.sim_tick);
+  expect(state.world).toEqual(snapshot.state);
+  expect(state.events).toEqual(snapshot.events);
+  expect(loaded.body.state_hash).toBe(snapshot.state.state_hash);
+  expect(coreIdleQueue(state)).toEqual(baseline.pending_decisions);
+  expect(Object.values(state.runtime.decisions)).toEqual(baseline.open_decisions);
+}
+
+type CoreImportEntryPoint = "bare" | "restore" | "versioned_1_1" | "resume_start";
+
+function markCoreRuleset(snapshot: SaveSnapshot): SaveSnapshot {
+  const marked = structuredClone(snapshot);
+  marked.versions.ruleset_version = "rs_core.1";
+  return marked;
+}
+
+async function untapedCoreImportBody(
+  entryPoint: CoreImportEntryPoint,
+  client: Client,
+): Promise<ImportBody> {
+  const { runId, epoch } = await createRun(client, "wld_untaped_core_import");
+  const saved = await client.post<{ save_id: string }>(
+    "/v1/runs/" + runId + "/saves",
+    { label: "untaped core import source" },
+    epoch,
+  );
+  expect(saved.response.status).toBe(201);
+  const exported = await client.json<SaveSnapshot>(
+    "/v1/saves/" + saved.body.save_id + "/export",
+  );
+  expect(exported.response.status).toBe(200);
+  const versioned = markCoreRuleset(exported.body);
+  if (entryPoint === "versioned_1_1") return versioned;
+  const bare = asUnmarkedSnapshot(versioned);
+  if (entryPoint === "bare") return bare;
+  const replayTrace = versioned.replay_trace;
+  if (versioned.initial_starts === undefined || replayTrace === undefined) {
+    throw new Error("Versioned save fixture is missing restore evidence.");
+  }
+  if (entryPoint === "resume_start") {
+    const firstVersion = bare.events[0]?.state_version ?? bare.state.state_version;
+    const resumed: ResumedLegacyEnvelope = {
+      snapshot: bare as ResumedLegacyEnvelope["snapshot"],
+      prefix_snapshot: {
+        ...structuredClone(bare),
+        events: [],
+      } as ResumedLegacyEnvelope["prefix_snapshot"],
+      resume_start: {
+        contract_revision: "1.1",
+        prefix_through_seq: bare.state.last_event_seq,
+        prefix_state_version: bare.state.state_version,
+        prefix_sim_tick: bare.state.sim_tick,
+        prefix_state_hash: bare.state.state_hash,
+        prefix_event_chain_head: bare.event_chain_head,
+        prefix_ruleset_version: "rs_core.1",
+        unverified_state_versions: { from: firstVersion, to: bare.state.state_version },
+      },
+      replay_segments: [{
+        ...replayTrace,
+        decision_records: [],
+        steps: [],
+        checks: [replayTrace.checks[0]],
+      }],
+    };
+    return resumed;
+  }
+  const restore: RestoreWithEvidence = {
+    snapshot: bare,
+    initial_starts: versioned.initial_starts,
+    replay_trace: replayTrace,
+    ...(versioned.replay_segments === undefined
+      ? {}
+      : { replay_segments: versioned.replay_segments }),
+  };
+  return restore;
 }
 
 async function importCoreWriterCreatePoint(
@@ -3733,7 +3852,7 @@ describe("Milestone 3 HTTP API", () => {
     }
   });
 
-  it("loads a private-run 87c5eda expired-idle save without engine_state_json", async () => {
+  it("matches captured bec591a output for an expired 87c5eda save before and after later advance", async () => {
     const source = await startServer();
     const { app, client } = source;
     const { runId, epoch } = await importCoreWriterCreatePoint(client);
@@ -3775,12 +3894,11 @@ describe("Milestone 3 HTTP API", () => {
       epoch,
     );
     expect(secondTick.response.status).toBe(200);
-    const expected = [
-      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1082 },
-    ];
-    expect(secondTick.body.pending_decisions).toEqual(expected);
+    expect(secondTick.body.pending_decisions).toEqual([
+      { actor_id: "chr_wenwen", reason: "idle", source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_xiaoqing", reason: "idle", source_event_id: null, not_before_tick: 1081 },
+      { actor_id: "chr_azhe", reason: "idle", source_event_id: null, not_before_tick: 1082 },
+    ]);
 
     // This boundary predates transaction-tape evidence; keep it local-only.
     app.gameDatabase.raw.prepare(
@@ -3800,21 +3918,57 @@ describe("Milestone 3 HTTP API", () => {
       "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
       "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
     ).get(saved.body.save_id);
+    const selectedSnapshot = await client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    expect(selectedSnapshot.response.status).toBe(200);
 
-    const loaded = await client.post(
+    const expiredBaseline = await capturedCoreLoadScenario("expired_lease_at_1082");
+    const loaded = await client.post<{
+      state_version: number;
+      sim_tick: number;
+      state_hash: string;
+      event_count: number;
+    }>(
       "/v1/saves/" + saved.body.save_id + "/load",
       {},
       epoch,
     );
-    expect(loaded.response.status).toBe(200);
-    expect(coreIdleQueue(storedState(app, runId))).toEqual(expected);
+    expectCapturedCoreLoad(loaded, storedState(app, runId), selectedSnapshot.body, expiredBaseline);
     expect(app.gameDatabase.raw.prepare(
       "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
       "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
     ).get(saved.body.save_id)).toEqual(privateBytesBefore);
 
-    const bare = await client.json<SaveSnapshot>("/v1/saves/" + saved.body.save_id + "/export");
-    expect(bare.response.status).toBe(200);
+    for (const actorId of ["chr_azhe", "chr_wenwen", "chr_xiaoqing"]) {
+      const decision = await client.post<DecisionContext>(
+        "/v1/runs/" + runId + "/decisions",
+        { schema_version: "cog.v1", actor_id: actorId, kind: "character_action" },
+        epoch,
+      );
+      expect(decision.response.status).toBe(201);
+    }
+    const advancedPastSave = await client.post<AdvanceResponse>(
+      "/v1/runs/" + runId + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      epoch,
+    );
+    expect(advancedPastSave.response.status).toBe(200);
+    expect(advancedPastSave.body.sim_tick).toBe(1083);
+    const rewindBaseline = await capturedCoreLoadScenario("rewind_to_1082_after_advance_to_1083");
+    const rewound = await client.post<{
+      state_version: number;
+      sim_tick: number;
+      state_hash: string;
+      event_count: number;
+    }>(
+      "/v1/saves/" + saved.body.save_id + "/load",
+      {},
+      epoch,
+    );
+    expectCapturedCoreLoad(rewound, storedState(app, runId), selectedSnapshot.body, rewindBaseline);
+
+    const bare = selectedSnapshot;
     const cold = await startServer();
     const beforeRuns = runCount(cold.app);
     const beforeSaves = saveCount(cold.app);
@@ -3828,7 +3982,7 @@ describe("Milestone 3 HTTP API", () => {
     expect(saveCount(cold.app)).toBe(beforeSaves);
   });
 
-  it("re-enqueues an open 87c5eda idle lease before same-run continuation", async () => {
+  it("matches captured bec591a output for an open 87c5eda lease", async () => {
     const source = await startServer();
     const { app, client } = source;
     const { runId, epoch } = await importCoreWriterCreatePoint(client);
@@ -3858,32 +4012,30 @@ describe("Milestone 3 HTTP API", () => {
       "UPDATE saves SET engine_state_json = NULL, resume_evidence_json = NULL, " +
       "writer_evidence_json = NULL WHERE save_id = ?",
     ).run(saved.body.save_id);
+    const selectedSnapshot = await client.json<SaveSnapshot>(
+      "/v1/saves/" + saved.body.save_id + "/export",
+    );
+    expect(selectedSnapshot.response.status).toBe(200);
 
-    const loaded = await client.post(
+    const openBaseline = await capturedCoreLoadScenario("open_lease_at_1081");
+    const loaded = await client.post<{
+      state_version: number;
+      sim_tick: number;
+      state_hash: string;
+      event_count: number;
+    }>(
       "/v1/saves/" + saved.body.save_id + "/load",
       {},
       epoch,
     );
-    expect(loaded.response.status).toBe(200);
+    expectCapturedCoreLoad(loaded, storedState(app, runId), selectedSnapshot.body, openBaseline);
     const continued = await client.post<AdvanceResponse>(
       "/v1/runs/" + runId + "/advance",
       { schema_version: "cog.v1", max_ticks: 1 },
       epoch,
     );
     expect(continued.response.status).toBe(200);
-
-    const expected = [
-      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1080 },
-      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-    ];
-    expect(continued.body.pending_decisions).toEqual(expected);
-    expect(continued.body.pending_decisions.map((pending) => pending.actor_id)).toEqual([
-      "chr_azhe",
-      "chr_wenwen",
-      "chr_xiaoqing",
-    ]);
-    expect(new Set(continued.body.pending_decisions.map((pending) => pending.actor_id)).size).toBe(3);
+    expect(continued.body.pending_decisions).toEqual(openBaseline.pending_decisions);
 
     const portable = await client.json<ImportBody>(
       "/v1/saves/" + saved.body.save_id + "/export?format=portable",
@@ -3903,165 +4055,86 @@ describe("Milestone 3 HTTP API", () => {
     expect(saveCount(cold.app)).toBe(beforeSaves);
   });
 
-  it("recovers a missing private core lease tick from its matching decision row", async () => {
-    const source = await startServer();
-    const { app, client } = source;
-    const { runId, epoch } = await importCoreWriterCreatePoint(client);
-    const leased = await client.post<DecisionContext>(
-      "/v1/runs/" + runId + "/decisions",
-      { schema_version: "cog.v1", actor_id: "chr_azhe", kind: "character_action" },
-      epoch,
-    );
-    expect(leased.response.status).toBe(201);
-    const advanced = await client.post<AdvanceResponse>(
-      "/v1/runs/" + runId + "/advance",
-      { schema_version: "cog.v1", max_ticks: 2 },
-      epoch,
-    );
-    expect(advanced.response.status).toBe(200);
-    expect(advanced.body.sim_tick).toBe(1082);
-    app.gameDatabase.raw.prepare(
-      "UPDATE runs SET writer_evidence_json = NULL, writer_started = 1 WHERE run_id = ?",
-    ).run(runId);
-    const saved = await client.post<{ save_id: string }>(
-      "/v1/runs/" + runId + "/saves",
-      { label: "local missing idle due tick" },
-      epoch,
-    );
-    expect(saved.response.status).toBe(201);
+  it.each([
+    ["bare snapshot", "bare"],
+    ["restore-with-evidence", "restore"],
+    ["versioned 1.1", "versioned_1_1"],
+    ["resume_start", "resume_start"],
+  ] as const)("refuses an untaped core prefix through the %s import entry before writes", async (
+    _label,
+    entryPoint,
+  ) => {
+    const target = await startServer();
+    const body = await untapedCoreImportBody(entryPoint, target.client);
+    const envelope = body as unknown as {
+      readonly snapshot?: SaveSnapshot;
+      readonly prefix_snapshot?: SaveSnapshot;
+    };
+    const prefix = envelope.prefix_snapshot ?? envelope.snapshot ?? body as SaveSnapshot;
+    const locatableActors = prefix.state.characters
+      .filter((character) => character.status === "active")
+      .map((character) => character.character_id);
+    const beforeRuns = runCount(target.app);
+    const beforeSaves = saveCount(target.app);
 
-    const privateRow = app.gameDatabase.raw.prepare(
-      "SELECT engine_state_json FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id) as { engine_state_json: string };
-    const privateState = JSON.parse(privateRow.engine_state_json) as EngineState;
-    const privateLease = privateState.runtime.decisions[leased.body.decision_id];
-    if (privateLease === undefined) throw new Error("Expected the saved private idle lease.");
-    delete (privateLease.trigger as unknown as Record<string, unknown>)["not_before_tick"];
-    app.gameDatabase.raw.prepare(
-      "UPDATE saves SET engine_state_json = ?, writer_evidence_json = NULL WHERE save_id = ?",
-    ).run(JSON.stringify(privateState), saved.body.save_id);
-    const saveBytesBefore = app.gameDatabase.raw.prepare(
-      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
-      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id);
-    const expected = [
-      { actor_id: "chr_azhe", reason: "idle" as const, source_event_id: null, not_before_tick: 1080 },
-      { actor_id: "chr_wenwen", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-      { actor_id: "chr_xiaoqing", reason: "idle" as const, source_event_id: null, not_before_tick: 1081 },
-    ];
-    const observed: PendingDecision[][] = [];
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const loaded = await client.post(
-        "/v1/saves/" + saved.body.save_id + "/load",
-        {},
-        epoch,
-      );
-      expect(loaded.response.status).toBe(200);
-      const restored = storedState(app, runId);
-      observed.push(coreIdleQueue(restored));
-      expect((restored.runtime as EngineState["runtime"] & {
-        localContinuationException?: string;
-      }).localContinuationException).toBeUndefined();
+    const imported = await target.client.post<ErrorResponse>("/v1/saves/import", body);
+
+    expectError(imported, "SCHEMA_INVALID", 422);
+    expect(imported.body.error.restore_issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: expect.stringMatching(/_EVIDENCE_MISSING$/u) }),
+    ]));
+    for (const actorId of locatableActors) {
+      expect(imported.body.error.restore_issues).toContainEqual(expect.objectContaining({
+        code: "PLAN_EVIDENCE_MISSING",
+        actor_id: actorId,
+      }));
     }
-    expect(observed).toEqual([expected, expected, expected]);
-    expect(app.gameDatabase.raw.prepare(
-      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
-      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id)).toEqual(saveBytesBefore);
-
-    const continued = await client.post<AdvanceResponse>(
-      "/v1/runs/" + runId + "/advance",
-      { schema_version: "cog.v1", max_ticks: 1 },
-      epoch,
-    );
-    expect(continued.response.status).toBe(200);
-    const subsequent = await client.post<{ save_id: string }>(
-      "/v1/runs/" + runId + "/saves",
-      { label: "decision-row tick recovery" },
-      epoch,
-    );
-    expect(subsequent.response.status).toBe(201);
+    expect(runCount(target.app)).toBe(beforeRuns);
+    expect(saveCount(target.app)).toBe(beforeSaves);
   });
 
-  it("falls back a missing queued core idle tick, reloads deterministically, and stays playable", async () => {
+  it("does not propagate an old 07 resume marker when an untaped core prefix continues", async () => {
     const source = await startServer();
     const { app, client } = source;
     const { runId, epoch } = await importCoreWriterCreatePoint(client);
+    const oldEnvelope = await jsonFixture<ResumedLegacyEnvelope>(
+      "docs/contracts/examples/20-resumed-legacy.json",
+    );
+    const oldEvidence = {
+      kind: "resumed",
+      prefixSnapshot: oldEnvelope.prefix_snapshot,
+      resumeStart: {
+        ...oldEnvelope.resume_start,
+        prefix_ruleset_version: "rs_core.1",
+      },
+      replaySegments: oldEnvelope.replay_segments,
+    };
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = ?, writer_started = 1 WHERE run_id = ?",
+    ).run(JSON.stringify(oldEvidence), runId);
+
     const advanced = await client.post<AdvanceResponse>(
       "/v1/runs/" + runId + "/advance",
       { schema_version: "cog.v1", max_ticks: 1 },
       epoch,
     );
     expect(advanced.response.status).toBe(200);
-    expect(advanced.body.sim_tick).toBe(1081);
-    app.gameDatabase.raw.prepare(
-      "UPDATE runs SET writer_evidence_json = NULL, writer_started = 1 WHERE run_id = ?",
-    ).run(runId);
     const saved = await client.post<{ save_id: string }>(
       "/v1/runs/" + runId + "/saves",
-      { label: "queued idle tick fallback" },
+      { label: "continued untaped core prefix" },
       epoch,
     );
     expect(saved.response.status).toBe(201);
+    const saveRow = app.gameDatabase.raw.prepare(
+      "SELECT writer_evidence_json FROM saves WHERE save_id = ?",
+    ).get(saved.body.save_id) as { writer_evidence_json: string | null };
+    expect(saveRow.writer_evidence_json).toBeNull();
 
-    const privateRow = app.gameDatabase.raw.prepare(
-      "SELECT engine_state_json FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id) as { engine_state_json: string };
-    const privateState = JSON.parse(privateRow.engine_state_json) as EngineState;
-    const queued = privateState.pendingDecisions.find((pending) => pending.actor_id === "chr_wenwen");
-    if (queued === undefined) throw new Error("Expected Wenwen's queued idle decision.");
-    delete (queued as unknown as Record<string, unknown>)["not_before_tick"];
-    app.gameDatabase.raw.prepare(
-      "UPDATE saves SET engine_state_json = ?, writer_evidence_json = NULL WHERE save_id = ?",
-    ).run(JSON.stringify(privateState), saved.body.save_id);
-    const saveBytesBefore = app.gameDatabase.raw.prepare(
-      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
-      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id);
-    const expected = ["chr_azhe", "chr_wenwen", "chr_xiaoqing"].map((actorId) => ({
-      actor_id: actorId,
-      reason: "idle" as const,
-      source_event_id: null,
-      not_before_tick: 1081,
-    }));
-    const observed: PendingDecision[][] = [];
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const loaded = await client.post(
-        "/v1/saves/" + saved.body.save_id + "/load",
-        {},
-        epoch,
-      );
-      expect(loaded.response.status).toBe(200);
-      const restored = storedState(app, runId);
-      observed.push(coreIdleQueue(restored));
-      expect(restored.runtime.localContinuationException)
-        .toBe("rs_core.1_idle_due_at_save_point");
-      expect((app.gameDatabase.raw.prepare(
-        "SELECT local_continuation_exception FROM runs WHERE run_id = ?",
-      ).get(runId) as { local_continuation_exception: number }).local_continuation_exception).toBe(1);
-    }
-    expect(observed).toEqual([expected, expected, expected]);
-    expect(app.gameDatabase.raw.prepare(
-      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
-      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id)).toEqual(saveBytesBefore);
-
-    const continued = await client.post<AdvanceResponse>(
-      "/v1/runs/" + runId + "/advance",
-      { schema_version: "cog.v1", max_ticks: 1 },
-      epoch,
+    const portable = await client.json<ImportBody>(
+      "/v1/saves/" + saved.body.save_id + "/export?format=portable",
     );
-    expect(continued.response.status).toBe(200);
-    const subsequent = await client.post<{ save_id: string }>(
-      "/v1/runs/" + runId + "/saves",
-      { label: "queued idle fallback continuation" },
-      epoch,
-    );
-    expect(subsequent.response.status).toBe(201);
-    expect(app.gameDatabase.raw.prepare(
-      "SELECT snapshot_json, engine_state_json, resume_evidence_json, versions_json, " +
-      "initial_starts_json, writer_evidence_json, timeline_id FROM saves WHERE save_id = ?",
-    ).get(saved.body.save_id)).toEqual(saveBytesBefore);
+    expect(portable.response.status).toBe(200);
+    expect("resume_start" in portable.body).toBe(false);
   });
 
   it("refuses an ambiguous rs_core.1 idle-only history instead of inventing pending slots", async () => {
