@@ -113,6 +113,7 @@ import {
   type BudgetRequestVariant,
   type BudgetReservationRecord,
   type BudgetStatus,
+  type DatabaseMigrationHooks,
   type KnownRunVersions,
   type RunVersions,
   type SemanticRepairInstruction,
@@ -207,6 +208,7 @@ export interface ServerClock {
 
 export interface ServerOptions {
   readonly databasePath?: string;
+  readonly databaseMigrationHooks?: DatabaseMigrationHooks;
   readonly clock?: ServerClock;
   readonly leaseSeconds?: number;
   readonly decisionGraceTicks?: number;
@@ -1779,6 +1781,12 @@ function legacyCompletionHadIntent(snapshot: SaveSnapshot, event: CommittedEvent
       event.payload["action_type"] === "talk_to") return false;
   if (event.payload["plan_completed"] === true) return true;
   if (event.payload["plan_completed"] === false) return false;
+  if (snapshot.versions.ruleset_version === "rs_m6.1" &&
+      event.payload["payload_version"] === "action_completed.m6e.v1") {
+    // 42d04b5's versioned writer only emitted plan_completed when an intent
+    // actually completed, so absence is preserved negative evidence.
+    return false;
+  }
   const startedEventId = event.cause_event_ids[0];
   if (startedEventId === undefined) return undefined;
   const actor = snapshot.state.characters.find((entry) => entry.character_id === event.actor_id);
@@ -3153,6 +3161,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     },
     legacyUsageCostNanos,
     historicalPriceForModel,
+    options.databaseMigrationHooks,
   );
   const clock = options.clock ?? { now: () => new Date() };
   const leaseSeconds = options.leaseSeconds ?? 120;

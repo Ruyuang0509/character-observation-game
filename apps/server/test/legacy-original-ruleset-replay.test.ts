@@ -587,14 +587,15 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
     if (fixture === undefined) throw new Error("Primary rs_m6.1 fixture is absent.");
     const replay = await replayFixture(fixture, { throughExchange: 230 });
     expect(replay.firstDivergence).toBeNull();
+    const expectedPending = [{
+      actor_id: "chr_wenwen",
+      reason: "plan_complete" as const,
+      source_event_id: "evt_000138",
+      not_before_tick: 1326,
+    }];
     expect(replay.currentBodies.get(230)).toMatchObject({
       sim_tick: 1326,
-      pending_decisions: expect.arrayContaining([{
-        actor_id: "chr_wenwen",
-        reason: "plan_complete",
-        source_event_id: "evt_000138",
-        not_before_tick: 1326,
-      }]),
+      pending_decisions: expectedPending,
     });
 
     const saved = await replay.client.send(
@@ -608,12 +609,7 @@ describe("M7 #6 legacy tapes under their original rulesets", () => {
     const bare = await replay.client.send("GET", `/v1/saves/${saveId}/export`, null, false);
     expect(bare.status).toBe(200);
     const restored = reconstructLegacyPendingDecisions(bare.body as SaveSnapshot);
-    expect(restored).toContainEqual({
-      actor_id: "chr_wenwen",
-      reason: "plan_complete",
-      source_event_id: "evt_000138",
-      not_before_tick: 1326,
-    });
+    expect(restored).toEqual(expectedPending);
   }, 180_000);
 
   it("preserves the rs_m6.1 pending trigger at the original first-divergence boundary", async () => {

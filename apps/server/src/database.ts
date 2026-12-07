@@ -111,6 +111,10 @@ export type WriterEvidence =
 export type SchedulerMode = "paid" | "mock";
 export type PaidDispatchState = "legacy" | "enabled" | "blocked";
 
+export interface DatabaseMigrationHooks {
+  readonly beforeParseRunStateForVersionRecovery?: (runId: string) => void;
+}
+
 /** The immutable version selection pinned to a run, including 1.1 indexes kept internally in slice A. */
 export interface KnownRunVersions {
   readonly engine_version: string;
@@ -799,6 +803,7 @@ export class GameDatabase {
       inputTokensUpperBound: number,
       writerVersion: string,
     ) => BudgetRates | undefined = () => undefined,
+    migrationHooks: DatabaseMigrationHooks = {},
   ) {
     this.#defaultBudgetLimits = defaultBudgetLimits;
     this.#legacyUsageCostNanos = legacyUsageCostNanos;
@@ -825,6 +830,7 @@ export class GameDatabase {
         timeline_generation INTEGER NOT NULL DEFAULT 0,
         scheduler_mode TEXT NOT NULL DEFAULT 'paid' CHECK (scheduler_mode IN ('paid', 'mock')),
         versions_json TEXT NOT NULL DEFAULT '',
+        legacy_ruleset_recovery_migrated INTEGER NOT NULL DEFAULT 1,
         initial_starts_json TEXT,
         writer_evidence_json TEXT,
         writer_started INTEGER NOT NULL DEFAULT 0,
@@ -1036,6 +1042,11 @@ export class GameDatabase {
     this.ensureColumn("runs", "timeline_generation", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "scheduler_mode", "TEXT NOT NULL DEFAULT 'paid'");
     this.ensureColumn("runs", "versions_json", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn(
+      "runs",
+      "legacy_ruleset_recovery_migrated",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
     this.ensureColumn("runs", "initial_starts_json", "TEXT");
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
@@ -1191,7 +1202,8 @@ export class GameDatabase {
       "), '') WHERE timeline_id = '';",
     );
     const legacyRuns = this.raw.prepare(
-      "SELECT run_id, seed, state_json, versions_json FROM runs",
+      "SELECT run_id, seed, state_json, versions_json FROM runs " +
+      "WHERE legacy_ruleset_recovery_migrated = 0",
     ).all() as Array<{
       run_id: string;
       seed: string;
@@ -1199,7 +1211,11 @@ export class GameDatabase {
       versions_json: string;
     }>;
     const setVersions = this.raw.prepare("UPDATE runs SET versions_json = ? WHERE run_id = ?");
+    const markRulesetRecovered = this.raw.prepare(
+      "UPDATE runs SET legacy_ruleset_recovery_migrated = 1 WHERE run_id = ?",
+    );
     for (const run of legacyRuns) {
+      migrationHooks.beforeParseRunStateForVersionRecovery?.(run.run_id);
       const state = JSON.parse(run.state_json) as EngineState;
       const rawRuleset = (state.runtime as { readonly rulesetVersion?: unknown }).rulesetVersion;
       const recovered = rawRuleset === undefined
@@ -1208,12 +1224,14 @@ export class GameDatabase {
       const storedRuleset = run.versions_json === ""
         ? undefined
         : (JSON.parse(run.versions_json) as Partial<RunVersions>).ruleset_version;
-      if (run.versions_json !== "" &&
-          (recovered === undefined || storedRuleset === recovered)) continue;
-      setVersions.run(
-        JSON.stringify(legacyVersionsFromState(state, recovered)),
-        run.run_id,
-      );
+      if (run.versions_json === "" ||
+          (recovered !== undefined && storedRuleset !== recovered)) {
+        setVersions.run(
+          JSON.stringify(legacyVersionsFromState(state, recovered)),
+          run.run_id,
+        );
+      }
+      markRulesetRecovered.run(run.run_id);
     }
     this.raw.prepare(`
       UPDATE decisions SET timeline_id = (

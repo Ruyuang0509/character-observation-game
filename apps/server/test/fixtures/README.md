@@ -1,5 +1,7 @@
 # Budget ledger fixtures
 
+`42d04b5-ruleset-recovery.sqlite` was produced with `node tools/legacy-baseline/create-migration-fixture.mjs`, which runs the real read-only `42d04b5` server checkout, creates and saves one `rs_m6.1` run, removes its transient session row, scans for local paths, user names, and API-key patterns, and compacts the database.
+
 `df089a0-budget-ledger.sqlite` was emitted by running the exact `df089a0` `apps/server/src/{server,database,errors}.ts` blobs against the repository's pinned engine/contracts packages, then exercising the real HTTP permit, settlement, and cumulative-usage routes. It preserves the original writer's hashes, cached responses, flat December rates, and already-migrated cumulative baseline bytes.
 
 The original generation made two deliberate fixture-only edits. `req-fixture-unpriced` had only its `price_table_version` column changed to `legacy-private-table` so an unprovable historical price survives upgrade; its stored wire request remains the original December request. Before `req-fixture-long-rate` was authorized, the decision context's first perception text was padded to make the old writer compute an input ceiling of exactly 100,001. The pending and unknown rows, their hashes and cached responses, the long-rate row's 100/500 December rates, and the flattened usage baseline were otherwise written by the real `df089a0` server.
