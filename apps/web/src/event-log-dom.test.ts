@@ -255,6 +255,8 @@ describe("paged event log React markup", () => {
     const latestMarkup = renderToStaticMarkup(latestView);
 
     expect((latestMarkup.match(/<li(?:\s|>)/g) ?? [])).toHaveLength(500);
+    // List markers continue from the first row's seq instead of restarting at 1.
+    expect(latestMarkup).toContain('<ol class="event-log" start="1501">');
     expect(latestMarkup).toContain("顯示較早的事件");
     expect(latestMarkup).not.toContain("顯示較新的事件");
     findButton(latestView, "顯示較早的事件").props.onClick?.();

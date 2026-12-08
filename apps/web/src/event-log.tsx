@@ -36,7 +36,8 @@ export function EventLog({
           )}
         </div>
       )}
-      <ol ref={logRef} className="event-log">
+      {/* Number the markers from the first row's seq so a later page does not restart at 1. */}
+      <ol ref={logRef} className="event-log" start={page.rows[0]?.seq}>
         {page.rows.map((event) => (
           <li
             key={event.event_id}
