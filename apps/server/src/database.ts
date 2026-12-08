@@ -30,6 +30,7 @@ interface RunRow {
   player_id: string;
   seed: string;
   lock_epoch: number;
+  event_count: number;
   state_json: string;
   usage_json: string;
   created_at: string;
@@ -113,6 +114,8 @@ export type PaidDispatchState = "legacy" | "enabled" | "blocked";
 
 export interface DatabaseMigrationHooks {
   readonly beforeParseRunStateForVersionRecovery?: (runId: string) => void;
+  /** Test-only reference path used to compare incremental persistence with full recomputation. */
+  readonly forceFullEventChainHash?: boolean;
 }
 
 /** The immutable version selection pinned to a run, including 1.1 indexes kept internally in slice A. */
@@ -848,6 +851,7 @@ function timelineId(runId: string, generation: number): string {
 export class GameDatabase {
   readonly raw: Database.Database;
   readonly #defaultBudgetLimits: BudgetLimits;
+  readonly #forceFullEventChainHash: boolean;
   readonly #legacyUsageCostNanos: (usage: UsageReport) => number;
   readonly #legacyRatesForModel: (
     model: string,
@@ -873,6 +877,7 @@ export class GameDatabase {
     migrationHooks: DatabaseMigrationHooks = {},
   ) {
     this.#defaultBudgetLimits = defaultBudgetLimits;
+    this.#forceFullEventChainHash = migrationHooks.forceFullEventChainHash ?? false;
     this.#legacyUsageCostNanos = legacyUsageCostNanos;
     this.#legacyRatesForModel = legacyRatesForModel;
     this.raw = new Database(path);
@@ -890,6 +895,7 @@ export class GameDatabase {
         player_id TEXT NOT NULL,
         seed TEXT NOT NULL,
         lock_epoch INTEGER NOT NULL DEFAULT 0,
+        event_count INTEGER NOT NULL DEFAULT 0,
         state_json TEXT NOT NULL,
         usage_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -1118,6 +1124,26 @@ export class GameDatabase {
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
+    const eventCountAdded = this.ensureColumn("runs", "event_count", "INTEGER NOT NULL DEFAULT 0");
+    if (eventCountAdded) {
+      this.raw.prepare(`
+        UPDATE runs SET event_count = (
+          SELECT COUNT(*) FROM events WHERE events.run_id = runs.run_id
+        )
+      `).run();
+    }
+    this.raw.exec(`
+      CREATE TRIGGER IF NOT EXISTS events_increment_run_count
+      AFTER INSERT ON events
+      BEGIN
+        UPDATE runs SET event_count = event_count + 1 WHERE run_id = NEW.run_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS events_decrement_run_count
+      AFTER DELETE ON events
+      BEGIN
+        UPDATE runs SET event_count = event_count - 1 WHERE run_id = OLD.run_id;
+      END;
+    `);
     this.ensureColumn("runs", "paid_dispatch_state", "TEXT NOT NULL DEFAULT 'legacy'");
     this.ensureColumn("runs", "paid_dispatch_cutover_usage_json", "TEXT");
     this.ensureColumn("runs", "paid_dispatch_cutover_decision_order", "INTEGER");
@@ -3146,47 +3172,50 @@ export class GameDatabase {
         );
       }
       const previous = this.raw.prepare(
-        "SELECT state_json, writer_evidence_json, timeline_id FROM runs WHERE run_id = ?",
+        "SELECT state_json, writer_evidence_json, timeline_id, event_count " +
+        "FROM runs WHERE run_id = ?",
       ).get(runId) as {
         state_json: string;
         writer_evidence_json: string | null;
         timeline_id: string;
+        event_count: number;
       } | undefined;
       const previousState = previous === undefined ? undefined : JSON.parse(previous.state_json) as EngineState;
-      const storedPrefix = this.raw.prepare(`
-        WITH run_events AS (
-          SELECT seq, chain_hash FROM events WHERE run_id = ?
-        )
-        SELECT
-          COUNT(*) AS event_count,
-          (SELECT seq FROM run_events ORDER BY seq DESC LIMIT 1) AS last_seq,
-          (SELECT chain_hash FROM run_events ORDER BY seq DESC LIMIT 1) AS chain_hash
-        FROM run_events
-      `).get(runId) as {
-        event_count: number;
-        last_seq: number | null;
-        chain_hash: string | null;
-      };
+      const storedTail = this.raw.prepare(`
+        SELECT seq, chain_hash FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1
+      `).get(runId) as { seq: number; chain_hash: string } | undefined;
       const previousLastEvent = previousState?.events.at(-1);
-      const prefixIsCurrent =
+      const storedPrefixIsCurrent =
+        !this.#forceFullEventChainHash &&
         Number.isInteger(oldEventCount) &&
         oldEventCount >= 0 &&
         oldEventCount <= state.events.length &&
         previousState !== undefined &&
         previousState.events.length === oldEventCount &&
-        storedPrefix.event_count === oldEventCount &&
+        previous?.event_count === oldEventCount &&
         (oldEventCount === 0
-          ? storedPrefix.last_seq === null &&
-            storedPrefix.chain_hash === null &&
+          ? storedTail === undefined &&
             previousState.eventChainHead === EMPTY_EVENT_CHAIN_HASH
-          : storedPrefix.last_seq === previousLastEvent?.seq &&
-            storedPrefix.chain_hash !== null &&
-            storedPrefix.chain_hash === previousState.eventChainHead);
-      const newEventRows = prefixIsCurrent
+          : storedTail !== undefined &&
+            previousLastEvent !== undefined &&
+            storedTail.seq === previousLastEvent.seq &&
+            storedTail.chain_hash === previousState.eventChainHead);
+      const incrementalEventRows = storedPrefixIsCurrent
         ? eventsWithChainHashesFrom(
             state.events.slice(oldEventCount),
-            storedPrefix.chain_hash ?? EMPTY_EVENT_CHAIN_HASH,
+            storedTail?.chain_hash ?? EMPTY_EVENT_CHAIN_HASH,
           )
+        : undefined;
+      const continuedHead = incrementalEventRows?.at(-1)?.chainHash ??
+        storedTail?.chain_hash ?? EMPTY_EVENT_CHAIN_HASH;
+      // Engine emit() appends to the in-memory event list and advances this
+      // head in the same mutation. Restore/import paths recompute it from the
+      // restored list. Equality here therefore proves that the incoming list
+      // extends this transaction's stored prefix; otherwise use the old full path.
+      const incomingExtendsStoredPrefix = incrementalEventRows !== undefined &&
+        continuedHead === state.eventChainHead;
+      const newEventRows = incomingExtendsStoredPrefix
+        ? incrementalEventRows
         : eventsWithChainHashes(state.events).slice(oldEventCount);
       const unrecordedWorldBatch = options.writerEvidence === undefined &&
         previous?.writer_evidence_json !== null &&

@@ -5,6 +5,22 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const chainHashStep = vi.hoisted(() => vi.fn());
+const deterministicEntropy = vi.hoisted(() => ({ call: 0 }));
+
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...actual,
+    randomBytes: (size: number) => {
+      const bytes = Buffer.alloc(size);
+      for (let index = 0; index < size; index += 1) {
+        bytes[index] = (deterministicEntropy.call * 31 + index) & 0xff;
+      }
+      deterministicEntropy.call += 1;
+      return bytes;
+    },
+  };
+});
 
 vi.mock("@cog/engine", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@cog/engine")>();
@@ -32,7 +48,6 @@ import {
   type CanonicalJsonValue,
   type EngineState,
 } from "@cog/engine";
-import { eventsWithChainHashes } from "../src/database.js";
 import { createServer, type CogServer } from "../src/index.js";
 
 interface JsonResponse<T> {
@@ -76,10 +91,17 @@ interface Fixture {
 }
 
 const fixtures: Fixture[] = [];
+const FIXED_NOW = "2026-12-08T04:05:06.000Z";
 
-async function startServer(): Promise<Fixture> {
+async function startServer(options: { readonly forceFullEventChainHash?: boolean } = {}): Promise<Fixture> {
   const directory = await mkdtemp(join(tmpdir(), "cog-chain-hash-"));
-  const app = await createServer({ databasePath: join(directory, "game.sqlite") });
+  const app = await createServer({
+    databasePath: join(directory, "game.sqlite"),
+    clock: { now: () => new Date(FIXED_NOW) },
+    databaseMigrationHooks: {
+      forceFullEventChainHash: options.forceFullEventChainHash ?? false,
+    },
+  });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");
@@ -100,6 +122,8 @@ afterEach(async () => {
     await rm(directory, { recursive: true, force: true });
   }
   chainHashStep.mockClear();
+  deterministicEntropy.call = 0;
+  vi.restoreAllMocks();
 });
 
 function mockCreateBody(worldId: string): Record<string, unknown> {
@@ -145,13 +169,21 @@ function chainRows(app: CogServer, runId: string): Array<{
   ).all(runId) as Array<{ event_json: string; chain_hash: string }>;
 }
 
+function fullChainHashes(events: EngineState["events"]): string[] {
+  let chainHash = EMPTY_EVENT_CHAIN_HASH;
+  return events.map((event) => {
+    chainHash = nextEventChainHash(chainHash, event as unknown as CanonicalJsonValue);
+    return chainHash;
+  });
+}
+
 function expectStoredChainToMatchOracle(app: CogServer, runId: string): void {
   const state = storedState(app, runId);
   const rows = chainRows(app, runId);
-  const oracle = eventsWithChainHashes(state.events);
+  const oracle = fullChainHashes(state.events);
   expect(rows.map((row) => JSON.parse(row.event_json))).toEqual(state.events);
-  expect(rows.map((row) => row.chain_hash)).toEqual(oracle.map((row) => row.chainHash));
-  expect(state.eventChainHead).toBe(oracle.at(-1)?.chainHash ?? EMPTY_EVENT_CHAIN_HASH);
+  expect(rows.map((row) => row.chain_hash)).toEqual(oracle);
+  expect(state.eventChainHead).toBe(oracle.at(-1) ?? EMPTY_EVENT_CHAIN_HASH);
 }
 
 async function advance(
@@ -211,6 +243,140 @@ function eventOrigins(app: CogServer, runId: string): unknown[] {
   ).all(runId) as unknown[];
 }
 
+function resetDeterministicIds(): void {
+  deterministicEntropy.call = 0;
+}
+
+async function changedPrefixScenario(forceFullEventChainHash: boolean): Promise<{
+  readonly rows: ReturnType<typeof chainRows>;
+  readonly origins: unknown[];
+  readonly expectedHashes: string[];
+}> {
+  resetDeterministicIds();
+  const { app, client } = await startServer({ forceFullEventChainHash });
+  const run = await createMockRun(client, "wld_incremental_changed_prefix");
+  const initial = storedState(app, run.runId);
+  const committed = appendSyntheticEvents(initial, 3);
+  app.gameDatabase.commitState(run.runId, committed, 0, initial.memories.length);
+
+  const changedEvents = committed.events.map((event, index) => index === 1
+    ? { ...event, payload: { ...event.payload, changed_prefix: true } }
+    : event) as EngineState["events"];
+  const changedHashes = fullChainHashes(changedEvents);
+  const changedPrefix = withStateHash({
+    ...committed,
+    events: changedEvents,
+    eventChainHead: changedHashes.at(-1) ?? EMPTY_EVENT_CHAIN_HASH,
+  });
+  const incoming = appendSyntheticEvents(changedPrefix, 1);
+  app.gameDatabase.commitState(
+    run.runId,
+    incoming,
+    committed.events.length,
+    committed.memories.length,
+  );
+  return {
+    rows: chainRows(app, run.runId),
+    origins: eventOrigins(app, run.runId),
+    expectedHashes: fullChainHashes(incoming.events),
+  };
+}
+
+async function rewindScenario(forceFullEventChainHash: boolean): Promise<{
+  readonly savedState: EngineState;
+  readonly firstBranch: EngineState;
+  readonly replayedBranch: EngineState;
+  readonly origins: unknown[];
+}> {
+  resetDeterministicIds();
+  const { app, client } = await startServer({ forceFullEventChainHash });
+  const run = await createMockRun(client, "wld_incremental_rewind");
+  await advance(client, run.runId, run.epoch, 2);
+  const savedState = storedState(app, run.runId);
+  const saved = await client.post<{ save_id: string }>(
+    "/v1/runs/" + run.runId + "/saves",
+    { label: "incremental rewind" },
+    run.epoch,
+  );
+  expect(saved.response.status).toBe(201);
+
+  await advance(client, run.runId, run.epoch, 30);
+  const firstBranch = storedState(app, run.runId);
+  expectStoredChainToMatchOracle(app, run.runId);
+
+  const loaded = await client.post(
+    "/v1/saves/" + saved.body.save_id + "/load",
+    {},
+    run.epoch,
+  );
+  expect(loaded.response.status).toBe(200);
+  expect(storedState(app, run.runId).eventChainHead).toBe(savedState.eventChainHead);
+
+  await advance(client, run.runId, run.epoch, 30);
+  const replayedBranch = storedState(app, run.runId);
+  expectStoredChainToMatchOracle(app, run.runId);
+  return {
+    savedState,
+    firstBranch,
+    replayedBranch,
+    origins: eventOrigins(app, run.runId),
+  };
+}
+
+async function fixtureRoundTrip(
+  path: string,
+  portableExport: boolean,
+  forceFullEventChainHash: boolean,
+): Promise<string> {
+  resetDeterministicIds();
+  const body = JSON.parse(await readFile(resolve(path), "utf8")) as ImportBody;
+  const first = await startServer({ forceFullEventChainHash });
+  const imported = await first.client.post<{ run_id: string; save_id: string }>(
+    "/v1/saves/import",
+    body,
+  );
+  expect(imported.response.status, path).toBe(201);
+  expectStoredChainToMatchOracle(first.app, imported.body.run_id);
+  const firstExport = await first.client.json<ImportBody>(
+    "/v1/saves/" + imported.body.save_id + "/export" +
+      (portableExport ? "?format=portable" : ""),
+  );
+  expect(firstExport.response.status, path).toBe(200);
+
+  const second = await startServer({ forceFullEventChainHash });
+  const importedAgain = await second.client.post<{ run_id: string; save_id: string }>(
+    "/v1/saves/import",
+    firstExport.body,
+  );
+  expect(importedAgain.response.status, path).toBe(201);
+  const claimed = await second.client.post<{ run_lock_epoch: number }>(
+    "/v1/runs/" + importedAgain.body.run_id + "/claim",
+    {},
+  );
+  expect(claimed.response.status, path).toBe(200);
+  for (let step = 0; step < 3; step += 1) {
+    await advance(
+      second.client,
+      importedAgain.body.run_id,
+      claimed.body.run_lock_epoch,
+      1,
+    );
+    expectStoredChainToMatchOracle(second.app, importedAgain.body.run_id);
+  }
+  const saved = await second.client.post<{ save_id: string }>(
+    "/v1/runs/" + importedAgain.body.run_id + "/saves",
+    { label: "incremental fixture continuation" },
+    claimed.body.run_lock_epoch,
+  );
+  expect(saved.response.status, path).toBe(201);
+  const finalExport = await second.client.json<ImportBody>(
+    "/v1/saves/" + saved.body.save_id + "/export" +
+      (portableExport ? "?format=portable" : ""),
+  );
+  expect(finalExport.response.status, path).toBe(200);
+  return finalExport.raw;
+}
+
 describe("incremental event chain hashing", () => {
   it("matches the full oracle for empty, zero-event, multi-event, and sequential HTTP commits", async () => {
     const { app, client } = await startServer();
@@ -232,47 +398,30 @@ describe("incremental event chain hashing", () => {
     }
   });
 
+  it("falls back to full hashing when the incoming prefix differs from the committed prefix", async () => {
+    const candidate = await changedPrefixScenario(false);
+    const base = await changedPrefixScenario(true);
+    expect(base.rows.at(-1)?.chain_hash).toBe(base.expectedHashes.at(-1));
+    expect(candidate.rows).toEqual(base.rows);
+    expect(candidate.origins).toEqual(base.origins);
+  });
+
   it("restarts from the loaded timeline head and preserves event origins on a replayed branch", async () => {
-    const { app, client } = await startServer();
-    const run = await createMockRun(client, "wld_incremental_rewind");
-    await advance(client, run.runId, run.epoch, 2);
-    const savedState = storedState(app, run.runId);
-    const saved = await client.post<{ save_id: string }>(
-      "/v1/runs/" + run.runId + "/saves",
-      { label: "incremental rewind" },
-      run.epoch,
-    );
-    expect(saved.response.status).toBe(201);
+    const candidate = await rewindScenario(false);
+    const base = await rewindScenario(true);
+    expect(candidate.firstBranch.events.length).toBeGreaterThan(candidate.savedState.events.length);
+    expect(candidate.replayedBranch.events).toEqual(candidate.firstBranch.events);
+    expect(candidate.replayedBranch.eventChainHead).toBe(candidate.firstBranch.eventChainHead);
 
-    await advance(client, run.runId, run.epoch, 30);
-    const firstBranch = storedState(app, run.runId);
-    expect(firstBranch.events.length).toBeGreaterThan(savedState.events.length);
-    expectStoredChainToMatchOracle(app, run.runId);
-    const originsBeforeLoad = eventOrigins(app, run.runId);
-
-    const loaded = await client.post(
-      "/v1/saves/" + saved.body.save_id + "/load",
-      {},
-      run.epoch,
-    );
-    expect(loaded.response.status).toBe(200);
-    expect(storedState(app, run.runId).eventChainHead).toBe(savedState.eventChainHead);
-
-    await advance(client, run.runId, run.epoch, 30);
-    const replayedBranch = storedState(app, run.runId);
-    expect(replayedBranch.events).toEqual(firstBranch.events);
-    expect(replayedBranch.eventChainHead).toBe(firstBranch.eventChainHead);
-    expectStoredChainToMatchOracle(app, run.runId);
-
-    let wrongPreLoadContinuation = firstBranch.eventChainHead;
-    for (const event of replayedBranch.events.slice(savedState.events.length)) {
+    let wrongPreLoadContinuation = candidate.firstBranch.eventChainHead;
+    for (const event of candidate.replayedBranch.events.slice(candidate.savedState.events.length)) {
       wrongPreLoadContinuation = nextEventChainHash(
         wrongPreLoadContinuation,
         event as unknown as CanonicalJsonValue,
       );
     }
-    expect(replayedBranch.eventChainHead).not.toBe(wrongPreLoadContinuation);
-    expect(eventOrigins(app, run.runId)).toEqual(originsBeforeLoad);
+    expect(candidate.replayedBranch.eventChainHead).not.toBe(wrongPreLoadContinuation);
+    expect(candidate.origins).toEqual(base.origins);
   });
 
   it("rolls back a failed commit transaction and safely retries the same state", async () => {
@@ -308,41 +457,15 @@ describe("incremental event chain hashing", () => {
     expectStoredChainToMatchOracle(app, run.runId);
   });
 
-  it("round-trips the existing portable fixture, then continues with oracle-identical hashes", async () => {
-    const portable = JSON.parse(await readFile(resolve(
-      "apps/server/test/fixtures/076e4d8-p1-1-portable-export.json",
-    ), "utf8")) as ImportBody;
-    const first = await startServer();
-    const imported = await first.client.post<{ run_id: string; save_id: string }>(
-      "/v1/saves/import",
-      portable,
-    );
-    expect(imported.response.status).toBe(201);
-    expectStoredChainToMatchOracle(first.app, imported.body.run_id);
-
-    const reexported = await first.client.json<ImportBody>(
-      "/v1/saves/" + imported.body.save_id + "/export?format=portable",
-    );
-    expect(reexported.response.status).toBe(200);
-    expect(reexported.raw).toBe(JSON.stringify(reexported.body));
-
-    const second = await startServer();
-    const importedAgain = await second.client.post<{ run_id: string; save_id: string }>(
-      "/v1/saves/import",
-      reexported.body,
-    );
-    expect(importedAgain.response.status).toBe(201);
-    expectStoredChainToMatchOracle(second.app, importedAgain.body.run_id);
-    const claimed = await second.client.post<{ run_lock_epoch: number }>(
-      "/v1/runs/" + importedAgain.body.run_id + "/claim",
-      {},
-    );
-    expect(claimed.response.status).toBe(200);
-    for (let step = 0; step < 3; step += 1) {
-      await advance(second.client, importedAgain.body.run_id, claimed.body.run_lock_epoch, 1);
-      expectStoredChainToMatchOracle(second.app, importedAgain.body.run_id);
-    }
-  });
+  it.each([
+    ["tests/fixtures/legacy/42d04b5-snapshot-a.json", false],
+    ["tests/fixtures/legacy/3927395-snapshot-a.json", false],
+    ["apps/server/test/fixtures/076e4d8-p1-1-portable-export.json", true],
+  ] as const)("matches base export bytes after round-trip continuation: %s", async (path, portable) => {
+    const candidate = await fixtureRoundTrip(path, portable, false);
+    const base = await fixtureRoundTrip(path, portable, true);
+    expect(candidate).toBe(base);
+  }, 120_000);
 
   it("hashes only appended events and uses the full oracle when the stored prefix is incomplete", async () => {
     const { app, client } = await startServer();
@@ -362,6 +485,13 @@ describe("incremental event chain hashing", () => {
     chainHashStep.mockClear();
     app.gameDatabase.commitState(run.runId, second, second.events.length, second.memories.length);
     expect(chainHashStep).not.toHaveBeenCalled();
+
+    const prepare = vi.spyOn(app.gameDatabase.raw, "prepare");
+    app.gameDatabase.commitState(run.runId, second, second.events.length, second.memories.length);
+    const preparedSql = prepare.mock.calls.map(([sql]) => String(sql)).join("\n");
+    expect(preparedSql).not.toMatch(/\bCOUNT\s*\(\s*\*\s*\)/iu);
+    expect(preparedSql).toMatch(/FROM events WHERE run_id = \?\s+ORDER BY seq DESC LIMIT 1/iu);
+    prepare.mockRestore();
 
     app.gameDatabase.raw.prepare("DELETE FROM events WHERE run_id = ? AND seq = ?")
       .run(run.runId, second.events[49]?.seq);
