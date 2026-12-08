@@ -19,7 +19,7 @@ declare const console: {
 };
 
 const SEED = "5f2c9a7e13b40d68";
-const STARTS = [600, 1_080, 1_260] as const;
+const STARTS = [600, 840, 1_080] as const; // 10:00, 14:00, 18:00 (docs/plan/08 section 5, revised gate 1716399)
 const ACTORS = ["chr_xiaoqing", "chr_azhe", "chr_wenwen"] as const;
 
 function resolveRuleFallbacks(state: EngineState, sequence: { value: number }): EngineState {
