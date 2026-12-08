@@ -656,6 +656,64 @@ function writerEvidenceTraces(evidence: WriterEvidence): readonly ReplayTrace[] 
     : [evidence.replayTrace, ...evidence.replaySegments];
 }
 
+interface AppendedDecisionRecords {
+  readonly segmentIndex: number;
+  readonly records: readonly DramaticDecisionRecord[];
+}
+
+function sameReplaySegment(
+  previous: ReplayTrace,
+  next: ReplayTrace,
+): boolean {
+  const previousFirstCheck = previous.checks[0];
+  const nextFirstCheck = next.checks[0];
+  return previous.origin_run_id === next.origin_run_id &&
+    previous.initial_state_hash === next.initial_state_hash &&
+    previousFirstCheck.state_version === nextFirstCheck.state_version &&
+    previousFirstCheck.state_hash === nextFirstCheck.state_hash;
+}
+
+function appendedDecisionRecords(
+  previousEvidence: WriterEvidence,
+  nextEvidence: WriterEvidence,
+): AppendedDecisionRecords | undefined {
+  if (previousEvidence.kind !== nextEvidence.kind) return undefined;
+  const previousTraces = writerEvidenceTraces(previousEvidence);
+  const nextTraces = writerEvidenceTraces(nextEvidence);
+  if (previousTraces.length === 0 || previousTraces.length !== nextTraces.length) {
+    return undefined;
+  }
+
+  const lastSegmentIndex = previousTraces.length - 1;
+  for (let segmentIndex = 0; segmentIndex < previousTraces.length; segmentIndex += 1) {
+    const previousTrace = previousTraces[segmentIndex];
+    const nextTrace = nextTraces[segmentIndex];
+    if (previousTrace === undefined || nextTrace === undefined ||
+        !sameReplaySegment(previousTrace, nextTrace)) {
+      return undefined;
+    }
+    const previousRecords = previousTrace.decision_records ?? [];
+    const nextRecords = nextTrace.decision_records ?? [];
+    if (segmentIndex === lastSegmentIndex
+      ? nextRecords.length < previousRecords.length
+      : nextRecords.length !== previousRecords.length) {
+      return undefined;
+    }
+    const previousLast = previousRecords.at(-1);
+    if (previousLast !== undefined &&
+        JSON.stringify(previousLast) !== JSON.stringify(nextRecords[previousRecords.length - 1])) {
+      return undefined;
+    }
+  }
+
+  const previousLastRecords = previousTraces[lastSegmentIndex]?.decision_records ?? [];
+  const nextLastRecords = nextTraces[lastSegmentIndex]?.decision_records ?? [];
+  return {
+    segmentIndex: lastSegmentIndex,
+    records: nextLastRecords.slice(previousLastRecords.length),
+  };
+}
+
 function parseRun(row: RunRow): StoredRun {
   const parsedState = JSON.parse(row.state_json) as EngineState;
   const versions = parsedVersions(row.versions_json, parsedState);
@@ -1683,7 +1741,27 @@ export class GameDatabase {
       .run(token, playerId, createdAt);
   }
 
-  private syncDecisionRecordsUnsafe(runId: string, evidence: WriterEvidence | undefined): void {
+  private insertDecisionRecordsUnsafe(
+    runId: string,
+    segmentIndex: number,
+    records: readonly DramaticDecisionRecord[],
+  ): void {
+    if (records.length === 0) return;
+    const insert = this.raw.prepare(`
+      INSERT INTO decision_records(run_id, segment_index, decision_id, record_json)
+      VALUES (?, ?, ?, ?)
+    `);
+    for (const record of records) {
+      insert.run(
+        runId,
+        segmentIndex,
+        record.decision_id,
+        JSON.stringify(decisionRecordForRun(record, runId)),
+      );
+    }
+  }
+
+  private rebuildDecisionRecordsUnsafe(runId: string, evidence: WriterEvidence | undefined): void {
     this.raw.prepare("DELETE FROM decision_records WHERE run_id = ?").run(runId);
     if (evidence === undefined) return;
     const insert = this.raw.prepare(`
@@ -1700,6 +1778,62 @@ export class GameDatabase {
         );
       }
     });
+  }
+
+  private storedDecisionRecordTailsMatchUnsafe(
+    runId: string,
+    evidence: WriterEvidence,
+  ): boolean {
+    const traces = writerEvidenceTraces(evidence);
+    const unexpectedSegment = this.raw.prepare(`
+      SELECT segment_index FROM decision_records
+      WHERE run_id = ? AND segment_index >= ?
+      LIMIT 1
+    `).get(runId, traces.length) as { segment_index: number } | undefined;
+    if (unexpectedSegment !== undefined) return false;
+
+    const storedRecord = this.raw.prepare(`
+      SELECT record_json FROM decision_records
+      WHERE run_id = ? AND segment_index = ? AND decision_id = ?
+    `);
+    const anyStoredRecord = this.raw.prepare(`
+      SELECT 1 AS present FROM decision_records
+      WHERE run_id = ? AND segment_index = ?
+      LIMIT 1
+    `);
+    for (let segmentIndex = 0; segmentIndex < traces.length; segmentIndex += 1) {
+      const records = traces[segmentIndex]?.decision_records ?? [];
+      const lastRecord = records.at(-1);
+      if (lastRecord === undefined) {
+        if (anyStoredRecord.get(runId, segmentIndex) !== undefined) return false;
+        continue;
+      }
+      const row = storedRecord.get(
+        runId,
+        segmentIndex,
+        lastRecord.decision_id,
+      ) as { record_json: string } | undefined;
+      if (row?.record_json !== JSON.stringify(decisionRecordForRun(lastRecord, runId))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private syncDecisionRecordsUnsafe(
+    runId: string,
+    evidence: WriterEvidence | undefined,
+    previousEvidence?: WriterEvidence,
+  ): void {
+    if (previousEvidence !== undefined && evidence !== undefined) {
+      const appended = appendedDecisionRecords(previousEvidence, evidence);
+      if (appended !== undefined &&
+          this.storedDecisionRecordTailsMatchUnsafe(runId, previousEvidence)) {
+        this.insertDecisionRecordsUnsafe(runId, appended.segmentIndex, appended.records);
+        return;
+      }
+    }
+    this.rebuildDecisionRecordsUnsafe(runId, evidence);
   }
 
   createRun(
@@ -2909,6 +3043,10 @@ export class GameDatabase {
     writerEvidence?: WriterEvidence,
   ): void {
     const transaction = this.raw.transaction(() => {
+      const previous = this.raw.prepare(
+        "SELECT writer_evidence_json FROM runs WHERE run_id = ?",
+      ).get(runId) as { writer_evidence_json: string | null } | undefined;
+      const previousEvidence = parsedWriterEvidence(previous?.writer_evidence_json);
       this.raw.prepare(`
         UPDATE runs SET state_json = ?,
           writer_evidence_json = ?,
@@ -2949,7 +3087,7 @@ export class GameDatabase {
         decision.timelineId,
         decision.sourceEvent === null ? null : JSON.stringify(decision.sourceEvent),
       );
-      this.syncDecisionRecordsUnsafe(runId, writerEvidence);
+      this.syncDecisionRecordsUnsafe(runId, writerEvidence, previousEvidence);
     });
     transaction();
   }
@@ -3116,7 +3254,11 @@ export class GameDatabase {
         );
       }
       if (options.writerEvidence !== undefined || unrecordedWorldBatch) {
-        this.syncDecisionRecordsUnsafe(runId, options.writerEvidence);
+        this.syncDecisionRecordsUnsafe(
+          runId,
+          options.writerEvidence,
+          parsedWriterEvidence(previous?.writer_evidence_json),
+        );
       }
     });
     transaction();
