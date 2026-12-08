@@ -103,7 +103,16 @@ def canonical_text(obj) -> str:
     if isinstance(obj, (int, float)):
         return ecmascript_number(obj)
     if isinstance(obj, str):
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        normalized = obj.encode(
+            "utf-16-le", errors="surrogatepass"
+        ).decode("utf-16-le", errors="surrogatepass")
+        rendered = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+        return "".join(
+            f"\\u{ord(character):04x}"
+            if 0xD800 <= ord(character) <= 0xDFFF
+            else character
+            for character in rendered
+        )
     if isinstance(obj, list):
         return "[" + ",".join(canonical_text(value) for value in obj) + "]"
     if isinstance(obj, dict):
@@ -720,8 +729,35 @@ REACTION_SLOTS = (
     "alone",
 )
 TEMPLATE_QUOTE_CHARACTERS = frozenset(
-    "\"'`«»‹›“”‘’„‟‚‛「」『』〝〞＂＇"
+    "\"'`«»‹›“”‘’„‟‚‛「」『』〝〞〟﹁﹂﹃﹄｢｣＂＇"
 )
+TEMPLATE_LINE_BREAK_CODE_POINTS = frozenset((
+    0x000A,
+    0x000B,
+    0x000C,
+    0x000D,
+    0x001C,
+    0x001D,
+    0x001E,
+    0x0085,
+))
+
+
+def is_template_quote(character: str) -> bool:
+    unicode_name = unicodedata.name(character, "")
+    return (
+        character in TEMPLATE_QUOTE_CHARACTERS
+        or unicodedata.category(character) in ("Pi", "Pf")
+        or "QUOTATION MARK" in unicode_name
+        or "APOSTROPHE" in unicode_name
+    )
+
+
+def is_template_line_break(character: str) -> bool:
+    return (
+        ord(character) in TEMPLATE_LINE_BREAK_CODE_POINTS
+        or unicodedata.category(character) in ("Zl", "Zp")
+    )
 
 
 def reaction_line_issues(line: dict) -> list[str]:
@@ -733,11 +769,9 @@ def reaction_line_issues(line: dict) -> list[str]:
     if (
         "{" in without_allowed_placeholder
         or "}" in without_allowed_placeholder
-        or "\n" in text
-        or "\r" in text
         or any(
-            character in TEMPLATE_QUOTE_CHARACTERS
-            or unicodedata.category(character) in ("Pi", "Pf")
+            is_template_quote(character)
+            or is_template_line_break(character)
             for character in text
         )
     ):
@@ -745,15 +779,31 @@ def reaction_line_issues(line: dict) -> list[str]:
     return issues
 
 
-def persona_pack_issues(pack: dict) -> list[str]:
+def reaction_library_issues(reactions: dict) -> list[str]:
     issues: list[str] = []
     line_ids: list[str] = []
     for slot in REACTION_SLOTS:
-        for line in pack["reactions"][slot]:
+        for line in reactions[slot]:
             issues.extend(reaction_line_issues(line))
             line_ids.append(line["line_id"])
     if len(line_ids) != len(set(line_ids)):
         issues.append("PERSONA_LINE_ID_DUPLICATE")
+    return issues
+
+
+def persona_pack_issues(pack: dict) -> list[str]:
+    return reaction_library_issues(pack["reactions"])
+
+
+def opening_hook_issues(
+    opening_hook: dict,
+    event_template_ids: set[str] | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    if event_template_ids is not None and opening_hook["template_id"] not in event_template_ids:
+        issues.append("OPENING_HOOK_TEMPLATE_UNKNOWN")
+    if "mystery" in opening_hook:
+        issues.append("OPENING_HOOK_MYSTERY_RESERVED")
     return issues
 
 
@@ -791,10 +841,7 @@ def persona_setup_issues(
 
     opening_hook = setup["opening_hook"]
     if opening_hook is not None:
-        if event_template_ids is not None and opening_hook["template_id"] not in event_template_ids:
-            issues.append("OPENING_HOOK_TEMPLATE_UNKNOWN")
-        if "mystery" in opening_hook:
-            issues.append("OPENING_HOOK_MYSTERY_RESERVED")
+        issues.extend(opening_hook_issues(opening_hook, event_template_ids))
     return issues
 
 
@@ -804,17 +851,36 @@ def ambient_line_issues(ambient_line: dict) -> list[str]:
     return []
 
 
+def payload_action_started_issues(payload: dict) -> list[str]:
+    ambient_line = payload.get("ambient_line")
+    return ambient_line_issues(ambient_line) if ambient_line is not None else []
+
+
 def committed_event_persona_issues(event: dict) -> list[str]:
     if event["type"] != "action_started":
         return []
-    ambient_line = event["payload"].get("ambient_line")
-    return ambient_line_issues(ambient_line) if ambient_line is not None else []
+    return payload_action_started_issues(event["payload"])
+
+
+def save_uses_persona_revision(snapshot: dict) -> bool:
+    versions = snapshot["versions"]
+    return (
+        "persona_setup" in snapshot
+        or "persona_setup_hash" in versions
+        or any(
+            isinstance(event.get("payload"), dict)
+            and "ambient_line" in event["payload"]
+            for event in snapshot["events"]
+        )
+    )
 
 
 def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | None = None) -> list[str]:
     issues: list[str] = []
     versions = snapshot["versions"]
     contract_revision = versions.get("contract_revision")
+    if save_uses_persona_revision(snapshot) and contract_revision != "1.2":
+        issues.append("PERSONA_CONTRACT_REVISION_REQUIRED")
     if contract_revision not in ("1.1", "1.2"):
         return issues
     world = snapshot["world_config"]
@@ -1253,12 +1319,18 @@ def semantic_issues(row: dict, value) -> list[str]:
     definition = row["definition"]
     if definition == "ReactionLine":
         return reaction_line_issues(value)
+    if definition == "ReactionLibrary":
+        return reaction_library_issues(value)
     if definition == "PersonaPack":
         return persona_pack_issues(value)
     if definition == "PersonaSetup":
         return persona_setup_issues(value)
+    if definition == "OpeningHook":
+        return opening_hook_issues(value)
     if definition == "AmbientLine":
         return ambient_line_issues(value)
+    if definition == "PayloadActionStarted":
+        return payload_action_started_issues(value)
     if definition == "CommittedEvent":
         return committed_event_persona_issues(value)
     if path == "05-rejected-proposal.json":
@@ -1378,6 +1450,29 @@ check(int(boundaries["first_unsafe"]) == MAX_SAFE_INTEGER + 1, "shared first-uns
 check(int(boundaries["safe_factor"]) * int(boundaries["overflowing_rate"]) > MAX_SAFE_INTEGER,
       "shared multiplication-overflow control is not overflowing")
 check(utf16_length("😀" * 30) == 60 and utf16_length("😀" * 31) == 62, "UTF-16 label counter mismatch")
+
+# Persona-only save fields require the 1.2 marker even when semantic validation is
+# called directly on an instance that schema validation already rejected.
+persona_revision_source = examples_by_path["21-persona-setup.json"]
+persona_revision_cases: list[tuple[str, dict]] = []
+mut = copy.deepcopy(persona_revision_source)
+mut["versions"]["contract_revision"] = "1.1"
+persona_revision_cases.append(("persona_setup", mut))
+mut = copy.deepcopy(persona_revision_source)
+mut["versions"]["contract_revision"] = "1.1"
+del mut["persona_setup"]
+persona_revision_cases.append(("persona_setup_hash", mut))
+mut = copy.deepcopy(persona_revision_source)
+mut["versions"]["contract_revision"] = "1.1"
+del mut["persona_setup"]
+del mut["versions"]["persona_setup_hash"]
+mut["events"] = [examples_by_path["22-action-started-ambient.json"]]
+persona_revision_cases.append(("ambient_line", mut))
+for label, value in persona_revision_cases:
+    check(
+        save_semantic_issues(value)[:1] == ["PERSONA_CONTRACT_REVISION_REQUIRED"],
+        f"{label}: missing semantic rejection for a persona field without revision 1.2",
+    )
 
 # Generic readers retain old open payloads; 1.1 writers require their marker/body.
 legacy_completed = copy.deepcopy(examples_by_path["15-joy-completed.json"]["events"][0])

@@ -37,8 +37,13 @@ const revision12Cases = [
   ["21-persona-setup.json", "SaveSnapshot", "valid"],
   ["negative/21-template-too-long.json", "ReactionLine", "valid"],
   ["negative/21-extra-placeholder.json", "ReactionLine", "valid"],
+  ["negative/21-template-line-separator.json", "ReactionLine", "valid"],
+  ["negative/21-template-paragraph-separator.json", "ReactionLine", "valid"],
+  ["negative/21-template-next-line.json", "ReactionLine", "valid"],
+  ["negative/21-template-cjk-quote.json", "ReactionLine", "valid"],
   ["negative/21-persona-level-three.json", "PersonaParams", "invalid"],
   ["negative/21-reaction-slot-two-lines.json", "ReactionLibrary", "invalid"],
+  ["negative/21-reaction-library-extra-placeholder.json", "ReactionLibrary", "valid"],
   ["negative/21-duplicate-line-id.json", "PersonaPack", "valid"],
   ["negative/21-duplicate-character-pack.json", "PersonaSetup", "valid"],
   ["negative/21-unknown-pack-character.json", "SaveSnapshot", "valid"],
@@ -47,8 +52,10 @@ const revision12Cases = [
   ["negative/21-content-hash-mismatch.json", "PersonaSetup", "valid"],
   ["negative/21-unknown-opening-hook.json", "SaveSnapshot", "valid"],
   ["negative/21-reserved-mystery.json", "PersonaSetup", "valid"],
+  ["negative/21-opening-hook-reserved-mystery.json", "OpeningHook", "valid"],
   ["22-action-started-ambient.json", "CommittedEvent", "valid"],
   ["negative/22-ambient-unresolved-placeholder.json", "CommittedEvent", "valid"],
+  ["negative/22-payload-ambient-unresolved-placeholder.json", "PayloadActionStarted", "valid"],
 ] as const satisfies ReadonlyArray<
   readonly [string, ContractDefinitionName, SchemaResult]
 >;
@@ -73,8 +80,13 @@ describe("cog.v1 revision 1.2 contracts", () => {
       "21-persona-setup.json": null,
       "negative/21-template-too-long.json": "PERSONA_TEMPLATE_TOO_LONG",
       "negative/21-extra-placeholder.json": "PERSONA_TEMPLATE_INVALID",
+      "negative/21-template-line-separator.json": "PERSONA_TEMPLATE_INVALID",
+      "negative/21-template-paragraph-separator.json": "PERSONA_TEMPLATE_INVALID",
+      "negative/21-template-next-line.json": "PERSONA_TEMPLATE_INVALID",
+      "negative/21-template-cjk-quote.json": "PERSONA_TEMPLATE_INVALID",
       "negative/21-persona-level-three.json": "PERSONA_LEVEL_OUT_OF_RANGE",
       "negative/21-reaction-slot-two-lines.json": "REACTION_SLOT_SIZE",
+      "negative/21-reaction-library-extra-placeholder.json": "PERSONA_TEMPLATE_INVALID",
       "negative/21-duplicate-line-id.json": "PERSONA_LINE_ID_DUPLICATE",
       "negative/21-duplicate-character-pack.json": "PERSONA_PACK_DUPLICATE",
       "negative/21-unknown-pack-character.json": "PERSONA_PACK_CHARACTER_UNKNOWN",
@@ -83,8 +95,11 @@ describe("cog.v1 revision 1.2 contracts", () => {
       "negative/21-content-hash-mismatch.json": "PERSONA_CONTENT_HASH_MISMATCH",
       "negative/21-unknown-opening-hook.json": "OPENING_HOOK_TEMPLATE_UNKNOWN",
       "negative/21-reserved-mystery.json": "OPENING_HOOK_MYSTERY_RESERVED",
+      "negative/21-opening-hook-reserved-mystery.json": "OPENING_HOOK_MYSTERY_RESERVED",
       "22-action-started-ambient.json": null,
       "negative/22-ambient-unresolved-placeholder.json":
+        "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER",
+      "negative/22-payload-ambient-unresolved-placeholder.json":
         "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER",
     };
 
@@ -133,5 +148,78 @@ describe("cog.v1 revision 1.2 contracts", () => {
       delete broken[field];
       expect(validateContract("SaveSnapshot", broken), field).toBe(false);
     }
+  });
+
+  it("requires revision 1.2 on saves that carry any 1.2 persona field", () => {
+    const personaSave = readExample("21-persona-setup.json");
+    const ambientEvent = readExample("22-action-started-ambient.json");
+    const legacySave = readExample("07-save-snapshot.json");
+
+    const markedCases: Array<readonly [string, any]> = [];
+    const setup = structuredClone(personaSave);
+    setup.versions.contract_revision = "1.1";
+    markedCases.push(["persona_setup", setup]);
+
+    const hash = structuredClone(personaSave);
+    hash.versions.contract_revision = "1.1";
+    delete hash.persona_setup;
+    markedCases.push(["versions.persona_setup_hash", hash]);
+
+    const ambient = structuredClone(personaSave);
+    ambient.versions.contract_revision = "1.1";
+    delete ambient.persona_setup;
+    delete ambient.versions.persona_setup_hash;
+    ambient.events = [ambientEvent];
+    markedCases.push(["events[].payload.ambient_line", ambient]);
+
+    for (const [label, save] of markedCases) {
+      expect(validateContract("SaveSnapshot", save), label).toBe(false);
+    }
+
+    const unmarkedSetup = structuredClone(legacySave);
+    unmarkedSetup.persona_setup = personaSave.persona_setup;
+    expect(validateContract("SaveSnapshot", unmarkedSetup), "unmarked persona_setup").toBe(false);
+
+    const unmarkedHash = structuredClone(legacySave);
+    unmarkedHash.versions.persona_setup_hash = personaSave.versions.persona_setup_hash;
+    expect(validateContract("SaveSnapshot", unmarkedHash), "unmarked persona_setup_hash").toBe(false);
+
+    const unmarkedAmbient = structuredClone(legacySave);
+    unmarkedAmbient.events = [ambientEvent];
+    expect(validateContract("SaveSnapshot", unmarkedAmbient), "unmarked ambient_line").toBe(false);
+
+    expect(validateContract("CommittedEvent", ambientEvent), "standalone event").toBe(true);
+  });
+
+  it("stores the engine state hash in the persona save and every derived save", () => {
+    const expected = "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af";
+    for (const path of [
+      "21-persona-setup.json",
+      "negative/21-persona-hash-pair.json",
+      "negative/21-profile-version-mismatch.json",
+      "negative/21-unknown-opening-hook.json",
+      "negative/21-unknown-pack-character.json",
+    ]) {
+      const save = readExample(path);
+      expect(save.state.state_hash, path).toBe(expected);
+      expect(save.resume_evidence.state_hash, path).toBe(expected);
+      expect(save.replay_trace.initial_state_hash, path).toBe(expected);
+      expect(save.replay_trace.checks[0].state_hash, path).toBe(expected);
+    }
+  });
+
+  it("stores the ambient text produced by substituting its frozen source template", () => {
+    const save = readExample("21-persona-setup.json");
+    const event = readExample("22-action-started-ambient.json");
+    const ambient = event.payload.ambient_line;
+    const actorName = save.profiles.find(
+      (profile: any) => profile.character_id === event.actor_id,
+    ).name;
+    const source = save.persona_setup.packs
+      .flatMap((pack: any) => Object.values(pack.reactions).flat())
+      .find((line: any) => line.line_id === ambient.line_id);
+
+    expect(source).toBeDefined();
+    expect(ambient.text).toBe(source.text.replaceAll("{name}", actorName));
   });
 });

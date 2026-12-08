@@ -3937,6 +3937,81 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "persona_setup"
+                ],
+                "properties": {
+                  "persona_setup": true
+                }
+              },
+              {
+                "required": [
+                  "versions"
+                ],
+                "properties": {
+                  "versions": {
+                    "type": "object",
+                    "required": [
+                      "persona_setup_hash"
+                    ],
+                    "properties": {
+                      "persona_setup_hash": true
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "events"
+                ],
+                "properties": {
+                  "events": {
+                    "type": "array",
+                    "contains": {
+                      "type": "object",
+                      "required": [
+                        "payload"
+                      ],
+                      "properties": {
+                        "payload": {
+                          "type": "object",
+                          "required": [
+                            "ambient_line"
+                          ],
+                          "properties": {
+                            "ambient_line": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "versions"
+            ],
+            "properties": {
+              "versions": {
+                "type": "object",
+                "required": [
+                  "contract_revision"
+                ],
+                "properties": {
+                  "contract_revision": {
+                    "const": "1.2"
+                  }
+                }
+              }
+            }
+          }
         }
       ]
     },

@@ -1984,6 +1984,54 @@
       "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
     },
     {
+      "path": "negative/21-template-line-separator.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-paragraph-separator.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-next-line.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-cjk-quote.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
       "path": "negative/21-persona-level-three.json",
       "definition": "PersonaParams",
       "schema_expectation": { "result": "invalid", "error_location": "/schedule_shift" },
@@ -2004,6 +2052,18 @@
       "operation_order": 1,
       "http_expectation": { "status": null, "body": "not-applicable" },
       "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "REACTION_SLOT_SIZE" }
+    },
+    {
+      "path": "negative/21-reaction-library-extra-placeholder.json",
+      "definition": "ReactionLibrary",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/brush_past_stranger/0/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
     },
     {
       "path": "negative/21-duplicate-line-id.json",
@@ -2102,6 +2162,18 @@
       "first_semantic_error": "OPENING_HOOK_MYSTERY_RESERVED"
     },
     {
+      "path": "negative/21-opening-hook-reserved-mystery.json",
+      "definition": "OpeningHook",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/mystery"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_MYSTERY_RESERVED" },
+      "first_semantic_error": "OPENING_HOOK_MYSTERY_RESERVED"
+    },
+    {
       "path": "22-action-started-ambient.json",
       "definition": "CommittedEvent",
       "schema_expectation": { "result": "valid", "error_location": null },
@@ -2118,6 +2190,18 @@
       "schema_expectation": { "result": "valid", "error_location": null },
       "precondition_paths": ["22-action-started-ambient.json"],
       "evidence_paths": ["/payload/ambient_line/text"],
+      "run": "ambient-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER" },
+      "first_semantic_error": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"
+    },
+    {
+      "path": "negative/22-payload-ambient-unresolved-placeholder.json",
+      "definition": "PayloadActionStarted",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["22-action-started-ambient.json"],
+      "evidence_paths": ["/ambient_line/text"],
       "run": "ambient-negative",
       "operation_order": 1,
       "http_expectation": { "status": null, "body": "not-applicable" },

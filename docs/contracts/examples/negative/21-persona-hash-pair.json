@@ -167,7 +167,7 @@
     "threads": [],
     "knowledge": [],
     "environment": { "weather": "clear", "flags": {}, "next_director_tick": 30 },
-    "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af"
   },
   "memories": [],
   "events": [],
@@ -261,7 +261,7 @@
   ],
   "resume_evidence": {
     "state_version": 0,
-    "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af",
     "event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "pending_decisions": [],
     "awaiting_reply": [],
@@ -272,12 +272,12 @@
   "decision_records": [],
   "replay_trace": {
     "origin_run_id": "run_persona1201",
-    "initial_state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "initial_state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af",
     "origin_event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "order_high_water": 0,
     "steps": [],
     "checks": [
-      { "state_version": 0, "state_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
+      { "state_version": 0, "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af" }
     ]
   }
 }
