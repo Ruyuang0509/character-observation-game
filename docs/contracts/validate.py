@@ -744,18 +744,19 @@ TEMPLATE_LINE_BREAK_CODE_POINTS = frozenset((
 
 
 def is_template_quote(character: str) -> bool:
-    # Punctuation only: a letter whose Unicode name mentions an apostrophe (U+0149) is not a quote.
+    # Any non-letter whose name mentions a quotation mark or apostrophe (punctuation and symbols such
+    # as U+275D/U+275E) is a quote; a letter such as U+0149 is not.
     unicode_name = unicodedata.name(character, "")
     return (
         character in TEMPLATE_QUOTE_CHARACTERS
         or unicodedata.category(character) in ("Pi", "Pf")
-        or (unicodedata.category(character).startswith("P") and (
+        or (not unicodedata.category(character).startswith("L") and (
             "QUOTATION MARK" in unicode_name or "APOSTROPHE" in unicode_name))
     )
 
 
 check(not is_template_quote("\u0149"), "control: letter U+0149 (name mentions APOSTROPHE) rejected as a quote")
-check(all(is_template_quote(c) for c in "'\"\u2019\u301f"), "control: quote characters not rejected")
+check(all(is_template_quote(c) for c in "'\"\u2019\u301f\u275d\u275e"), "control: quote characters not rejected")
 
 
 def is_template_line_break(character: str) -> bool:
@@ -1367,6 +1368,10 @@ def semantic_issues(row: dict, value) -> list[str]:
 # Every structurally valid manifest row gets its independent semantic verdict.
 for row in rows:
     if row.get("pending") or row["schema_expectation"]["result"] != "valid":
+        continue
+    # A row whose document fails the schema is reported by the schema check; running semantic
+    # checks on schema-invalid data could crash (e.g. hashing an out-of-range integer).
+    if errors(row["definition"], examples_by_path[row["path"]]):
         continue
     found_issues = semantic_issues(row, examples_by_path[row["path"]])
     expected = row["semantic_expectation"]
