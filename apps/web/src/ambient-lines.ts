@@ -34,6 +34,182 @@ export function ambientLineEventIdsForPrefix(
   ));
 }
 
+function prefixLengthAtTick(
+  displayedEvents: readonly CommittedEvent[],
+  displayTick: number,
+): number {
+  const last = displayedEvents[displayedEvents.length - 1];
+  if (last === undefined) return 0;
+  if (last.tick <= displayTick) return displayedEvents.length;
+
+  let low = 0;
+  let high = displayedEvents.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    const event = displayedEvents[middle];
+    if (event !== undefined && event.tick <= displayTick) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function commonEventPrefixLength(
+  previous: readonly CommittedEvent[],
+  previousLength: number,
+  next: readonly CommittedEvent[],
+  nextLength: number,
+): number {
+  const sharedLength = Math.min(previousLength, nextLength);
+  if (sharedLength === 0) return 0;
+  const previousBoundary = previous[sharedLength - 1];
+  const nextBoundary = next[sharedLength - 1];
+  if (previousBoundary?.event_id === nextBoundary?.event_id
+      && previous[0]?.event_id === next[0]?.event_id) {
+    return sharedLength;
+  }
+  let commonLength = 0;
+  while (commonLength < sharedLength
+      && previous[commonLength]?.event_id === next[commonLength]?.event_id) {
+    commonLength += 1;
+  }
+  return commonLength;
+}
+
+interface IndexedAmbientEvent {
+  readonly event: CommittedEvent;
+  readonly prefixIndex: number;
+}
+
+/**
+ * Tracks the ambient-only projection of a playback prefix. The normal append
+ * path reads only newly crossed events and keeps the returned array stable
+ * when an event has no ambient line.
+ */
+export class AmbientLinePrefixTracker {
+  readonly #emptyAmbientEvents: readonly CommittedEvent[] = [];
+  #prefixEvents: readonly CommittedEvent[] = [];
+  #prefixLength = 0;
+  #indexedAmbientEvents: readonly IndexedAmbientEvent[] = [];
+  #ambientEvents: readonly CommittedEvent[] = this.#emptyAmbientEvents;
+
+  update(
+    displayedEvents: readonly CommittedEvent[],
+    displayTick: number,
+  ): readonly CommittedEvent[] {
+    const nextPrefixLength = prefixLengthAtTick(displayedEvents, displayTick);
+    const commonLength = commonEventPrefixLength(
+      this.#prefixEvents,
+      this.#prefixLength,
+      displayedEvents,
+      nextPrefixLength,
+    );
+    let nextIndexed = this.#indexedAmbientEvents;
+    let changed = false;
+
+    if (commonLength < this.#prefixLength) {
+      const retained = this.#indexedAmbientEvents.filter(
+        ({ prefixIndex }) => prefixIndex < commonLength,
+      );
+      if (retained.length !== this.#indexedAmbientEvents.length) {
+        nextIndexed = retained;
+        changed = true;
+      }
+    }
+
+    for (let index = commonLength; index < nextPrefixLength; index += 1) {
+      const event = displayedEvents[index];
+      if (event === undefined || event.actor_id === null || ambientLineText(event) === null) {
+        continue;
+      }
+      if (!changed) nextIndexed = [...nextIndexed];
+      nextIndexed = [...nextIndexed, { event, prefixIndex: index }];
+      changed = true;
+    }
+
+    this.#prefixEvents = displayedEvents;
+    this.#prefixLength = nextPrefixLength;
+    if (changed) {
+      this.#indexedAmbientEvents = nextIndexed;
+      this.#ambientEvents = nextIndexed.length === 0
+        ? this.#emptyAmbientEvents
+        : nextIndexed.map(({ event }) => event);
+    }
+    return this.#ambientEvents;
+  }
+}
+
+function sameVisibleAmbientLines(
+  left: readonly VisibleSceneAmbientLine[],
+  right: readonly VisibleSceneAmbientLine[],
+): boolean {
+  return left.length === right.length && left.every((line, index) => {
+    const other = right[index];
+    return other !== undefined
+      && line.eventId === other.eventId
+      && line.actorId === other.actorId
+      && line.text === other.text
+      && line.shownAtMs === other.shownAtMs;
+  });
+}
+
+/** Owns real-time presentation timestamps independently from app playback. */
+export class SceneAmbientLineTimeline {
+  #ambientEvents: readonly CommittedEvent[] = [];
+  #shownAtByEventId: ReadonlyMap<string, number> = new Map();
+  #lines: readonly VisibleSceneAmbientLine[] = [];
+
+  get lines(): readonly VisibleSceneAmbientLine[] {
+    return this.#lines;
+  }
+
+  get nextExpiryMs(): number | null {
+    const expiry = Math.min(...this.#lines.map(
+      ({ shownAtMs }) => shownAtMs + AMBIENT_LINE_VISIBLE_MS,
+    ));
+    return Number.isFinite(expiry) ? expiry : null;
+  }
+
+  update(ambientEvents: readonly CommittedEvent[], observedAtMs: number): boolean {
+    if (ambientEvents === this.#ambientEvents) return false;
+    const commonLength = commonEventPrefixLength(
+      this.#ambientEvents,
+      this.#ambientEvents.length,
+      ambientEvents,
+      ambientEvents.length,
+    );
+    const nextShownAt = new Map<string, number>();
+    for (let index = 0; index < commonLength; index += 1) {
+      const eventId = ambientEvents[index]?.event_id;
+      if (eventId === undefined) continue;
+      const existing = this.#shownAtByEventId.get(eventId);
+      if (existing !== undefined) nextShownAt.set(eventId, existing);
+    }
+    for (let index = commonLength; index < ambientEvents.length; index += 1) {
+      const eventId = ambientEvents[index]?.event_id;
+      if (eventId !== undefined) nextShownAt.set(eventId, observedAtMs);
+    }
+    this.#ambientEvents = ambientEvents;
+    this.#shownAtByEventId = nextShownAt;
+    return this.#refresh(observedAtMs);
+  }
+
+  expire(nowMs: number): boolean {
+    return this.#refresh(nowMs);
+  }
+
+  #refresh(nowMs: number): boolean {
+    const nextLines = sceneAmbientLinesForPrefix(
+      this.#ambientEvents,
+      Number.POSITIVE_INFINITY,
+      this.#shownAtByEventId,
+      nowMs,
+    );
+    if (sameVisibleAmbientLines(this.#lines, nextLines)) return false;
+    this.#lines = nextLines;
+    return true;
+  }
+}
+
 /**
  * Select ambient text only from the committed prefix currently on screen.
  * Real-time presentation timestamps are supplied by the UI so simulation

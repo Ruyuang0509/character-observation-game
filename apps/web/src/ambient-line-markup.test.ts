@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -78,6 +80,37 @@ describe("ambient-line React markup", () => {
     }));
     expect(emptyMarkup).not.toContain("scene-ambient-line");
     expect(emptyMarkup).not.toContain("輕輕整理衣袖");
+  });
+
+  it("places ambient text outside speech bounds and flips it at the map edge", () => {
+    const art = loadSceneArtForWorld(BUILT_IN_WORLD_CONFIG);
+    const baseProjection = projectDisplayState(createBuiltInSample().world, []);
+    const projection = {
+      ...baseProjection,
+      renderedPositions: {
+        ...baseProjection.renderedPositions,
+        chr_xiaoqing: { x: art.grid.width - 1, y: 1 },
+      },
+    };
+    const markup = renderToStaticMarkup(SceneAmbientOverlay({
+      art,
+      projection,
+      ambientLines: [{
+        eventId: "evt_ambient_markup_edge",
+        actorId: "chr_xiaoqing",
+        text: "靠近地圖邊緣",
+        shownAtMs: 1_000,
+      }],
+    }));
+
+    expect(markup).toContain("scene-ambient-line-flip");
+    const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    expect(styles).toMatch(
+      /\.scene-ambient-line\s*\{[\s\S]*?translate\(\s*calc\(var\(--scene-bubble-width\) \/ 2 \+ var\(--space-2\)\)/u,
+    );
+    expect(styles).toMatch(
+      /\.scene-ambient-line-flip[\s\S]*?calc\(-100% - var\(--scene-bubble-width\) \/ 2 - var\(--space-2\)\)/u,
+    );
   });
 
   it("appends ambient text readably on its existing event row", () => {

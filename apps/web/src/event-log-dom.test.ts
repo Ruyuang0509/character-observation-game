@@ -299,4 +299,26 @@ describe("paged event log React markup", () => {
     expect(showEarlier).toHaveBeenCalledOnce();
     expect(showNewer).not.toHaveBeenCalled();
   });
+
+  it("shows ambient text in the muted span during text-only playback", () => {
+    const ambientEvent = {
+      ...event(1),
+      type: "action_started",
+      actor_id: "chr_xiaoqing",
+      payload: {
+        ambient_line: {
+          line_id: "rl_text_only_1",
+          slot: "alone",
+          text: "把杯子轉正",
+        },
+      },
+    } as CommittedEvent;
+    const markup = renderToStaticMarkup(TextOnlyEventLog({
+      page: selectEventLogPage([ambientEvent], INITIAL_EVENT_LOG_PAGE_STATE),
+      onShowEarlier: () => undefined,
+      onShowNewer: () => undefined,
+    }));
+
+    expect(markup).toContain('<span class="event-ambient-line">把杯子轉正</span>');
+  });
 });

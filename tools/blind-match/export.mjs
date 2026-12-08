@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -9,8 +9,39 @@ const LABELS = ["甲", "乙", "丙"];
 const DEFAULT_HOURS = 10;
 const DEFAULT_VIEWERS = 12;
 const DEFAULT_SEED = "blind-match-v1";
-const ID_SHAPED_PATTERN = /(?:chr|obj|itm|run|evt|dec|rl)_[a-z0-9_]+/giu;
-const ANY_INTERNAL_ID_PATTERN = /(?:chr|obj|itm|run|evt|dec|rl|loc|aff|sav|wld|scn|mem|fact|sec|pp|env|con|thd|prop)_[a-z0-9_-]+/giu;
+const CONTRACT_ID_PREFIXES = [
+  "aff", "chr", "cnv", "cond", "dec", "env", "evt", "fact", "goal",
+  "itm", "loc", "lt", "mem", "obj", "pp", "prp", "pt", "req", "rl",
+  "rr", "rs", "rule", "run", "sav", "scn", "sec", "seed", "thr", "wld",
+];
+const CONTRACT_ID_PREFIX_PATTERN = CONTRACT_ID_PREFIXES.join("|");
+const INTERNAL_ID_VALUE_PATTERN = new RegExp(
+  `^(?:${CONTRACT_ID_PREFIX_PATTERN})_[a-z0-9_.-]+$`,
+  "iu",
+);
+const INTERNAL_ID_TOKEN_PATTERN = new RegExp(
+  `(?<![a-z0-9_])(?:${CONTRACT_ID_PREFIX_PATTERN})_[a-z0-9_.-]+(?![a-z0-9_.-])`,
+  "giu",
+);
+const ID_SHAPED_PATTERN = new RegExp(
+  `(?<![a-z0-9_])(?:${CONTRACT_ID_PREFIX_PATTERN})_[\\p{L}\\p{N}_.-]+`,
+  "giu",
+);
+const PRIMARY_ENTITY_ID_KEYS = [
+  "entity_id",
+  "character_id",
+  "item_id",
+  "object_id",
+  "location_id",
+  "goal_id",
+  "fact_id",
+  "conversation_id",
+  "proposal_id",
+  "decision_id",
+  "event_id",
+  "run_id",
+];
+const GENERATED_EXPORT_FILENAME_PATTERN = /^(?:answer-key\.json|cards\.md|viewer-\d{2}(?:-masked)?\.md)$/u;
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -82,6 +113,27 @@ function seededPermutationOrder(characterIds, seed) {
     .map(({ permutation }) => permutation);
 }
 
+function collectSaveIds(value, result = new Set()) {
+  if (typeof value === "string") {
+    if (INTERNAL_ID_VALUE_PATTERN.test(value)) result.add(value);
+    return result;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) collectSaveIds(entry, result);
+    return result;
+  }
+  if (!isRecord(value)) return result;
+  for (const entry of Object.values(value)) collectSaveIds(entry, result);
+  return result;
+}
+
+function primaryEntityId(value) {
+  for (const key of PRIMARY_ENTITY_ID_KEYS) {
+    if (typeof value[key] === "string") return value[key];
+  }
+  return null;
+}
+
 function collectEntityNames(value, result = new Map()) {
   if (Array.isArray(value)) {
     for (const entry of value) collectEntityNames(entry, result);
@@ -92,9 +144,8 @@ function collectEntityNames(value, result = new Map()) {
     ? value.name
     : typeof value.label === "string" ? value.label : null;
   if (displayName !== null) {
-    for (const [key, entry] of Object.entries(value)) {
-      if (key.endsWith("_id") && typeof entry === "string") result.set(entry, displayName);
-    }
+    const entityId = primaryEntityId(value);
+    if (entityId !== null) result.set(entityId, displayName);
   }
   for (const entry of Object.values(value)) collectEntityNames(entry, result);
   return result;
@@ -104,41 +155,51 @@ function replaceAllLiteral(value, needle, replacement) {
   return needle.length === 0 ? value : value.split(needle).join(replacement);
 }
 
-function characterReplacementPairs(profiles, replacementByCharacterId) {
-  return profiles.flatMap((profile) => {
+function characterNameReplacementPairs(profiles, replacementByCharacterId) {
+  return profiles.map((profile) => {
     const replacement = replacementByCharacterId.get(profile.character_id);
     if (replacement === undefined) throw new Error("角色代號排列不完整。");
-    return [
-      [profile.character_id, replacement],
-      [profile.name, replacement],
-    ];
+    return [profile.name, replacement];
   }).sort((left, right) => right[0].length - left[0].length);
 }
 
-function makeSanitizerContext(profiles, replacementByCharacterId, entityNames) {
-  const characterPairs = characterReplacementPairs(profiles, replacementByCharacterId);
-  const entityPairs = [...entityNames].map(([id, displayName]) => {
+function makeSanitizerContext(profiles, replacementByCharacterId, entityNames, saveIds) {
+  const characterNamePairs = characterNameReplacementPairs(profiles, replacementByCharacterId);
+  const idReplacementByToken = new Map([...saveIds].map((id) => [id, ""]));
+  for (const profile of profiles) {
+    const replacement = replacementByCharacterId.get(profile.character_id);
+    if (replacement === undefined) throw new Error("角色代號排列不完整。");
+    idReplacementByToken.set(profile.character_id, replacement);
+  }
+  for (const [id, displayName] of entityNames) {
     let neutralName = displayName;
-    for (const [needle, replacement] of characterPairs) {
+    neutralName = neutralName.replace(INTERNAL_ID_TOKEN_PATTERN, "");
+    for (const [needle, replacement] of characterNamePairs) {
       neutralName = replaceAllLiteral(neutralName, needle, replacement);
     }
-    neutralName = neutralName.replace(ANY_INTERNAL_ID_PATTERN, "").trim();
-    return [id, neutralName.length > 0 ? neutralName : "某個地方或物件"];
-  });
+    neutralName = neutralName.replace(ID_SHAPED_PATTERN, "").trim();
+    idReplacementByToken.set(
+      id,
+      neutralName.length > 0 ? neutralName : "某個地方或物件",
+    );
+  }
   return {
-    replacementPairs: [...characterPairs, ...entityPairs]
-      .sort((left, right) => right[0].length - left[0].length),
+    characterNamePairs,
+    idReplacementByToken,
   };
 }
 
 function sanitizeText(value, context) {
   if (typeof value !== "string") return "";
   let sanitized = value.replace(/[\r\n\u2028\u2029]+/gu, " ");
-  for (const [needle, replacement] of context.replacementPairs) {
+  sanitized = sanitized.replace(INTERNAL_ID_TOKEN_PATTERN, (token) => (
+    context.idReplacementByToken.get(token) ?? ""
+  ));
+  for (const [needle, replacement] of context.characterNamePairs) {
     sanitized = replaceAllLiteral(sanitized, needle, replacement);
   }
   return sanitized
-    .replace(ANY_INTERNAL_ID_PATTERN, "")
+    .replace(ID_SHAPED_PATTERN, "")
     .replace(/\s+/gu, " ")
     .replace(/\s+([，。！？；：、」』])/gu, "$1")
     .trim();
@@ -219,13 +280,18 @@ function cardField(value, context) {
   return sanitized.length > 0 ? sanitized.join("、") : "未提供";
 }
 
-function cardsDocument(profiles, entityNames) {
+function cardsDocument(profiles, entityNames, saveIds) {
   const sections = profiles.map((profile, index) => {
     const neutralByCharacterId = new Map(profiles.map((candidate) => [
       candidate.character_id,
       candidate.character_id === profile.character_id ? "該角色" : "另一名角色",
     ]));
-    const context = makeSanitizerContext(profiles, neutralByCharacterId, entityNames);
+    const context = makeSanitizerContext(
+      profiles,
+      neutralByCharacterId,
+      entityNames,
+      saveIds,
+    );
     return [
       `## 角色卡 ${index + 1}`,
       "",
@@ -249,22 +315,53 @@ export function assertNoIdentityLeaks(files, profiles) {
 
     let scanned = content;
     if (filename === "answer-key.json") {
-      // The answer key is required to map labels back to character_id. Remove
-      // exactly those three permitted values before scanning the rest.
-      for (const profile of profiles) {
-        scanned = replaceAllLiteral(scanned, profile.character_id, "");
+      let answerKey;
+      try {
+        answerKey = JSON.parse(content);
+      } catch (error) {
+        throw new Error(`answer-key.json 無法供自我檢查解析：${
+          error instanceof Error ? error.message : String(error)
+        }`);
       }
-    } else {
-      for (const profile of profiles) {
-        if (scanned.includes(profile.character_id)) {
-          throw new Error(`${filename} 洩漏角色 ID：${profile.character_id}`);
+      const allowedCharacterIds = new Set(profiles.map((profile) => profile.character_id));
+      if (isRecord(answerKey) && isRecord(answerKey.viewers)) {
+        for (const mapping of Object.values(answerKey.viewers)) {
+          if (!isRecord(mapping)) continue;
+          for (const [label, characterId] of Object.entries(mapping)) {
+            if (LABELS.includes(label) && typeof characterId === "string"
+                && allowedCharacterIds.has(characterId)) {
+              mapping[label] = "";
+            }
+          }
         }
+      }
+      scanned = JSON.stringify(answerKey);
+    }
+    for (const profile of profiles) {
+      if (scanned.includes(profile.character_id)) {
+        throw new Error(`${filename} 洩漏角色 ID：${profile.character_id}`);
       }
     }
     const leakedToken = scanned.match(ID_SHAPED_PATTERN)?.[0];
     if (leakedToken !== undefined) {
       throw new Error(`${filename} 留有 ID 形狀字串：${leakedToken}`);
     }
+  }
+}
+
+async function assertOutputDirectoryHasNoExport(outputDirectory) {
+  let entries;
+  try {
+    entries = await readdir(outputDirectory);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return;
+    throw error;
+  }
+  const existingExportFile = entries.find((entry) => (
+    GENERATED_EXPORT_FILENAME_PATTERN.test(entry)
+  ));
+  if (existingExportFile !== undefined) {
+    throw new Error(`輸出資料夾已包含先前的盲配匯出：${existingExportFile}`);
   }
 }
 
@@ -307,13 +404,14 @@ export async function exportBlindMatch({
     .sort((left, right) => left.tick - right.tick
       || (Number.isSafeInteger(left.seq) ? left.seq : 0)
         - (Number.isSafeInteger(right.seq) ? right.seq : 0));
-  const entityNames = collectEntityNames(snapshot.world_config);
+  const saveIds = collectSaveIds(snapshot);
+  const entityNames = collectEntityNames(snapshot);
   const characterIds = profiles.map((profile) => profile.character_id);
   const permutationOrder = seededPermutationOrder(characterIds, seed);
   const answerViewers = {};
   const outputs = new Map();
 
-  outputs.set("cards.md", cardsDocument(profiles, entityNames));
+  outputs.set("cards.md", cardsDocument(profiles, entityNames, saveIds));
   for (let index = 0; index < viewers; index += 1) {
     const viewerId = `viewer-${String(index + 1).padStart(2, "0")}`;
     const permutation = permutationOrder[index % permutationOrder.length];
@@ -325,7 +423,12 @@ export async function exportBlindMatch({
       labelByCharacterId.set(characterId, label);
       characterIdByLabel[label] = characterId;
     }
-    const context = makeSanitizerContext(profiles, labelByCharacterId, entityNames);
+    const context = makeSanitizerContext(
+      profiles,
+      labelByCharacterId,
+      entityNames,
+      saveIds,
+    );
     outputs.set(
       `${viewerId}.md`,
       viewerDocument(events, context, labelByCharacterId, window, true),
@@ -346,6 +449,8 @@ export async function exportBlindMatch({
   };
   outputs.set("answer-key.json", `${JSON.stringify(answerKey, null, 2)}\n`);
 
+  assertNoIdentityLeaks(outputs, profiles);
+  await assertOutputDirectoryHasNoExport(resolvedOutputDirectory);
   await mkdir(resolvedOutputDirectory, { recursive: true });
   for (const [filename, content] of outputs) {
     await writeFile(resolve(resolvedOutputDirectory, filename), content, "utf8");

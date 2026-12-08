@@ -8,6 +8,7 @@ import type {
 } from "@cog/contracts";
 
 import type { BudgetLimits, BudgetUsage } from "./budget-guard.js";
+import { ambientLineText } from "./ambient-lines.js";
 import type { SimulationSpeed } from "./scheduler.js";
 
 export type ProviderKind = "mock" | "anthropic";
@@ -130,6 +131,7 @@ export interface TextOnlyPlaybackEntry {
   readonly eventId: string;
   readonly seq: number;
   readonly text: string;
+  readonly ambientText: string | null;
   readonly utterance: string | null;
 }
 
@@ -140,6 +142,7 @@ export function textOnlyPlaybackEntries(
     eventId: event.event_id,
     seq: event.seq,
     text: event.log_text,
+    ambientText: ambientLineText(event),
     utterance: event.type === "utterance" && typeof event.payload["text"] === "string"
       ? event.payload["text"]
       : null,

@@ -137,6 +137,78 @@ afterEach(async () => {
 });
 
 describe("blind-match export", () => {
+  it("removes complete save ID tokens before replacing character names", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    const fixture = fixtureSave();
+    fixture.world_config.scene.objects.push({
+      object_id: "obj_chr_xiaoqing",
+      name: "小晴的杯子",
+    });
+    fixture.events[0]!.log_text = [
+      "小晴記得 goal_xq_artbook、prp_0123456789、cnv_example",
+      "以及 obj_chr_xiaoqing。",
+    ].join(" ");
+    Object.assign(fixture, {
+      state: {
+        run_id: "run_blind_fixture",
+        goals: [{ goal_id: "goal_xq_artbook", text: "完成畫冊" }],
+        conversation_id: "cnv_example",
+        proposal_id: "prp_0123456789",
+      },
+    });
+    await writeFile(inputPath, JSON.stringify(fixture), "utf8");
+
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "complete-token-seed",
+    });
+
+    const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
+    expect(viewer).toMatch(/[甲乙丙]的杯子/u);
+    expect(viewer).not.toMatch(/(?:goal|prp|cnv)_[a-z0-9_]+|obj_[甲乙丙]/u);
+    expect(() => assertNoIdentityLeaks(
+      new Map([["viewer-01.md", "甲碰了 obj_乙。"]]),
+      fixture.profiles,
+    )).toThrow(/obj_乙/u);
+  });
+
+  it("resolves a location ID only to that location's display name", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    const fixture = fixtureSave();
+    fixture.world_config.scene.locations.push({
+      location_id: "loc_kitchen",
+      name: "廚房",
+    });
+    fixture.world_config.scene.objects.push({
+      object_id: "obj_fridge",
+      location_id: "loc_kitchen",
+      name: "冰箱",
+    } as { object_id: string; location_id: string; name: string });
+    fixture.events[2]!.log_text = "文文從 loc_kitchen 回來。";
+    await writeFile(inputPath, JSON.stringify(fixture), "utf8");
+
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "primary-id-seed",
+    });
+
+    const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
+    expect(viewer).toContain("從 廚房 回來");
+    expect(viewer).not.toContain("從 冰箱 回來");
+  });
+
   it("removes identities, varies seeded permutations, and reproduces the same files", async () => {
     const root = await temporaryDirectory();
     const inputPath = join(root, "save.json");
@@ -184,5 +256,55 @@ describe("blind-match export", () => {
       new Map([["viewer-01.md", "[10:00] 小晴看著窗外。"]]),
       profiles,
     )).toThrow(/viewer-01\.md.*小晴/u);
+  });
+
+  it("refuses to mix a new export with files from an earlier export", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    await writeFile(inputPath, JSON.stringify(fixtureSave()), "utf8");
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 2,
+      seed: "first-export",
+    });
+
+    await expect(exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "second-export",
+    })).rejects.toThrow(/已有.*匯出|已包含.*匯出/u);
+
+    const answer = JSON.parse(await readFile(join(output, "answer-key.json"), "utf8"));
+    expect(Object.keys(answer.viewers)).toEqual(["viewer-01", "viewer-02"]);
+    expect(await readFile(join(output, "viewer-02.md"), "utf8")).toContain("匿名日常紀錄");
+  });
+
+  it("exempts only answer-key mapping values from identity checks", () => {
+    const profiles = fixtureSave().profiles;
+    const answerKey = {
+      format_version: "blind-match.v1",
+      input_file_hash: "sha256:test",
+      window: { from_tick: 100, to_tick_exclusive: 160, hours: 1 },
+      seed: "chr_xiaoqing",
+      viewers: {
+        "viewer-01": {
+          甲: "chr_xiaoqing",
+          乙: "chr_azhe",
+          丙: "chr_wenwen",
+        },
+      },
+    };
+
+    expect(() => assertNoIdentityLeaks(
+      new Map([["answer-key.json", JSON.stringify(answerKey)]]),
+      profiles,
+    )).toThrow(/answer-key\.json.*chr_xiaoqing/u);
   });
 });

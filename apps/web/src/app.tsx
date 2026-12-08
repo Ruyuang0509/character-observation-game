@@ -23,12 +23,7 @@ import type {
 } from "@cog/contracts";
 
 import { ActiveProvider } from "./active-provider.js";
-import {
-  AMBIENT_LINE_VISIBLE_MS,
-  ambientLineEventIdsForPrefix,
-  sceneAmbientLinesForPrefix,
-  type VisibleSceneAmbientLine,
-} from "./ambient-lines.js";
+import { AmbientLinePrefixTracker } from "./ambient-lines.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
   INITIAL_EVENT_LOG_PAGE_STATE,
@@ -202,72 +197,6 @@ function limitText(value: number): string {
   return Number.isFinite(value) ? value.toLocaleString("zh-TW") : "不限";
 }
 
-function sameTimestampMap(
-  left: ReadonlyMap<string, number>,
-  right: ReadonlyMap<string, number>,
-): boolean {
-  return left.size === right.size
-    && [...left].every(([eventId, shownAtMs]) => right.get(eventId) === shownAtMs);
-}
-
-function useSceneAmbientLines(
-  displayedEvents: readonly CommittedEvent[],
-  displayTick: number,
-): readonly VisibleSceneAmbientLine[] {
-  const previousPrefixIds = useRef<readonly string[]>([]);
-  const [shownAtByEventId, setShownAtByEventId] = useState<ReadonlyMap<string, number>>(
-    () => new Map(),
-  );
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const prefixIds = displayedEvents.flatMap((event) => (
-      event.tick <= displayTick ? [event.event_id] : []
-    ));
-    const previous = previousPrefixIds.current;
-    const continuesPreviousPrefix = previous.length <= prefixIds.length
-      && previous.every((eventId, index) => prefixIds[index] === eventId);
-    const ambientEventIds = ambientLineEventIdsForPrefix(displayedEvents, displayTick);
-    const observedAtMs = Date.now();
-
-    setShownAtByEventId((current) => {
-      const next = new Map<string, number>();
-      for (const eventId of ambientEventIds) {
-        const existing = continuesPreviousPrefix ? current.get(eventId) : undefined;
-        next.set(eventId, existing ?? observedAtMs);
-      }
-      return sameTimestampMap(current, next) ? current : next;
-    });
-    previousPrefixIds.current = prefixIds;
-    setNowMs(observedAtMs);
-  }, [displayTick, displayedEvents]);
-
-  const ambientLines = useMemo(
-    () => sceneAmbientLinesForPrefix(
-      displayedEvents,
-      displayTick,
-      shownAtByEventId,
-      nowMs,
-    ),
-    [displayTick, displayedEvents, nowMs, shownAtByEventId],
-  );
-
-  useEffect(() => {
-    const nextExpiryMs = Math.min(...ambientLines.map(
-      ({ shownAtMs }) => shownAtMs + AMBIENT_LINE_VISIBLE_MS,
-    ));
-    if (!Number.isFinite(nextExpiryMs)) return;
-    const timer = window.setTimeout(() => {
-      setNowMs((current) => Math.max(Date.now(), current + 1));
-    }, Math.max(1, nextExpiryMs - Date.now()));
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [ambientLines]);
-
-  return ambientLines;
-}
-
 export function App(): React.JSX.Element {
   const [world, setWorld] = useState<WorldState | null>(null);
   const [displaySnapshot, setDisplaySnapshot] = useState<PlayerSnapshot>(
@@ -342,6 +271,7 @@ export function App(): React.JSX.Element {
   const keyRevisionRef = useRef(0);
   const stopKeyRevision = useRef(0);
   const player = useRef(new PrefixPlayer());
+  const ambientLinePrefixTracker = useRef(new AmbientLinePrefixTracker());
   const eventLogRef = useRef<HTMLOListElement | null>(null);
   const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
   const eventLogFollower = useRef<EventLogFollower | null>(null);
@@ -1096,7 +1026,7 @@ export function App(): React.JSX.Element {
     () => sceneUtterancesForPrefix(displayedEvents, displaySnapshot.displayTick),
     [displaySnapshot.displayTick, displayedEvents],
   );
-  const sceneAmbientLines = useSceneAmbientLines(
+  const sceneAmbientEvents = ambientLinePrefixTracker.current.update(
     displayedEvents,
     displaySnapshot.displayTick,
   );
@@ -1346,7 +1276,7 @@ export function App(): React.JSX.Element {
               eventPrefix={displayedEvents}
               paused={paused && !replaying}
               utterances={sceneUtterances}
-              ambientLines={sceneAmbientLines}
+              ambientEvents={sceneAmbientEvents}
               {...(displayedEvents.at(-1) === undefined
                 ? {}
                 : { focusEvent: displayedEvents.at(-1) as CommittedEvent })}

@@ -657,12 +657,14 @@ describe("restore diagnostics", () => {
         eventId: spoken.event_id,
         seq: 1,
         text: "  原始事件文字\n",
+        ambientText: null,
         utterance: "逐字台詞",
       },
       {
         eventId: environment.event_id,
         seq: 2,
         text: "",
+        ambientText: null,
         utterance: null,
       },
     ]);

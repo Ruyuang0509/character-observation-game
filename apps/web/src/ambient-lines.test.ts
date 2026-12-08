@@ -4,6 +4,8 @@ import type { CommittedEvent } from "@cog/contracts";
 
 import {
   AMBIENT_LINE_VISIBLE_MS,
+  AmbientLinePrefixTracker,
+  SceneAmbientLineTimeline,
   sceneAmbientLinesForPrefix,
 } from "./ambient-lines.js";
 
@@ -34,6 +36,44 @@ function event(
 }
 
 describe("map ambient-line selection", () => {
+  it("does not restart an expired line when seeking backward over an unrelated event", () => {
+    const ambient = event(1, 10, "chr_xiaoqing", "整理衣袖");
+    const unrelated = event(2, 11, "chr_azhe");
+    const timeline = new SceneAmbientLineTimeline();
+
+    expect(timeline.update([ambient], 1_000)).toBe(true);
+    expect(timeline.expire(1_000 + AMBIENT_LINE_VISIBLE_MS)).toBe(true);
+    expect(timeline.lines).toEqual([]);
+
+    expect(timeline.update([ambient], 6_000)).toBe(false);
+    expect(timeline.lines).toEqual([]);
+
+    const tracker = new AmbientLinePrefixTracker();
+    const beforeSeek = tracker.update([ambient, unrelated], 11);
+    const afterSeek = tracker.update([ambient], 10);
+    expect(afterSeek).toBe(beforeSeek);
+  });
+
+  it("processes appended non-ambient events without changing the ambient prefix", () => {
+    const tracker = new AmbientLinePrefixTracker();
+    const existing = Array.from({ length: 2_000 }, (_, index) => (
+      event(index + 1, index + 1, "chr_xiaoqing")
+    ));
+    const emptyPrefix = tracker.update(existing, existing.length);
+    let indexedReads = 0;
+    const appended = [...existing, event(2_001, 2_001, "chr_azhe")];
+    const observed = new Proxy(appended, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/u.test(property)) indexedReads += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+
+    const nextPrefix = tracker.update(observed, appended.length);
+    expect(nextPrefix).toBe(emptyPrefix);
+    expect(indexedReads).toBeLessThan(10);
+  });
+
   it("uses only the displayed prefix and keeps the newest line per character", () => {
     const earlier = event(1, 10, "chr_xiaoqing", "整理衣袖");
     const otherCharacter = event(2, 12, "chr_azhe", "扶正椅背");

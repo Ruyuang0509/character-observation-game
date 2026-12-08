@@ -110,6 +110,9 @@ export function TextOnlyEventLog({
           >
             <span className="event-seq">#{event.seq}</span>
             <span>{event.text}</span>
+            {event.ambientText !== null && (
+              <span className="event-ambient-line">{event.ambientText}</span>
+            )}
             {event.utterance !== null && (
               <blockquote className="speech-bubble" data-event-id={event.eventId}>
                 {event.utterance}

@@ -7,6 +7,7 @@ import {
   type Ticker,
 } from "pixi.js";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -22,7 +23,10 @@ import type {
   WorldConfig,
 } from "@cog/contracts";
 
-import type { VisibleSceneAmbientLine } from "./ambient-lines.js";
+import {
+  SceneAmbientLineTimeline,
+  type VisibleSceneAmbientLine,
+} from "./ambient-lines.js";
 import type { DisplayProjection } from "./player.js";
 import {
   applySceneTickerState,
@@ -84,8 +88,10 @@ interface SceneProps {
   readonly paused: boolean;
   readonly focusEvent?: CommittedEvent;
   readonly utterances?: readonly SceneUtterance[];
-  readonly ambientLines?: readonly VisibleSceneAmbientLine[];
+  readonly ambientEvents?: readonly CommittedEvent[];
 }
+
+const NO_AMBIENT_EVENTS: readonly CommittedEvent[] = [];
 
 function sameFocus(
   left: SceneFocusTarget | undefined,
@@ -1621,6 +1627,7 @@ export function SceneAmbientOverlay({
         const className = [
           "scene-ambient-line",
           placement.below ? "scene-ambient-line-below" : "",
+          placement.leftPercent >= 50 ? "scene-ambient-line-flip" : "",
         ].filter(Boolean).join(" ");
         return [(
           <span
@@ -1637,16 +1644,56 @@ export function SceneAmbientOverlay({
   );
 }
 
+interface TrackedSceneAmbientOverlayProps {
+  readonly art: SceneArtV1;
+  readonly projection: DisplayProjection;
+  readonly ambientEvents: readonly CommittedEvent[];
+}
+
+const TrackedSceneAmbientOverlay = memo(function TrackedSceneAmbientOverlay({
+  art,
+  projection,
+  ambientEvents,
+}: TrackedSceneAmbientOverlayProps): React.JSX.Element {
+  const timelineRef = useRef<SceneAmbientLineTimeline | null>(null);
+  const [expiryRevision, setExpiryRevision] = useState(0);
+  if (timelineRef.current === null) timelineRef.current = new SceneAmbientLineTimeline();
+  const timeline = timelineRef.current;
+  timeline.update(ambientEvents, Date.now());
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expireWhenDue = (): void => {
+      const nextExpiryMs = timeline.nextExpiryMs;
+      if (nextExpiryMs === null) return;
+      const remainingMs = nextExpiryMs - Date.now();
+      if (remainingMs > 0) {
+        timer = setTimeout(expireWhenDue, Math.max(1, remainingMs));
+        return;
+      }
+      if (timeline.expire(Date.now())) setExpiryRevision((current) => current + 1);
+    };
+    expireWhenDue();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [ambientEvents, expiryRevision, timeline]);
+
+  return (
+    <SceneAmbientOverlay art={art} projection={projection} ambientLines={timeline.lines} />
+  );
+}, (previous, next) => previous.ambientEvents === next.ambientEvents);
+
 function BubbleOverlay({
   art,
   projection,
   utterances,
-  ambientLines,
+  ambientEvents,
 }: {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly utterances: readonly SceneUtterance[];
-  readonly ambientLines: readonly VisibleSceneAmbientLine[];
+  readonly ambientEvents: readonly CommittedEvent[];
 }): React.JSX.Element {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
@@ -1685,7 +1732,11 @@ function BubbleOverlay({
   ]));
   return (
     <div ref={overlayRef} className="scene-dom-bubbles" aria-label="場景台詞">
-      <SceneAmbientOverlay art={art} projection={projection} ambientLines={ambientLines} />
+      <TrackedSceneAmbientOverlay
+        art={art}
+        projection={projection}
+        ambientEvents={ambientEvents}
+      />
       {visibleUtterances.map(({ utterance }) => {
         const placement = placementByEvent.get(utterance.eventId);
         if (placement === undefined) return null;
@@ -1732,7 +1783,7 @@ export function ApartmentScene({
   paused,
   focusEvent,
   utterances = [],
-  ambientLines = [],
+  ambientEvents = NO_AMBIENT_EVENTS,
 }: SceneProps): React.JSX.Element {
   const art = useMemo(() => loadSceneArtForWorld(worldConfig), [worldConfig]);
   const reducedMotion = useReducedMotion();
@@ -1858,7 +1909,7 @@ export function ApartmentScene({
           art={art}
           projection={projection}
           utterances={utterances}
-          ambientLines={ambientLines}
+          ambientEvents={ambientEvents}
         />
       </div>
       {traceNoticeVisible && (
