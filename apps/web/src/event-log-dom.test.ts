@@ -10,7 +10,7 @@ import {
   eventLogPageStateForEarlier,
   selectEventLogPage,
 } from "./app-ui.js";
-import { EventLog } from "./event-log.js";
+import { EventLog, TextOnlyEventLog } from "./event-log.js";
 
 function event(seq: number): CommittedEvent {
   return {
@@ -274,5 +274,27 @@ describe("paged event log React markup", () => {
     expect(earlierMarkup).toContain("顯示較新的事件");
     findButton(earlierView, "顯示較新的事件").props.onClick?.();
     expect(showNewer).toHaveBeenCalledOnce();
+  });
+
+  it("caps failed-restore text playback at the selected 500-row page", () => {
+    const events = Array.from({ length: 10_804 }, (_, index) => event(index + 1));
+    const latest = selectEventLogPage(events, INITIAL_EVENT_LOG_PAGE_STATE);
+    const showEarlier = vi.fn();
+    const showNewer = vi.fn();
+    const view = TextOnlyEventLog({
+      page: latest,
+      onShowEarlier: showEarlier,
+      onShowNewer: showNewer,
+    });
+    const markup = renderToStaticMarkup(view);
+
+    expect((markup.match(/<li(?:\s|>)/g) ?? [])).toHaveLength(500);
+    expect(markup).toContain('aria-label="原檔事件純文字播放"');
+    expect(markup).toContain('data-event-seq="10305"');
+    expect(markup).toContain('data-event-seq="10804"');
+    expect(markup).not.toContain('data-event-seq="10304"');
+    findButton(view, "顯示較早的事件").props.onClick?.();
+    expect(showEarlier).toHaveBeenCalledOnce();
+    expect(showNewer).not.toHaveBeenCalled();
   });
 });

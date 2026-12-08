@@ -26,6 +26,7 @@ import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
   INITIAL_EVENT_LOG_PAGE_STATE,
+  EventLogReloadLock,
   attachEventLogFollower,
   appStatus,
   cappedSpeedForProvider,
@@ -35,6 +36,7 @@ import {
   eventLogPageStateForEarlier,
   eventLogPageStateForNewer,
   firstVisibleEventSeq,
+  freezeEventLogPage,
   isObservationStartEligible,
   paidSpeedNotice,
   playbackStatusTransition,
@@ -45,7 +47,6 @@ import {
   selectEventLogPage,
   simulationSpeedOptions,
   stopEventLogFollowing,
-  textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
   type EventLogFollower,
   type EventLogPage,
@@ -64,7 +65,7 @@ import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { BudgetReconciliationPanel, BudgetStopPanel } from "./budget-stop-panel.js";
-import { EventLog } from "./event-log.js";
+import { EventLog, TextOnlyEventLog } from "./event-log.js";
 import { ApartmentScene } from "./scene.js";
 import {
   loadSceneArtForWorld,
@@ -199,6 +200,7 @@ export function App(): React.JSX.Element {
     INITIAL_EVENT_LOG_PAGE_STATE,
   );
   const [eventLogReloading, setEventLogReloading] = useState(false);
+  const [eventLogReloadLock] = useState(() => new EventLogReloadLock());
   const selectedEventLogPage = useMemo(
     () => selectEventLogPage(displayedEvents, eventLogPageState),
     [displayedEvents, eventLogPageState],
@@ -215,6 +217,12 @@ export function App(): React.JSX.Element {
   const [replayMatches, setReplayMatches] = useState<boolean | null>(null);
   const [restoreNotice, setRestoreNotice] = useState<RestoreNotice | null>(null);
   const [restoreTextPlaybackVisible, setRestoreTextPlaybackVisible] = useState(false);
+  const [restoreTextPlaybackPageState, setRestoreTextPlaybackPageState] =
+    useState<EventLogPageState>(INITIAL_EVENT_LOG_PAGE_STATE);
+  const selectedRestoreTextPlaybackPage = useMemo(
+    () => selectEventLogPage(restoreNotice?.events ?? [], restoreTextPlaybackPageState),
+    [restoreNotice, restoreTextPlaybackPageState],
+  );
   const [providerKind, setProviderKind] = useState<ProviderKind>("mock");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [keyRevision, setKeyRevision] = useState(0);
@@ -255,7 +263,6 @@ export function App(): React.JSX.Element {
   const eventLogFollower = useRef<EventLogFollower | null>(null);
   const eventLogPageRef = useRef<EventLogPage>(selectedEventLogPage);
   const eventLogPageStateRef = useRef<EventLogPageState>(eventLogPageState);
-  const eventLogReloadingRef = useRef(false);
   const observationStartEligibleRef = useRef(observationStartEligible);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
@@ -322,25 +329,27 @@ export function App(): React.JSX.Element {
   }, [updateEventLogPageState]);
 
   const showEarlierEvents = useCallback((): void => {
-    if (eventLogReloadingRef.current) return;
+    if (eventLogReloadLock.pending) return;
     eventLogFollower.current?.stopFollowing();
     updateEventLogPageState(eventLogPageStateForEarlier(eventLogPageRef.current));
-  }, [updateEventLogPageState]);
+  }, [eventLogReloadLock, updateEventLogPageState]);
 
   const showNewerEvents = useCallback((): void => {
-    if (eventLogReloadingRef.current) return;
+    if (eventLogReloadLock.pending) return;
     eventLogFollower.current?.stopFollowing();
     updateEventLogPageState(eventLogPageStateForNewer(eventLogPageRef.current));
-  }, [updateEventLogPageState]);
+  }, [eventLogReloadLock, updateEventLogPageState]);
 
   const clearRestoreNotice = useCallback(() => {
     setRestoreNotice(null);
     setRestoreTextPlaybackVisible(false);
+    setRestoreTextPlaybackPageState(INITIAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const showRestoreNotice = useCallback((notice: RestoreNotice) => {
     setRestoreNotice(notice);
     setRestoreTextPlaybackVisible(false);
+    setRestoreTextPlaybackPageState(INITIAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const handleRestoreFailure = useCallback((
@@ -757,6 +766,7 @@ export function App(): React.JSX.Element {
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
   const loadExample = useCallback(async (requestedProvider?: ProviderKind) => {
+    if (eventLogReloadLock.pending) return;
     clearRestoreNotice();
     const selectedProvider = requestedProvider ?? providerKindRef.current;
     try {
@@ -801,6 +811,7 @@ export function App(): React.JSX.Element {
     builtInWorldConfig,
     clearRestoreNotice,
     configureProvider,
+    eventLogReloadLock,
     profiles,
     resetRunUsage,
     resumeEventLogFollowing,
@@ -826,20 +837,20 @@ export function App(): React.JSX.Element {
       setStatus(appStatus("目前沒有可讀取的存檔。", "warning"));
       return;
     }
+    if (!eventLogReloadLock.tryStart()) return;
     clearRestoreNotice();
     const visibleAnchorSeq = eventLogRef.current === null
       ? eventLogPageStateRef.current.visibleAnchorSeq
       : firstVisibleEventSeq(eventLogRef.current);
-    const frozenPageState = stopEventLogFollowing(
+    const frozenPageState = freezeEventLogPage(
       eventLogPageRef.current,
       visibleAnchorSeq,
     );
-    eventLogReloadingRef.current = true;
     setEventLogReloading(true);
     eventLogFollower.current?.stopFollowing();
     updateEventLogPageState(frozenPageState);
     const finishEventLogReload = (succeeded: boolean): void => {
-      eventLogReloadingRef.current = false;
+      eventLogReloadLock.finish();
       setEventLogReloading(false);
       updateEventLogPageState(eventLogPageStateAfterReload(frozenPageState, succeeded));
       if (succeeded) eventLogFollower.current?.resumeFollowing();
@@ -868,12 +879,14 @@ export function App(): React.JSX.Element {
     }
   }, [
     clearRestoreNotice,
+    eventLogReloadLock,
     handleRestoreFailure,
     lastSaveId,
     updateEventLogPageState,
   ]);
 
   const replay = useCallback(async () => {
+    if (eventLogReloadLock.pending) return;
     if (lastExport === null) {
       setStatus(appStatus("請先儲存或匯入一份存檔。", "warning"));
       return;
@@ -913,7 +926,7 @@ export function App(): React.JSX.Element {
       prepared.matches ? "info" : "error",
     ));
     if (!player.current.isAnimating) finishReplay();
-  }, [finishReplay, lastExport, resumeEventLogFollowing]);
+  }, [eventLogReloadLock, finishReplay, lastExport, resumeEventLogFollowing]);
 
   const skipReplay = useCallback(() => {
     if (!replaying) return;
@@ -925,6 +938,7 @@ export function App(): React.JSX.Element {
   }, [finishReplay, replaying]);
 
   const importFile = useCallback(async (file: File) => {
+    if (eventLogReloadLock.pending) return;
     clearRestoreNotice();
     let snapshot: SaveSnapshot | null = null;
     try {
@@ -956,6 +970,7 @@ export function App(): React.JSX.Element {
   }, [
     activeProvider,
     clearRestoreNotice,
+    eventLogReloadLock,
     handleRestoreFailure,
     resetRunUsage,
     resumeEventLogFollowing,
@@ -984,9 +999,9 @@ export function App(): React.JSX.Element {
     if (log === null || jumpControl === null) return;
     const follower = attachEventLogFollower(log, jumpControl, {
       canResumeFollowing: () => eventLogPageRef.current.isLatestPage
-        && !eventLogReloadingRef.current,
+        && !eventLogReloadLock.pending,
       onFollowingChange: ({ following, visibleAnchorSeq }) => {
-        if (eventLogReloadingRef.current) return;
+        if (eventLogReloadLock.pending) return;
         updateEventLogPageState(following
           ? INITIAL_EVENT_LOG_PAGE_STATE
           : stopEventLogFollowing(eventLogPageRef.current, visibleAnchorSeq));
@@ -998,11 +1013,11 @@ export function App(): React.JSX.Element {
       follower.dispose();
       if (eventLogFollower.current === follower) eventLogFollower.current = null;
     };
-  }, [updateEventLogPageState]);
+  }, [eventLogReloadLock, updateEventLogPageState]);
   useLayoutEffect(() => {
-    if (eventLogReloadingRef.current) return;
+    if (eventLogReloadLock.pending) return;
     eventLogFollower.current?.followNewEvents();
-  }, [latestRenderedEventId]);
+  }, [eventLogReloadLock, latestRenderedEventId]);
   const updateBudgetLimit = async (
     dimension: keyof BudgetLimits,
     rawValue: number,
@@ -1279,18 +1294,31 @@ export function App(): React.JSX.Element {
             <h2>存檔與回放</h2>
             <div className="button-row">
               <button type="button" onClick={() => { void save(); }} disabled={world === null}>儲存</button>
-              <button type="button" onClick={() => { void load(); }} disabled={lastSaveId === null}>讀檔</button>
+              <button
+                type="button"
+                onClick={() => { void load(); }}
+                disabled={lastSaveId === null || eventLogReloading}
+              >讀檔</button>
               <button type="button" onClick={() => {
                 if (lastExport !== null) downloadSnapshot(lastExport);
               }} disabled={lastExport === null}>匯出</button>
               <label className="file-button">
                 匯入
-                <input type="file" accept="application/json" onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (file !== undefined) void importFile(file);
-                }} />
+                <input
+                  type="file"
+                  accept="application/json"
+                  disabled={eventLogReloading}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file !== undefined) void importFile(file);
+                  }}
+                />
               </label>
-              <button type="button" onClick={() => { void replay(); }} disabled={lastExport === null || replaying}>從頭回放</button>
+              <button
+                type="button"
+                onClick={() => { void replay(); }}
+                disabled={lastExport === null || replaying || eventLogReloading}
+              >從頭回放</button>
               {replaying && <button type="button" onClick={skipReplay}>跳到結尾</button>}
             </div>
             {replayMatches === false && <p className="mismatch">回放錯誤：狀態雜湊不一致。</p>}
@@ -1333,19 +1361,15 @@ export function App(): React.JSX.Element {
                     {restoreNotice.events.length === 0 ? (
                       <p>原檔沒有已提交事件。</p>
                     ) : (
-                      <ol className="event-log" aria-label="原檔事件純文字播放">
-                        {textOnlyPlaybackEntries(restoreNotice.events).map((event) => (
-                          <li key={`${event.eventId}-${event.seq}`}>
-                            <span className="event-seq">#{event.seq}</span>
-                            <span>{event.text}</span>
-                            {event.utterance !== null && (
-                              <blockquote className="speech-bubble">
-                                {event.utterance}
-                              </blockquote>
-                            )}
-                          </li>
-                        ))}
-                      </ol>
+                      <TextOnlyEventLog
+                        page={selectedRestoreTextPlaybackPage}
+                        onShowEarlier={() => setRestoreTextPlaybackPageState(
+                          eventLogPageStateForEarlier(selectedRestoreTextPlaybackPage),
+                        )}
+                        onShowNewer={() => setRestoreTextPlaybackPageState(
+                          eventLogPageStateForNewer(selectedRestoreTextPlaybackPage),
+                        )}
+                      />
                     )}
                   </div>
                 )}
@@ -1381,6 +1405,7 @@ export function App(): React.JSX.Element {
                 {providerControl.switchTarget !== null && (
                   <button
                     type="button"
+                    disabled={eventLogReloading}
                     onClick={() => {
                       void loadExample(providerControl.switchTarget ?? providerKind);
                     }}
@@ -1521,7 +1546,11 @@ export function App(): React.JSX.Element {
             <h2>世界與角色</h2>
             <p><strong>{activeWorldConfig.title}</strong>，{activeWorldConfig.scene.grid.width}×{activeWorldConfig.scene.grid.height} 格，{activeWorldConfig.scene.locations.length} 個區域，{activeWorldConfig.scene.objects.length} 個物件。</p>
             <p>角色：{profiles.map((profile) => profile.name).join("、")}。物品：{activeWorldConfig.items.map((item) => item.name).join("、")}。</p>
-            <button type="button" onClick={() => { void loadExample(); }}>載入範例</button>
+            <button
+              type="button"
+              disabled={eventLogReloading}
+              onClick={() => { void loadExample(); }}
+            >載入範例</button>
           </section>
         </aside>
       </div>

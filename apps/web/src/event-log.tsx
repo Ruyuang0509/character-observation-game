@@ -1,6 +1,6 @@
 import type { Ref } from "react";
 
-import type { EventLogPage } from "./app-ui.js";
+import { textOnlyPlaybackEntries, type EventLogPage } from "./app-ui.js";
 import { formatCommittedEventText } from "./scene-art.js";
 
 export interface EventLogProps {
@@ -61,6 +61,54 @@ export function EventLog({
         hidden
         disabled={pagingDisabled}
       >跳到最新</button>
+    </div>
+  );
+}
+
+export type TextOnlyEventLogProps = Pick<
+  EventLogProps,
+  "page" | "onShowEarlier" | "onShowNewer"
+>;
+
+export function TextOnlyEventLog({
+  page,
+  onShowEarlier,
+  onShowNewer,
+}: TextOnlyEventLogProps): React.JSX.Element {
+  const entries = textOnlyPlaybackEntries(page.rows);
+  return (
+    <div className="event-log-shell">
+      {(page.showEarlier || page.showNewer) && (
+        <div className="button-row" aria-label="原檔事件純文字播放分頁">
+          {page.showEarlier && (
+            <button type="button" onClick={onShowEarlier}>顯示較早的事件</button>
+          )}
+          {page.showNewer && (
+            <button type="button" onClick={onShowNewer}>顯示較新的事件</button>
+          )}
+        </div>
+      )}
+      <ol
+        className="event-log"
+        start={entries[0]?.seq}
+        aria-label="原檔事件純文字播放"
+      >
+        {entries.map((event) => (
+          <li
+            key={`${event.eventId}-${event.seq}`}
+            data-event-id={event.eventId}
+            data-event-seq={event.seq}
+          >
+            <span className="event-seq">#{event.seq}</span>
+            <span>{event.text}</span>
+            {event.utterance !== null && (
+              <blockquote className="speech-bubble" data-event-id={event.eventId}>
+                {event.utterance}
+              </blockquote>
+            )}
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }

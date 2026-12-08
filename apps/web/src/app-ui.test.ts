@@ -11,6 +11,7 @@ import { BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 
 import {
   EVENT_LOG_PAGE_SIZE,
+  EventLogReloadLock,
   INITIAL_EVENT_LOG_PAGE_STATE,
   SCENE_UTTERANCE_VISIBLE_TICKS,
   appStatus,
@@ -20,6 +21,7 @@ import {
   eventLogPageStateAfterReload,
   eventLogPageStateForEarlier,
   eventLogPageStateForNewer,
+  freezeEventLogPage,
   isObservationStartEligible,
   isEventLogNearBottom,
   paidSpeedNotice,
@@ -30,6 +32,7 @@ import {
   sceneUtterancesForPrefix,
   selectEventLogPage,
   simulationSpeedOptions,
+  stopEventLogFollowing,
   textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
 } from "./app-ui.js";
@@ -112,6 +115,20 @@ describe("event log following", () => {
   });
 });
 
+describe("event log reload lock", () => {
+  it("rejects a duplicate reload and blocks prefix-changing actions until completion", () => {
+    const lock = new EventLogReloadLock();
+
+    expect(lock.tryStart()).toBe(true);
+    expect(lock.pending).toBe(true);
+    expect(lock.tryStart()).toBe(false);
+
+    lock.finish();
+    expect(lock.pending).toBe(false);
+    expect(lock.tryStart()).toBe(true);
+  });
+});
+
 describe("event log paging", () => {
   const events = (count: number): CommittedEvent[] => Array.from(
     { length: count },
@@ -150,6 +167,23 @@ describe("event log paging", () => {
     expect(after.rows.at(-1)?.seq).toBe(501);
   });
 
+  it("grows a scrolled-up partial latest page from its first seq until the cap", () => {
+    const partialLatest = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const scrolledState = stopEventLogFollowing(partialLatest, 10);
+
+    const appended = selectEventLogPage(events(26), scrolledState);
+    expect(appended.rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 26 }, (_, index) => index + 1),
+    );
+
+    const full = selectEventLogPage(events(500), scrolledState);
+    const overflow = selectEventLogPage(events(501), scrolledState);
+    expect(full.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect(overflow.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect([overflow.rows[0]?.seq, overflow.rows.at(-1)?.seq]).toEqual([1, 500]);
+    expect(overflow.showNewer).toBe(true);
+  });
+
   it("keeps an earlier sequence page unchanged as later events arrive", () => {
     const latest = selectEventLogPage(events(1_000), INITIAL_EVENT_LOG_PAGE_STATE);
     const earlierState = eventLogPageStateForEarlier(latest);
@@ -179,6 +213,7 @@ describe("event log paging", () => {
     expect(eventLogPageStateForEarlier(oldest)).toEqual({
       following: false,
       pageEndSeq: 1,
+      pageStartSeq: null,
       visibleAnchorSeq: null,
     });
 
@@ -217,6 +252,18 @@ describe("event log paging", () => {
     expect(failureState).toBe(currentState);
     expect(retainedPage.rows.map(({ seq }) => seq)).toEqual(
       currentPage.rows.map(({ seq }) => seq),
+    );
+  });
+
+  it("keeps the selected page snapshot frozen throughout a reload, including an empty page", () => {
+    const emptyPage = selectEventLogPage([], INITIAL_EVENT_LOG_PAGE_STATE);
+    const frozenEmpty = freezeEventLogPage(emptyPage, null);
+    expect(selectEventLogPage(events(2), frozenEmpty).rows).toEqual([]);
+
+    const partialPage = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const frozenPartial = freezeEventLogPage(partialPage, 10);
+    expect(selectEventLogPage(events(26), frozenPartial).rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 25 }, (_, index) => index + 1),
     );
   });
 });

@@ -168,6 +168,10 @@ function proposalModel(id: string): string {
   return id === "anthropic" ? "claude-haiku-5-5" : "mock-deterministic-1";
 }
 
+function speedForProvider(providerId: string, speed: SimulationSpeed): SimulationSpeed {
+  return providerId === "anthropic" && speed > 1 ? 1 : speed;
+}
+
 const REPAIR_CODES = new Set<ErrorResponse["error"]["code"]>([
   "SCHEMA_INVALID",
   "UNKNOWN_FIELD",
@@ -278,7 +282,7 @@ export class SimulationScheduler {
   }
 
   setSpeed(speed: SimulationSpeed): void {
-    this.speed = speed;
+    this.speed = speedForProvider(this.provider.id, speed);
   }
 
   updateBudgetLimits(limits: Partial<BudgetLimits>): void {
@@ -293,6 +297,9 @@ export class SimulationScheduler {
    * A stop caused by the old budget is lifted; the new budget is checked at once.
    */
   setBudgetGuard(guard: BudgetGuard): void {
+    // ActiveProvider may have changed its delegate immediately before the
+    // matching budget guard is installed, so re-check an existing speed here.
+    this.setSpeed(this.speed);
     if (guard === this.budgetGuard) return;
     this.budgetGuard = guard;
     if (this.stopState?.reason.startsWith("budget_") === true) this.stopState = null;

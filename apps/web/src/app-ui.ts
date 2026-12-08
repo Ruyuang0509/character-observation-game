@@ -148,9 +148,30 @@ export function textOnlyPlaybackEntries(
 
 export const EVENT_LOG_PAGE_SIZE = 500;
 
+/** Coordinates the one reload that may own the displayed event-log snapshot. */
+export class EventLogReloadLock {
+  #pending = false;
+
+  get pending(): boolean {
+    return this.#pending;
+  }
+
+  tryStart(): boolean {
+    if (this.#pending) return false;
+    this.#pending = true;
+    return true;
+  }
+
+  finish(): void {
+    this.#pending = false;
+  }
+}
+
 export interface EventLogPageState {
   /** Null means the end of the currently displayed prefix. */
   readonly pageEndSeq: number | null;
+  /** A scrolled latest page grows forward from this seq until it reaches the cap. */
+  readonly pageStartSeq: number | null;
   readonly following: boolean;
   /** The first row visible when follow mode was left; rows stay stable around it. */
   readonly visibleAnchorSeq: number | null;
@@ -158,6 +179,7 @@ export interface EventLogPageState {
 
 export const INITIAL_EVENT_LOG_PAGE_STATE: EventLogPageState = Object.freeze({
   pageEndSeq: null,
+  pageStartSeq: null,
   following: true,
   visibleAnchorSeq: null,
 });
@@ -170,6 +192,18 @@ export interface EventLogPage {
   readonly showEarlier: boolean;
   readonly showNewer: boolean;
   readonly isLatestPage: boolean;
+}
+
+function emptyEventLogPage(): EventLogPage {
+  return {
+    rows: [],
+    resolvedPageEndSeq: null,
+    previousPageEndSeq: null,
+    nextPageEndSeq: null,
+    showEarlier: false,
+    showNewer: false,
+    isLatestPage: true,
+  };
 }
 
 function lastEventIndexAtOrBefore(
@@ -193,6 +227,27 @@ function lastEventIndexAtOrBefore(
   return match;
 }
 
+function firstEventIndexAtOrAfter(
+  events: readonly CommittedEvent[],
+  seq: number,
+): number {
+  let low = 0;
+  let high = events.length - 1;
+  let match = events.length;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const event = events[middle];
+    if (event === undefined) break;
+    if (event.seq >= seq) {
+      match = middle;
+      high = middle - 1;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return match;
+}
+
 /**
  * Selects a stable, sequence-anchored event-log window. The full displayed
  * prefix remains available to replay and scene projection callers.
@@ -202,24 +257,33 @@ export function selectEventLogPage(
   state: EventLogPageState,
 ): EventLogPage {
   const latestEvent = events.at(-1);
-  if (latestEvent === undefined) {
-    return {
-      rows: [],
-      resolvedPageEndSeq: null,
-      previousPageEndSeq: null,
-      nextPageEndSeq: null,
-      showEarlier: false,
-      showNewer: false,
-      isLatestPage: true,
-    };
+  if (latestEvent === undefined) return emptyEventLogPage();
+  if (!state.following && state.pageStartSeq === null && state.pageEndSeq === null) {
+    return emptyEventLogPage();
   }
 
-  const requestedEndSeq = state.following || state.pageEndSeq === null
-    ? latestEvent.seq
-    : Math.min(state.pageEndSeq, latestEvent.seq);
-  const endIndex = lastEventIndexAtOrBefore(events, requestedEndSeq);
-  const resolvedEndIndex = endIndex < 0 ? 0 : endIndex;
-  const startIndex = Math.max(0, resolvedEndIndex - EVENT_LOG_PAGE_SIZE + 1);
+  let startIndex: number;
+  let resolvedEndIndex: number;
+  if (!state.following && state.pageStartSeq !== null) {
+    const anchoredStartIndex = firstEventIndexAtOrAfter(events, state.pageStartSeq);
+    if (anchoredStartIndex >= events.length) {
+      resolvedEndIndex = events.length - 1;
+      startIndex = Math.max(0, resolvedEndIndex - EVENT_LOG_PAGE_SIZE + 1);
+    } else {
+      startIndex = anchoredStartIndex;
+      resolvedEndIndex = Math.min(
+        events.length - 1,
+        startIndex + EVENT_LOG_PAGE_SIZE - 1,
+      );
+    }
+  } else {
+    const requestedEndSeq = state.following || state.pageEndSeq === null
+      ? latestEvent.seq
+      : Math.min(state.pageEndSeq, latestEvent.seq);
+    const endIndex = lastEventIndexAtOrBefore(events, requestedEndSeq);
+    resolvedEndIndex = endIndex < 0 ? 0 : endIndex;
+    startIndex = Math.max(0, resolvedEndIndex - EVENT_LOG_PAGE_SIZE + 1);
+  }
   const rows = events.slice(startIndex, resolvedEndIndex + 1);
   const previousPageEndSeq = events[startIndex - 1]?.seq ?? null;
   const nextPageEndSeq = resolvedEndIndex >= events.length - 1
@@ -242,6 +306,7 @@ function fixedEventLogPageState(pageEndSeq: number | null): EventLogPageState {
   return {
     following: false,
     pageEndSeq,
+    pageStartSeq: null,
     visibleAnchorSeq: null,
   };
 }
@@ -261,6 +326,20 @@ export function stopEventLogFollowing(
   return {
     following: false,
     pageEndSeq: page.resolvedPageEndSeq,
+    pageStartSeq: page.rows[0]?.seq ?? null,
+    visibleAnchorSeq,
+  };
+}
+
+/** Freezes exactly the rows selected when a reload starts, even when there are none. */
+export function freezeEventLogPage(
+  page: EventLogPage,
+  visibleAnchorSeq: number | null,
+): EventLogPageState {
+  return {
+    following: false,
+    pageEndSeq: page.resolvedPageEndSeq,
+    pageStartSeq: null,
     visibleAnchorSeq,
   };
 }
