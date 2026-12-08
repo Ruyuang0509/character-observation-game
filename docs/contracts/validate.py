@@ -744,13 +744,18 @@ TEMPLATE_LINE_BREAK_CODE_POINTS = frozenset((
 
 
 def is_template_quote(character: str) -> bool:
+    # Punctuation only: a letter whose Unicode name mentions an apostrophe (U+0149) is not a quote.
     unicode_name = unicodedata.name(character, "")
     return (
         character in TEMPLATE_QUOTE_CHARACTERS
         or unicodedata.category(character) in ("Pi", "Pf")
-        or "QUOTATION MARK" in unicode_name
-        or "APOSTROPHE" in unicode_name
+        or (unicodedata.category(character).startswith("P") and (
+            "QUOTATION MARK" in unicode_name or "APOSTROPHE" in unicode_name))
     )
+
+
+check(not is_template_quote("\u0149"), "control: letter U+0149 (name mentions APOSTROPHE) rejected as a quote")
+check(all(is_template_quote(c) for c in "'\"\u2019\u301f"), "control: quote characters not rejected")
 
 
 def is_template_line_break(character: str) -> bool:

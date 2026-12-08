@@ -141,6 +141,13 @@ describe("cog.v1 revision 1.2 contracts", () => {
     expect(ambientLineValidator(ambient)).toBe(true);
   });
 
+  it("rejects pack versions beyond the exactly representable integer range", () => {
+    const pack = readExample("21-persona-setup.json").persona_setup.packs[0];
+    expect(personaPackValidator({ ...pack, pack_version: 9007199254740991 })).toBe(true);
+    expect(personaPackValidator({ ...pack, pack_version: 9007199254740992 })).toBe(false);
+    expect(personaPackValidator({ ...pack, for_profile_version: 9007199254740992 })).toBe(false);
+  });
+
   it("applies the complete 1.1 save gate to revision 1.2", () => {
     const save = readExample("21-persona-setup.json");
     for (const field of ["initial_starts", "resume_evidence", "decision_records", "replay_trace"] as const) {
