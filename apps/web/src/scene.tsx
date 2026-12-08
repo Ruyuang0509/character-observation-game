@@ -22,6 +22,7 @@ import type {
   WorldConfig,
 } from "@cog/contracts";
 
+import type { VisibleSceneAmbientLine } from "./ambient-lines.js";
 import type { DisplayProjection } from "./player.js";
 import {
   applySceneTickerState,
@@ -41,6 +42,7 @@ import {
   resolveSceneLightingRenderTargets,
   resolveSceneFloorPixelColor,
   rgbMultiplierTint,
+  sceneBubblePosition,
   sceneCharacterClothingColor,
   sceneDynamicGraphicsCount,
   sceneAnimationRenderPosition,
@@ -82,6 +84,7 @@ interface SceneProps {
   readonly paused: boolean;
   readonly focusEvent?: CommittedEvent;
   readonly utterances?: readonly SceneUtterance[];
+  readonly ambientLines?: readonly VisibleSceneAmbientLine[];
 }
 
 function sameFocus(
@@ -1596,14 +1599,54 @@ function speakerColor(art: SceneArtV1, actorId: string): string {
   return art.palette.wenwen;
 }
 
+export function SceneAmbientOverlay({
+  art,
+  projection,
+  ambientLines,
+}: {
+  readonly art: SceneArtV1;
+  readonly projection: DisplayProjection;
+  readonly ambientLines: readonly VisibleSceneAmbientLine[];
+}): React.JSX.Element {
+  return (
+    <>
+      {ambientLines.flatMap((ambientLine) => {
+        const position = projection.renderedPositions[ambientLine.actorId];
+        if (position === undefined) return [];
+        const placement = sceneBubblePosition(art, position);
+        const style = {
+          "--scene-ambient-left": String(placement.leftPercent) + "%",
+          "--scene-ambient-top": String(placement.topPercent) + "%",
+        } as CSSProperties;
+        const className = [
+          "scene-ambient-line",
+          placement.below ? "scene-ambient-line-below" : "",
+        ].filter(Boolean).join(" ");
+        return [(
+          <span
+            key={ambientLine.eventId}
+            className={className}
+            style={style}
+            aria-hidden="true"
+          >
+            {ambientLine.text}
+          </span>
+        )];
+      })}
+    </>
+  );
+}
+
 function BubbleOverlay({
   art,
   projection,
   utterances,
+  ambientLines,
 }: {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly utterances: readonly SceneUtterance[];
+  readonly ambientLines: readonly VisibleSceneAmbientLine[];
 }): React.JSX.Element {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
@@ -1642,6 +1685,7 @@ function BubbleOverlay({
   ]));
   return (
     <div ref={overlayRef} className="scene-dom-bubbles" aria-label="場景台詞">
+      <SceneAmbientOverlay art={art} projection={projection} ambientLines={ambientLines} />
       {visibleUtterances.map(({ utterance }) => {
         const placement = placementByEvent.get(utterance.eventId);
         if (placement === undefined) return null;
@@ -1688,6 +1732,7 @@ export function ApartmentScene({
   paused,
   focusEvent,
   utterances = [],
+  ambientLines = [],
 }: SceneProps): React.JSX.Element {
   const art = useMemo(() => loadSceneArtForWorld(worldConfig), [worldConfig]);
   const reducedMotion = useReducedMotion();
@@ -1809,7 +1854,12 @@ export function ApartmentScene({
           />
           <TickerGate paused={paused} revision={revision} />
         </Application>
-        <BubbleOverlay art={art} projection={projection} utterances={utterances} />
+        <BubbleOverlay
+          art={art}
+          projection={projection}
+          utterances={utterances}
+          ambientLines={ambientLines}
+        />
       </div>
       {traceNoticeVisible && (
         <div className="status" role="status">

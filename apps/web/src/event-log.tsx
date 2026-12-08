@@ -1,5 +1,6 @@
 import type { Ref } from "react";
 
+import { ambientLineText } from "./ambient-lines.js";
 import { textOnlyPlaybackEntries, type EventLogPage } from "./app-ui.js";
 import { formatCommittedEventText } from "./scene-art.js";
 
@@ -38,21 +39,27 @@ export function EventLog({
       )}
       {/* Number the markers from the first row's seq so a later page does not restart at 1. */}
       <ol ref={logRef} className="event-log" start={page.rows[0]?.seq}>
-        {page.rows.map((event) => (
-          <li
-            key={event.event_id}
-            data-event-id={event.event_id}
-            data-event-seq={event.seq}
-          >
-            <span className="event-seq">#{event.seq}</span>
-            <span>{formatCommittedEventText(event)}</span>
-            {event.type === "utterance" && typeof event.payload["text"] === "string" && (
-              <blockquote className="speech-bubble" data-event-id={event.event_id}>
-                {event.payload["text"]}
-              </blockquote>
-            )}
-          </li>
-        ))}
+        {page.rows.map((event) => {
+          const ambientText = ambientLineText(event);
+          return (
+            <li
+              key={event.event_id}
+              data-event-id={event.event_id}
+              data-event-seq={event.seq}
+            >
+              <span className="event-seq">#{event.seq}</span>
+              <span>{formatCommittedEventText(event)}</span>
+              {ambientText !== null && (
+                <span className="event-ambient-line">{ambientText}</span>
+              )}
+              {event.type === "utterance" && typeof event.payload["text"] === "string" && (
+                <blockquote className="speech-bubble" data-event-id={event.event_id}>
+                  {event.payload["text"]}
+                </blockquote>
+              )}
+            </li>
+          );
+        })}
       </ol>
       <button
         ref={jumpRef}
