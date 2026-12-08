@@ -10,17 +10,26 @@ import type {
 import { BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 
 import {
+  EVENT_LOG_PAGE_SIZE,
+  INITIAL_EVENT_LOG_PAGE_STATE,
   SCENE_UTTERANCE_VISIBLE_TICKS,
   appStatus,
+  cappedSpeedForProvider,
   currentActionActivityLabel,
   displayedAppStatus,
+  eventLogPageStateAfterReload,
+  eventLogPageStateForEarlier,
+  eventLogPageStateForNewer,
   isObservationStartEligible,
   isEventLogNearBottom,
+  paidSpeedNotice,
   playbackStatusTransition,
   presentRestoreIssue,
   providerModeControl,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
+  selectEventLogPage,
+  simulationSpeedOptions,
   textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
 } from "./app-ui.js";
@@ -100,6 +109,142 @@ describe("event log following", () => {
       scrollTop: 700,
       clientHeight: 200,
     })).toBe(false);
+  });
+});
+
+describe("event log paging", () => {
+  const events = (count: number): CommittedEvent[] => Array.from(
+    { length: count },
+    (_, index) => event(index + 1, index + 1, "environment_event", null, {}),
+  );
+
+  it.each([
+    [0, 0, undefined, undefined],
+    [1, 1, 1, 1],
+    [499, 499, 1, 499],
+    [500, 500, 1, 500],
+    [501, 500, 2, 501],
+    [10_000, 500, 9_501, 10_000],
+  ] as const)(
+    "renders the latest sequence window for %i displayed events",
+    (count, expectedCount, firstSeq, lastSeq) => {
+      const page = selectEventLogPage(events(count), INITIAL_EVENT_LOG_PAGE_STATE);
+
+      expect(page.rows).toHaveLength(expectedCount);
+      expect(page.rows[0]?.seq).toBe(firstSeq);
+      expect(page.rows.at(-1)?.seq).toBe(lastSeq);
+      expect(page.rows.length).toBeLessThanOrEqual(EVENT_LOG_PAGE_SIZE);
+      expect(page.showNewer).toBe(false);
+    },
+  );
+
+  it("slides the latest window as events arrive while following", () => {
+    const before = selectEventLogPage(events(500), INITIAL_EVENT_LOG_PAGE_STATE);
+    const after = selectEventLogPage(events(501), INITIAL_EVENT_LOG_PAGE_STATE);
+
+    expect(before.rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 500 }, (_, index) => index + 1),
+    );
+    expect(after.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect(after.rows[0]?.seq).toBe(2);
+    expect(after.rows.at(-1)?.seq).toBe(501);
+  });
+
+  it("keeps an earlier sequence page unchanged as later events arrive", () => {
+    const latest = selectEventLogPage(events(1_000), INITIAL_EVENT_LOG_PAGE_STATE);
+    const earlierState = eventLogPageStateForEarlier(latest);
+    const before = selectEventLogPage(events(1_000), earlierState);
+    const after = selectEventLogPage(events(1_001), earlierState);
+
+    expect(before.rows.map(({ seq }) => seq)).toEqual(after.rows.map(({ seq }) => seq));
+    expect(after.rows[0]?.seq).toBe(1);
+    expect(after.rows.at(-1)?.seq).toBe(500);
+    expect(after.showNewer).toBe(true);
+  });
+
+  it("moves across previous and newer page boundaries without passing either end", () => {
+    const allEvents = events(1_001);
+    const latest = selectEventLogPage(allEvents, INITIAL_EVENT_LOG_PAGE_STATE);
+    expect([latest.rows[0]?.seq, latest.rows.at(-1)?.seq]).toEqual([502, 1_001]);
+
+    const middle = selectEventLogPage(allEvents, eventLogPageStateForEarlier(latest));
+    expect([middle.rows[0]?.seq, middle.rows.at(-1)?.seq]).toEqual([2, 501]);
+    expect(middle.showEarlier).toBe(true);
+    expect(middle.showNewer).toBe(true);
+
+    const oldest = selectEventLogPage(allEvents, eventLogPageStateForEarlier(middle));
+    expect(oldest.rows.map(({ seq }) => seq)).toEqual([1]);
+    expect(oldest.showEarlier).toBe(false);
+    expect(oldest.showNewer).toBe(true);
+    expect(eventLogPageStateForEarlier(oldest)).toEqual({
+      following: false,
+      pageEndSeq: 1,
+      visibleAnchorSeq: null,
+    });
+
+    const middleAgain = selectEventLogPage(allEvents, eventLogPageStateForNewer(oldest));
+    expect([middleAgain.rows[0]?.seq, middleAgain.rows.at(-1)?.seq]).toEqual([2, 501]);
+    const latestAgain = selectEventLogPage(allEvents, eventLogPageStateForNewer(middleAgain));
+    expect([latestAgain.rows[0]?.seq, latestAgain.rows.at(-1)?.seq]).toEqual([502, 1_001]);
+    expect(latestAgain.showNewer).toBe(false);
+  });
+
+  it("clamps a page anchor to a seek cursor below that page", () => {
+    const latest = selectEventLogPage(events(10_000), INITIAL_EVENT_LOG_PAGE_STATE);
+    const earlierState = eventLogPageStateForEarlier(latest);
+    const sought = selectEventLogPage(events(240), earlierState);
+
+    expect(sought.rows).toHaveLength(240);
+    expect(sought.rows[0]?.seq).toBe(1);
+    expect(sought.rows.at(-1)?.seq).toBe(240);
+    expect(sought.resolvedPageEndSeq).toBe(240);
+    expect(sought.showNewer).toBe(false);
+  });
+
+  it("resets a successful reload to the save's last page and preserves a failed reload", () => {
+    const currentEvents = events(1_200);
+    const currentLatest = selectEventLogPage(currentEvents, INITIAL_EVENT_LOG_PAGE_STATE);
+    const currentState = eventLogPageStateForEarlier(currentLatest);
+    const currentPage = selectEventLogPage(currentEvents, currentState);
+
+    const successState = eventLogPageStateAfterReload(currentState, true);
+    const loadedPage = selectEventLogPage(events(2_000), successState);
+    expect(successState).toEqual(INITIAL_EVENT_LOG_PAGE_STATE);
+    expect([loadedPage.rows[0]?.seq, loadedPage.rows.at(-1)?.seq]).toEqual([1_501, 2_000]);
+
+    const failureState = eventLogPageStateAfterReload(currentState, false);
+    const retainedPage = selectEventLogPage(currentEvents, failureState);
+    expect(failureState).toBe(currentState);
+    expect(retainedPage.rows.map(({ seq }) => seq)).toEqual(
+      currentPage.rows.map(({ seq }) => seq),
+    );
+  });
+});
+
+describe("provider speed cap", () => {
+  it("disables 2x and 4x for paid play", () => {
+    expect(simulationSpeedOptions("anthropic", 1)).toEqual([
+      { value: 0.5, selected: false, disabled: false },
+      { value: 1, selected: true, disabled: false },
+      { value: 2, selected: false, disabled: true },
+      { value: 4, selected: false, disabled: true },
+    ]);
+  });
+
+  it("caps an existing 4x selection at 1x when switching to paid", () => {
+    expect(cappedSpeedForProvider("anthropic", 4)).toBe(1);
+  });
+
+  it("keeps all four speeds available for mock play", () => {
+    expect(cappedSpeedForProvider("mock", 4)).toBe(4);
+    expect(simulationSpeedOptions("mock", 4).map(({ disabled }) => disabled))
+      .toEqual([false, false, false, false]);
+  });
+
+  it("shows the exact paid notice only for paid play", () => {
+    expect(paidSpeedNotice("anthropic"))
+      .toBe("付費模式先限 1×，避免角色反應排隊延遲。");
+    expect(paidSpeedNotice("mock")).toBeNull();
   });
 });
 

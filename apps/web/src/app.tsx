@@ -25,19 +25,31 @@ import type {
 import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
+  INITIAL_EVENT_LOG_PAGE_STATE,
   attachEventLogFollower,
   appStatus,
+  cappedSpeedForProvider,
   currentActionActivityLabel,
   displayedAppStatus,
+  eventLogPageStateAfterReload,
+  eventLogPageStateForEarlier,
+  eventLogPageStateForNewer,
+  firstVisibleEventSeq,
   isObservationStartEligible,
+  paidSpeedNotice,
   playbackStatusTransition,
   presentRestoreIssue,
   providerModeControl,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
+  selectEventLogPage,
+  simulationSpeedOptions,
+  stopEventLogFollowing,
   textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
   type EventLogFollower,
+  type EventLogPage,
+  type EventLogPageState,
   type ProviderKind,
 } from "./app-ui.js";
 import {
@@ -52,9 +64,9 @@ import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { BudgetReconciliationPanel, BudgetStopPanel } from "./budget-stop-panel.js";
+import { EventLog } from "./event-log.js";
 import { ApartmentScene } from "./scene.js";
 import {
-  formatCommittedEventText,
   loadSceneArtForWorld,
   SceneArtValidationError,
   sceneTraceStateHash,
@@ -183,6 +195,14 @@ export function App(): React.JSX.Element {
   );
   const displayedEvents = displaySnapshot.displayed;
   const renderedPositions = displaySnapshot.renderedPositions;
+  const [eventLogPageState, setEventLogPageState] = useState<EventLogPageState>(
+    INITIAL_EVENT_LOG_PAGE_STATE,
+  );
+  const [eventLogReloading, setEventLogReloading] = useState(false);
+  const selectedEventLogPage = useMemo(
+    () => selectEventLogPage(displayedEvents, eventLogPageState),
+    [displayedEvents, eventLogPageState],
+  );
   const [paused, setPaused] = useState(true);
   const [speed, setSpeed] = useState<SimulationSpeed>(1);
   const [mode, setMode] = useState<MockMode>("normal");
@@ -233,11 +253,16 @@ export function App(): React.JSX.Element {
   const eventLogRef = useRef<HTMLOListElement | null>(null);
   const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
   const eventLogFollower = useRef<EventLogFollower | null>(null);
+  const eventLogPageRef = useRef<EventLogPage>(selectedEventLogPage);
+  const eventLogPageStateRef = useRef<EventLogPageState>(eventLogPageState);
+  const eventLogReloadingRef = useRef(false);
   const observationStartEligibleRef = useRef(observationStartEligible);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const replayResult = useRef<boolean | null>(null);
+  eventLogPageRef.current = selectedEventLogPage;
+  eventLogPageStateRef.current = eventLogPageState;
   observationStartEligibleRef.current = observationStartEligible;
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
@@ -285,6 +310,28 @@ export function App(): React.JSX.Element {
 
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
   const builtInWorldConfig = BUILT_IN_WORLD_CONFIG;
+
+  const updateEventLogPageState = useCallback((next: EventLogPageState): void => {
+    eventLogPageStateRef.current = next;
+    setEventLogPageState(next);
+  }, []);
+
+  const resumeEventLogFollowing = useCallback((): void => {
+    updateEventLogPageState(INITIAL_EVENT_LOG_PAGE_STATE);
+    eventLogFollower.current?.resumeFollowing();
+  }, [updateEventLogPageState]);
+
+  const showEarlierEvents = useCallback((): void => {
+    if (eventLogReloadingRef.current) return;
+    eventLogFollower.current?.stopFollowing();
+    updateEventLogPageState(eventLogPageStateForEarlier(eventLogPageRef.current));
+  }, [updateEventLogPageState]);
+
+  const showNewerEvents = useCallback((): void => {
+    if (eventLogReloadingRef.current) return;
+    eventLogFollower.current?.stopFollowing();
+    updateEventLogPageState(eventLogPageStateForNewer(eventLogPageRef.current));
+  }, [updateEventLogPageState]);
 
   const clearRestoreNotice = useCallback(() => {
     setRestoreNotice(null);
@@ -604,6 +651,7 @@ export function App(): React.JSX.Element {
       : mockProvider.current);
     providerKindRef.current = next;
     setProviderKind(next);
+    setSpeed((current) => cappedSpeedForProvider(next, current));
     const guard = next === "anthropic" ? budgetGuard.current : mockBudgetGuard.current;
     if (guard !== null) {
       scheduler.current?.setBudgetGuard(guard);
@@ -743,7 +791,7 @@ export function App(): React.JSX.Element {
       if (import.meta.env.DEV && window.__cog !== undefined) {
         window.__cog.replayComparisons = [];
       }
-      eventLogFollower.current?.resumeFollowing();
+      resumeEventLogFollowing();
       setStatus(appStatus("範例已載入，可以開始觀察。"));
       syncDebug();
     } catch (error) {
@@ -755,6 +803,7 @@ export function App(): React.JSX.Element {
     configureProvider,
     profiles,
     resetRunUsage,
+    resumeEventLogFollowing,
     syncDebug,
   ]);
 
@@ -778,6 +827,23 @@ export function App(): React.JSX.Element {
       return;
     }
     clearRestoreNotice();
+    const visibleAnchorSeq = eventLogRef.current === null
+      ? eventLogPageStateRef.current.visibleAnchorSeq
+      : firstVisibleEventSeq(eventLogRef.current);
+    const frozenPageState = stopEventLogFollowing(
+      eventLogPageRef.current,
+      visibleAnchorSeq,
+    );
+    eventLogReloadingRef.current = true;
+    setEventLogReloading(true);
+    eventLogFollower.current?.stopFollowing();
+    updateEventLogPageState(frozenPageState);
+    const finishEventLogReload = (succeeded: boolean): void => {
+      eventLogReloadingRef.current = false;
+      setEventLogReloading(false);
+      updateEventLogPageState(eventLogPageStateAfterReload(frozenPageState, succeeded));
+      if (succeeded) eventLogFollower.current?.resumeFollowing();
+    };
     let snapshot: SaveSnapshot | null = null;
     try {
       snapshot = await api.current.exportSave(lastSaveId);
@@ -793,13 +859,19 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(played);
       setActiveWorldConfig(loadedWorldConfig);
       setWorld(snapshot.state);
-      eventLogFollower.current?.resumeFollowing();
+      finishEventLogReload(true);
       setStatus(appStatus("已讀取存檔。"));
     } catch (error) {
+      finishEventLogReload(false);
       if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
       setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
     }
-  }, [clearRestoreNotice, handleRestoreFailure, lastSaveId]);
+  }, [
+    clearRestoreNotice,
+    handleRestoreFailure,
+    lastSaveId,
+    updateEventLogPageState,
+  ]);
 
   const replay = useCallback(async () => {
     if (lastExport === null) {
@@ -833,7 +905,7 @@ export function App(): React.JSX.Element {
     player.current.resume();
     const replayStart = player.current.snapshot();
     setDisplaySnapshot(replayStart);
-    eventLogFollower.current?.resumeFollowing();
+    resumeEventLogFollowing();
     setStatus(appStatus(
       prepared.matches
         ? "雜湊驗證完成，正從第一個事件依序回放。"
@@ -841,7 +913,7 @@ export function App(): React.JSX.Element {
       prepared.matches ? "info" : "error",
     ));
     if (!player.current.isAnimating) finishReplay();
-  }, [finishReplay, lastExport]);
+  }, [finishReplay, lastExport, resumeEventLogFollowing]);
 
   const skipReplay = useCallback(() => {
     if (!replaying) return;
@@ -875,13 +947,19 @@ export function App(): React.JSX.Element {
       setDisplaySnapshot(player.current.snapshot());
       setLastSaveId(imported.save_id);
       setLastExport(snapshot);
-      eventLogFollower.current?.resumeFollowing();
+      resumeEventLogFollowing();
       setStatus(appStatus("存檔已匯入成新的遊戲局。"));
     } catch (error) {
       if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
       setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
     }
-  }, [activeProvider, clearRestoreNotice, handleRestoreFailure, resetRunUsage]);
+  }, [
+    activeProvider,
+    clearRestoreNotice,
+    handleRestoreFailure,
+    resetRunUsage,
+    resumeEventLogFollowing,
+  ]);
 
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.character_id, profile])),
@@ -899,22 +977,32 @@ export function App(): React.JSX.Element {
     () => sceneUtterancesForPrefix(displayedEvents, displaySnapshot.displayTick),
     [displaySnapshot.displayTick, displayedEvents],
   );
-  const latestDisplayedEventId = displayedEvents.at(-1)?.event_id;
+  const latestRenderedEventId = selectedEventLogPage.rows.at(-1)?.event_id;
   useLayoutEffect(() => {
     const log = eventLogRef.current;
     const jumpControl = eventLogJumpRef.current;
     if (log === null || jumpControl === null) return;
-    const follower = attachEventLogFollower(log, jumpControl);
+    const follower = attachEventLogFollower(log, jumpControl, {
+      canResumeFollowing: () => eventLogPageRef.current.isLatestPage
+        && !eventLogReloadingRef.current,
+      onFollowingChange: ({ following, visibleAnchorSeq }) => {
+        if (eventLogReloadingRef.current) return;
+        updateEventLogPageState(following
+          ? INITIAL_EVENT_LOG_PAGE_STATE
+          : stopEventLogFollowing(eventLogPageRef.current, visibleAnchorSeq));
+      },
+    });
     eventLogFollower.current = follower;
     follower.followNewEvents();
     return () => {
       follower.dispose();
       if (eventLogFollower.current === follower) eventLogFollower.current = null;
     };
-  }, []);
+  }, [updateEventLogPageState]);
   useLayoutEffect(() => {
+    if (eventLogReloadingRef.current) return;
     eventLogFollower.current?.followNewEvents();
-  }, [latestDisplayedEventId]);
+  }, [latestRenderedEventId]);
   const updateBudgetLimit = async (
     dimension: keyof BudgetLimits,
     rawValue: number,
@@ -1060,6 +1148,8 @@ export function App(): React.JSX.Element {
     providerKind,
     world !== null && api.current.runId !== null,
   );
+  const speedOptions = simulationSpeedOptions(providerKind, speed);
+  const speedNotice = paidSpeedNotice(providerKind);
 
   return (
     <main className="app-shell">
@@ -1088,17 +1178,19 @@ export function App(): React.JSX.Element {
           onClick={() => scheduler.current?.step()}
           disabled={!observationStartEligible}
         >單步</button>
-        {([0.5, 1, 2, 4] as const).map((value) => (
+        {speedOptions.map((option) => (
           <button
-            key={value}
+            key={option.value}
             type="button"
-            className={speed === value ? "selected" : ""}
-            aria-pressed={speed === value}
-            onClick={() => setSpeed(value)}
+            className={option.selected ? "selected" : ""}
+            aria-pressed={option.selected}
+            disabled={option.disabled}
+            onClick={() => setSpeed(option.value)}
           >
-            速度 {value}×
+            速度 {option.value}×
           </button>
         ))}
+        {speedNotice !== null && <span>{speedNotice}</span>}
         {needsResume && (
           <button
             type="button"
@@ -1172,30 +1264,14 @@ export function App(): React.JSX.Element {
       <div className="lower-grid">
         <section className="event-panel">
           <h2>事件紀錄</h2>
-          <div className="event-log-shell">
-            <ol
-              ref={eventLogRef}
-              className="event-log"
-            >
-              {displayedEvents.map((event) => (
-                <li key={event.event_id} data-event-id={event.event_id}>
-                  <span className="event-seq">#{event.seq}</span>
-                  <span>{formatCommittedEventText(event)}</span>
-                  {event.type === "utterance" && typeof event.payload["text"] === "string" && (
-                    <blockquote className="speech-bubble" data-event-id={event.event_id}>
-                      {event.payload["text"]}
-                    </blockquote>
-                  )}
-                </li>
-              ))}
-            </ol>
-            <button
-              ref={eventLogJumpRef}
-              type="button"
-              className="event-log-jump"
-              hidden
-            >跳到最新</button>
-          </div>
+          <EventLog
+            page={selectedEventLogPage}
+            onShowEarlier={showEarlierEvents}
+            onShowNewer={showNewerEvents}
+            logRef={eventLogRef}
+            jumpRef={eventLogJumpRef}
+            pagingDisabled={eventLogReloading}
+          />
         </section>
 
         <aside className="tools-panel">

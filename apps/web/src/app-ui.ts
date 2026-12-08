@@ -8,8 +8,41 @@ import type {
 } from "@cog/contracts";
 
 import type { BudgetLimits, BudgetUsage } from "./budget-guard.js";
+import type { SimulationSpeed } from "./scheduler.js";
 
 export type ProviderKind = "mock" | "anthropic";
+
+const SIMULATION_SPEEDS = [0.5, 1, 2, 4] as const;
+
+export interface SimulationSpeedOption {
+  readonly value: SimulationSpeed;
+  readonly selected: boolean;
+  readonly disabled: boolean;
+}
+
+export function cappedSpeedForProvider(
+  providerKind: ProviderKind,
+  speed: SimulationSpeed,
+): SimulationSpeed {
+  return providerKind === "anthropic" && speed > 1 ? 1 : speed;
+}
+
+export function simulationSpeedOptions(
+  providerKind: ProviderKind,
+  selectedSpeed: SimulationSpeed,
+): SimulationSpeedOption[] {
+  return SIMULATION_SPEEDS.map((value) => ({
+    value,
+    selected: selectedSpeed === value,
+    disabled: providerKind === "anthropic" && value > 1,
+  }));
+}
+
+export const PAID_SPEED_NOTICE = "付費模式先限 1×，避免角色反應排隊延遲。";
+
+export function paidSpeedNotice(providerKind: ProviderKind): string | null {
+  return providerKind === "anthropic" ? PAID_SPEED_NOTICE : null;
+}
 
 export interface ProviderModeControl {
   readonly locked: boolean;
@@ -113,6 +146,132 @@ export function textOnlyPlaybackEntries(
   }));
 }
 
+export const EVENT_LOG_PAGE_SIZE = 500;
+
+export interface EventLogPageState {
+  /** Null means the end of the currently displayed prefix. */
+  readonly pageEndSeq: number | null;
+  readonly following: boolean;
+  /** The first row visible when follow mode was left; rows stay stable around it. */
+  readonly visibleAnchorSeq: number | null;
+}
+
+export const INITIAL_EVENT_LOG_PAGE_STATE: EventLogPageState = Object.freeze({
+  pageEndSeq: null,
+  following: true,
+  visibleAnchorSeq: null,
+});
+
+export interface EventLogPage {
+  readonly rows: readonly CommittedEvent[];
+  readonly resolvedPageEndSeq: number | null;
+  readonly previousPageEndSeq: number | null;
+  readonly nextPageEndSeq: number | null;
+  readonly showEarlier: boolean;
+  readonly showNewer: boolean;
+  readonly isLatestPage: boolean;
+}
+
+function lastEventIndexAtOrBefore(
+  events: readonly CommittedEvent[],
+  seq: number,
+): number {
+  let low = 0;
+  let high = events.length - 1;
+  let match = -1;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const event = events[middle];
+    if (event === undefined) break;
+    if (event.seq <= seq) {
+      match = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return match;
+}
+
+/**
+ * Selects a stable, sequence-anchored event-log window. The full displayed
+ * prefix remains available to replay and scene projection callers.
+ */
+export function selectEventLogPage(
+  events: readonly CommittedEvent[],
+  state: EventLogPageState,
+): EventLogPage {
+  const latestEvent = events.at(-1);
+  if (latestEvent === undefined) {
+    return {
+      rows: [],
+      resolvedPageEndSeq: null,
+      previousPageEndSeq: null,
+      nextPageEndSeq: null,
+      showEarlier: false,
+      showNewer: false,
+      isLatestPage: true,
+    };
+  }
+
+  const requestedEndSeq = state.following || state.pageEndSeq === null
+    ? latestEvent.seq
+    : Math.min(state.pageEndSeq, latestEvent.seq);
+  const endIndex = lastEventIndexAtOrBefore(events, requestedEndSeq);
+  const resolvedEndIndex = endIndex < 0 ? 0 : endIndex;
+  const startIndex = Math.max(0, resolvedEndIndex - EVENT_LOG_PAGE_SIZE + 1);
+  const rows = events.slice(startIndex, resolvedEndIndex + 1);
+  const previousPageEndSeq = events[startIndex - 1]?.seq ?? null;
+  const nextPageEndSeq = resolvedEndIndex >= events.length - 1
+    ? null
+    : events[Math.min(events.length - 1, resolvedEndIndex + EVENT_LOG_PAGE_SIZE)]?.seq ?? null;
+  const showNewer = resolvedEndIndex < events.length - 1;
+
+  return {
+    rows,
+    resolvedPageEndSeq: rows.at(-1)?.seq ?? null,
+    previousPageEndSeq,
+    nextPageEndSeq,
+    showEarlier: previousPageEndSeq !== null,
+    showNewer,
+    isLatestPage: !showNewer,
+  };
+}
+
+function fixedEventLogPageState(pageEndSeq: number | null): EventLogPageState {
+  return {
+    following: false,
+    pageEndSeq,
+    visibleAnchorSeq: null,
+  };
+}
+
+export function eventLogPageStateForEarlier(page: EventLogPage): EventLogPageState {
+  return fixedEventLogPageState(page.previousPageEndSeq ?? page.resolvedPageEndSeq);
+}
+
+export function eventLogPageStateForNewer(page: EventLogPage): EventLogPageState {
+  return fixedEventLogPageState(page.nextPageEndSeq ?? page.resolvedPageEndSeq);
+}
+
+export function stopEventLogFollowing(
+  page: EventLogPage,
+  visibleAnchorSeq: number | null,
+): EventLogPageState {
+  return {
+    following: false,
+    pageEndSeq: page.resolvedPageEndSeq,
+    visibleAnchorSeq,
+  };
+}
+
+export function eventLogPageStateAfterReload(
+  current: EventLogPageState,
+  succeeded: boolean,
+): EventLogPageState {
+  return succeeded ? INITIAL_EVENT_LOG_PAGE_STATE : current;
+}
+
 export const EVENT_LOG_FOLLOW_THRESHOLD_PX = 48;
 
 export interface EventLogScrollMetrics {
@@ -168,8 +327,32 @@ export function currentActionActivityLabel(
 export interface EventLogFollower {
   readonly isFollowing: () => boolean;
   readonly followNewEvents: () => void;
+  readonly stopFollowing: () => void;
   readonly resumeFollowing: () => void;
   readonly dispose: () => void;
+}
+
+export interface EventLogFollowingChange {
+  readonly following: boolean;
+  readonly visibleAnchorSeq: number | null;
+}
+
+export interface EventLogFollowerOptions {
+  readonly onFollowingChange?: (change: EventLogFollowingChange) => void;
+  readonly canResumeFollowing?: () => boolean;
+}
+
+export function firstVisibleEventSeq(log: HTMLElement): number | null {
+  const rows = log.querySelectorAll<HTMLElement>(":scope > li[data-event-seq]");
+  const logTop = log.getBoundingClientRect().top;
+  for (const row of rows) {
+    if (row.getBoundingClientRect().bottom <= logTop) continue;
+    const rawSeq = row.dataset["eventSeq"];
+    if (rawSeq === undefined) continue;
+    const seq = Number(rawSeq);
+    if (Number.isSafeInteger(seq)) return seq;
+  }
+  return null;
 }
 
 /**
@@ -179,12 +362,26 @@ export interface EventLogFollower {
 export function attachEventLogFollower(
   log: HTMLElement,
   jumpControl: HTMLButtonElement,
+  options: EventLogFollowerOptions = {},
 ): EventLogFollower {
   let following = true;
   let lastScrollTop = log.scrollTop;
 
   const syncJumpControl = (): void => {
     jumpControl.hidden = following;
+  };
+  const notifyFollowingChange = (): void => {
+    if (options.onFollowingChange === undefined) return;
+    options.onFollowingChange({
+      following,
+      visibleAnchorSeq: following ? null : firstVisibleEventSeq(log),
+    });
+  };
+  const setFollowing = (next: boolean): void => {
+    if (following === next) return;
+    following = next;
+    syncJumpControl();
+    notifyFollowingChange();
   };
   const handleScroll = (): void => {
     const scrollTop = log.scrollTop;
@@ -199,19 +396,27 @@ export function attachEventLogFollower(
     // the viewport is still at the bottom; that is not the reader leaving.
     const atBottom = log.scrollHeight - scrollTop - log.clientHeight <= 1;
     if (following && ((movedUp && !atBottom) || !nearBottom)) {
-      following = false;
-    } else if (!following && nearBottom && movedDown) {
-      following = true;
+      setFollowing(false);
+    } else if (!following
+        && nearBottom
+        && movedDown
+        && (options.canResumeFollowing?.() ?? true)) {
+      setFollowing(true);
       log.scrollTop = log.scrollHeight;
       lastScrollTop = log.scrollTop;
     }
     syncJumpControl();
   };
+  const stopFollowing = (): void => {
+    setFollowing(false);
+  };
   const resumeFollowing = (): void => {
-    following = true;
+    const wasFollowing = following;
+    setFollowing(true);
     log.scrollTop = log.scrollHeight;
     lastScrollTop = log.scrollTop;
     syncJumpControl();
+    if (wasFollowing) notifyFollowingChange();
   };
   const followNewEvents = (): void => {
     if (!following) return;
@@ -226,6 +431,7 @@ export function attachEventLogFollower(
   return {
     isFollowing: () => following,
     followNewEvents,
+    stopFollowing,
     resumeFollowing,
     dispose: () => {
       log.removeEventListener("scroll", handleScroll);

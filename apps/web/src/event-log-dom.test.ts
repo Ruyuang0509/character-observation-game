@@ -1,6 +1,50 @@
-import { describe, expect, it } from "vitest";
+import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 
-import { attachEventLogFollower } from "./app-ui.js";
+import type { CommittedEvent } from "@cog/contracts";
+
+import {
+  INITIAL_EVENT_LOG_PAGE_STATE,
+  attachEventLogFollower,
+  eventLogPageStateForEarlier,
+  selectEventLogPage,
+} from "./app-ui.js";
+import { EventLog } from "./event-log.js";
+
+function event(seq: number): CommittedEvent {
+  return {
+    event_id: `evt_event_log_${String(seq).padStart(6, "0")}`,
+    run_id: "run_event_log_dom_test",
+    seq,
+    state_version: seq,
+    tick: seq,
+    type: "environment_event",
+    actor_id: null,
+    payload: {},
+    source: "rule",
+    decision_id: null,
+    proposal_id: null,
+    cause_event_ids: [],
+    perceived_by: [],
+    log_text: `事件 ${seq}`,
+  };
+}
+
+function findButton(node: ReactNode, label: string): ReactElement<{ onClick?: () => void }> {
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)) {
+    throw new Error(`找不到按鈕：${label}`);
+  }
+  if (node.type === "button" && node.props.children === label) return node;
+  for (const child of Children.toArray(node.props.children)) {
+    try {
+      return findButton(child, label);
+    } catch {
+      // Keep walking this React tree.
+    }
+  }
+  throw new Error(`找不到按鈕：${label}`);
+}
 
 class EventLogElement extends EventTarget {
   readonly clientHeight = 100;
@@ -172,5 +216,61 @@ describe("event log DOM following", () => {
     } finally {
       follower.dispose();
     }
+  });
+
+  it("does not resume following at the bottom of an earlier page", () => {
+    const log = new EventLogElement();
+    const jump = new JumpButtonElement();
+    const follower = attachEventLogFollower(
+      log as unknown as HTMLElement,
+      jump as unknown as HTMLButtonElement,
+      { canResumeFollowing: () => false },
+    );
+    try {
+      follower.followNewEvents();
+      follower.stopFollowing();
+
+      log.userScrollsTo(20);
+      log.userScrollsTo(log.scrollHeight - log.clientHeight - 30);
+
+      expect(follower.isFollowing()).toBe(false);
+      expect(jump.hidden).toBe(false);
+    } finally {
+      follower.dispose();
+    }
+  });
+});
+
+describe("paged event log React markup", () => {
+  it("renders no more than 500 rows and wires the earlier/newer controls", () => {
+    const events = Array.from({ length: 2_000 }, (_, index) => event(index + 1));
+    const latest = selectEventLogPage(events, INITIAL_EVENT_LOG_PAGE_STATE);
+    const showEarlier = vi.fn();
+    const showNewer = vi.fn();
+    const latestView = EventLog({
+      page: latest,
+      onShowEarlier: showEarlier,
+      onShowNewer: showNewer,
+    });
+    const latestMarkup = renderToStaticMarkup(latestView);
+
+    expect((latestMarkup.match(/<li(?:\s|>)/g) ?? [])).toHaveLength(500);
+    expect(latestMarkup).toContain("顯示較早的事件");
+    expect(latestMarkup).not.toContain("顯示較新的事件");
+    findButton(latestView, "顯示較早的事件").props.onClick?.();
+    expect(showEarlier).toHaveBeenCalledOnce();
+
+    const earlier = selectEventLogPage(events, eventLogPageStateForEarlier(latest));
+    const earlierView = EventLog({
+      page: earlier,
+      onShowEarlier: showEarlier,
+      onShowNewer: showNewer,
+    });
+    const earlierMarkup = renderToStaticMarkup(earlierView);
+    expect((earlierMarkup.match(/<li(?:\s|>)/g) ?? [])).toHaveLength(500);
+    expect(earlierMarkup).toContain("顯示較早的事件");
+    expect(earlierMarkup).toContain("顯示較新的事件");
+    findButton(earlierView, "顯示較新的事件").props.onClick?.();
+    expect(showNewer).toHaveBeenCalledOnce();
   });
 });
