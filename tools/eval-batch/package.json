@@ -1,0 +1,15 @@
+{
+  "name": "@cog/eval-batch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.7.0",
+    "@cog/contracts": "0.1.0",
+    "@cog/provider-anthropic": "0.1.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "template_id": "env_package_arrives",
+  "due_within_ticks": 30,
+  "mystery": {
+    "seed_id": "seed_package_owner",
+    "answer_token": { "kind": "owner", "value": "chr_test" },
+    "reveal_template_id": "env_package_reveal",
+    "dry_run": { "reachable_by_tick": 30 }
+  }
+}

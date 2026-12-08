@@ -1,0 +1,197 @@
+{
+  "schema_version": "scene-art.v1",
+  "scene_id": "scn_apartment",
+  "content_version": "apt4.0",
+  "grid": {
+    "width": 20,
+    "height": 12,
+    "tile_size_reference_px": 36,
+    "outer_wall_margin_px": 18
+  },
+  "palette": {
+    "page": "#171A1D",
+    "surface": "#22262A",
+    "surface_raised": "#2B3035",
+    "surface_deep": "#1B1F22",
+    "ink": "#F1EEE8",
+    "ink_muted": "#B8B2A8",
+    "accent": "#79B8A8",
+    "info": "#8CAFE0",
+    "warning": "#E4B761",
+    "border": "#596168",
+    "focus": "#B8E1D6",
+    "xiaoqing": "#D78391",
+    "azhe": "#6EA4D0",
+    "wenwen": "#87B98B"
+  },
+  "layers": [
+    "floor",
+    "wall_shadow",
+    "furniture",
+    "decor",
+    "life_traces",
+    "lamp_pools_dim_overlay",
+    "characters",
+    "focus_marker",
+    "dom_bubbles"
+  ],
+  "walls": {
+    "fill_color": "#252B30",
+    "edge_color": "#596168",
+    "shadow_color": "#171A1D",
+    "shadow_offset_px": { "x": 0, "y": 4 },
+    "interior_render": {
+      "slab_thickness_ratio": 0.3778,
+      "slab_alignment": "centered",
+      "tile_remainder": "adjoining_floor_shadow",
+      "floor_shadow_black_mix": 0.48
+    },
+    "outer": [
+      { "side": "north", "start": 0, "end": 20, "thickness_px": 18 },
+      { "side": "east", "start": 0, "end": 12, "thickness_px": 18 },
+      { "side": "south", "start": 0, "end": 12, "thickness_px": 18 },
+      { "side": "west", "start": 0, "end": 12, "thickness_px": 18 }
+    ],
+    "interior_tiles": [
+      { "x": 4, "y": 0 }, { "x": 9, "y": 0 }, { "x": 15, "y": 0 },
+      { "x": 4, "y": 1 }, { "x": 9, "y": 1 }, { "x": 15, "y": 1 },
+      { "x": 4, "y": 2 }, { "x": 9, "y": 2 }, { "x": 15, "y": 2 },
+      { "x": 4, "y": 3 }, { "x": 9, "y": 3 }, { "x": 15, "y": 3 },
+      { "x": 0, "y": 4 }, { "x": 1, "y": 4 }, { "x": 3, "y": 4 }, { "x": 4, "y": 4 }, { "x": 5, "y": 4 }, { "x": 6, "y": 4 }, { "x": 8, "y": 4 }, { "x": 9, "y": 4 }, { "x": 10, "y": 4 }, { "x": 11, "y": 4 }, { "x": 13, "y": 4 }, { "x": 14, "y": 4 }, { "x": 15, "y": 4 }, { "x": 16, "y": 4 }, { "x": 18, "y": 4 }, { "x": 19, "y": 4 },
+      { "x": 0, "y": 7 }, { "x": 1, "y": 7 }, { "x": 3, "y": 7 }, { "x": 4, "y": 7 }, { "x": 5, "y": 7 }, { "x": 6, "y": 7 }, { "x": 8, "y": 7 }, { "x": 9, "y": 7 }, { "x": 10, "y": 7 }, { "x": 11, "y": 7 }, { "x": 12, "y": 7 }, { "x": 13, "y": 7 }, { "x": 14, "y": 7 }, { "x": 16, "y": 7 }, { "x": 17, "y": 7 }, { "x": 18, "y": 7 }, { "x": 19, "y": 7 },
+      { "x": 4, "y": 8 }, { "x": 11, "y": 8 }, { "x": 4, "y": 10 }, { "x": 11, "y": 10 }, { "x": 4, "y": 11 }, { "x": 11, "y": 11 }
+    ]
+  },
+  "doors": [
+    { "door_id": "d_xq", "tile": { "x": 2, "y": 4 }, "connects": ["loc_room_xiaoqing", "loc_hall"], "orientation": "north_south", "style": "wood" },
+    { "door_id": "d_az", "tile": { "x": 7, "y": 4 }, "connects": ["loc_room_azhe", "loc_hall"], "orientation": "north_south", "style": "wood" },
+    { "door_id": "d_ww", "tile": { "x": 12, "y": 4 }, "connects": ["loc_room_wenwen", "loc_hall"], "orientation": "north_south", "style": "wood" },
+    { "door_id": "d_bath", "tile": { "x": 17, "y": 4 }, "connects": ["loc_bathroom", "loc_hall"], "orientation": "north_south", "style": "frosted" },
+    { "door_id": "d_genkan", "tile": { "x": 2, "y": 7 }, "connects": ["loc_hall", "loc_genkan"], "orientation": "north_south", "style": "wood" },
+    { "door_id": "d_kitchen", "tile": { "x": 7, "y": 7 }, "connects": ["loc_hall", "loc_kitchen"], "orientation": "north_south", "style": "open_frame" },
+    { "door_id": "d_living", "tile": { "x": 15, "y": 7 }, "connects": ["loc_hall", "loc_living"], "orientation": "north_south", "style": "open_frame" },
+    { "door_id": "d_gk", "tile": { "x": 4, "y": 9 }, "connects": ["loc_genkan", "loc_kitchen"], "orientation": "east_west", "style": "open_frame" },
+    { "door_id": "d_kl", "tile": { "x": 11, "y": 9 }, "connects": ["loc_kitchen", "loc_living"], "orientation": "east_west", "style": "open_frame" },
+    { "door_id": "d_front", "tile": { "x": 1, "y": 11 }, "connects": ["loc_genkan", "outside"], "orientation": "north_south", "style": "front_door" }
+  ],
+  "door_render": {
+    "tile_fill": "darker_adjoining_floor",
+    "threshold_strip_ratio": 0.1111,
+    "door_leaf": "thin_line",
+    "swing_arc": "quarter_circle",
+    "maximum_lightness": "darker_adjoining_floor"
+  },
+  "floors": [
+    { "location_id": "loc_room_xiaoqing", "material": "paint_speckled_cork", "base_color": "#725D62", "line_color": "#596168", "pattern_scale_px": 18 },
+    { "location_id": "loc_room_azhe", "material": "dark_grid_rug", "base_color": "#46535A", "line_color": "#596168", "pattern_scale_px": 18 },
+    { "location_id": "loc_room_wenwen", "material": "light_wood", "base_color": "#8F7558", "line_color": "#B8B2A8", "pattern_scale_px": 24 },
+    { "location_id": "loc_bathroom", "material": "cool_tile", "base_color": "#7B8583", "line_color": "#596168", "pattern_scale_px": 18 },
+    { "location_id": "loc_hall", "material": "long_woven_runner", "base_color": "#56636E", "line_color": "#8CAFE0", "pattern_scale_px": 36 },
+    { "location_id": "loc_genkan", "material": "dark_stone", "base_color": "#4C5659", "line_color": "#596168", "pattern_scale_px": 18 },
+    { "location_id": "loc_kitchen", "material": "small_checker_tile", "base_color": "#7B8583", "line_color": "#596168", "pattern_scale_px": 18 },
+    { "location_id": "loc_living", "material": "warm_wood", "base_color": "#8F7558", "line_color": "#725F48", "pattern_scale_px": 24 }
+  ],
+  "object_art": [
+    { "object_id": "obj_bed_xiaoqing", "visual_key": "bed_rose_unmade", "facing": "west", "footprint_tiles": [{ "x": 1, "y": 0 }, { "x": 1, "y": 1 }], "stand_tiles": [{ "x": 0, "y": 1 }] },
+    { "object_id": "obj_desk_xiaoqing", "visual_key": "desk_drawing", "facing": "east", "footprint_tiles": [{ "x": 2, "y": 2 }], "stand_tiles": [{ "x": 3, "y": 2 }] },
+    { "object_id": "obj_bed_azhe", "visual_key": "bed_blue_made", "facing": "west", "footprint_tiles": [{ "x": 6, "y": 0 }, { "x": 6, "y": 1 }], "stand_tiles": [{ "x": 5, "y": 1 }] },
+    { "object_id": "obj_desk_azhe", "visual_key": "desk_monitor", "facing": "east", "footprint_tiles": [{ "x": 7, "y": 2 }], "stand_tiles": [{ "x": 8, "y": 2 }] },
+    { "object_id": "obj_bed_wenwen", "visual_key": "bed_green_half_made", "facing": "west", "footprint_tiles": [{ "x": 11, "y": 0 }, { "x": 11, "y": 1 }], "stand_tiles": [{ "x": 10, "y": 1 }] },
+    { "object_id": "obj_desk_wenwen", "visual_key": "desk_papers", "facing": "east", "footprint_tiles": [{ "x": 13, "y": 2 }], "stand_tiles": [{ "x": 14, "y": 2 }] },
+    { "object_id": "obj_bath_sink", "visual_key": "bath_sink_round", "facing": "east", "footprint_tiles": [{ "x": 17, "y": 1 }], "stand_tiles": [{ "x": 18, "y": 1 }] },
+    { "object_id": "obj_entry_bench", "visual_key": "entry_bench", "facing": "south", "footprint_tiles": [{ "x": 2, "y": 9 }], "stand_tiles": [{ "x": 1, "y": 9 }, { "x": 3, "y": 9 }] },
+    { "object_id": "obj_fridge", "visual_key": "fridge_note", "facing": "east", "footprint_tiles": [{ "x": 5, "y": 9 }], "stand_tiles": [{ "x": 6, "y": 9 }] },
+    { "object_id": "obj_stove", "visual_key": "gas_stove_two_burner", "facing": "south", "footprint_tiles": [{ "x": 6, "y": 10 }], "stand_tiles": [{ "x": 6, "y": 11 }] },
+    { "object_id": "obj_dining_table", "visual_key": "dining_table_square", "facing": "north", "footprint_tiles": [{ "x": 8, "y": 10 }], "stand_tiles": [{ "x": 7, "y": 10 }, { "x": 9, "y": 10 }, { "x": 8, "y": 9 }, { "x": 8, "y": 11 }] },
+    { "object_id": "obj_sofa", "visual_key": "sofa_three_seat_axis_aligned", "facing": "south", "footprint_tiles": [{ "x": 15, "y": 10 }], "stand_tiles": [{ "x": 14, "y": 10 }, { "x": 16, "y": 10 }, { "x": 15, "y": 9 }] },
+    { "object_id": "obj_tv", "visual_key": "tv_low_console_axis_aligned", "facing": "north", "footprint_tiles": [{ "x": 16, "y": 11 }], "stand_tiles": [{ "x": 15, "y": 11 }, { "x": 16, "y": 10 }, { "x": 17, "y": 11 }] },
+    { "object_id": "obj_rain_window", "visual_key": "rain_window_south", "facing": "south", "footprint_tiles": [{ "x": 18, "y": 9 }], "stand_tiles": [{ "x": 17, "y": 9 }, { "x": 19, "y": 9 }] }
+  ],
+  "decor": [
+    { "decor_id": "dec_xq_pinned_drawing", "location_id": "loc_room_xiaoqing", "kind": "drawing", "tile": { "x": 0, "y": 0 }, "offset_px": { "x": 8, "y": 6 }, "size_px": { "w": 20, "h": 14 }, "layer": "decor" },
+    { "decor_id": "dec_xq_color_swatches", "location_id": "loc_room_xiaoqing", "kind": "paper_swatches", "tile": { "x": 3, "y": 1 }, "offset_px": { "x": 3, "y": 9 }, "size_px": { "w": 24, "h": 18 }, "layer": "life_traces" },
+    { "decor_id": "dec_xq_cable", "location_id": "loc_room_xiaoqing", "kind": "charging_cable", "tile": { "x": 3, "y": 3 }, "offset_px": { "x": 4, "y": 2 }, "size_px": { "w": 25, "h": 16 }, "layer": "life_traces" },
+    { "decor_id": "dec_az_books", "location_id": "loc_room_azhe", "kind": "aligned_books", "tile": { "x": 5, "y": 3 }, "offset_px": { "x": 5, "y": 6 }, "size_px": { "w": 25, "h": 16 }, "layer": "decor" },
+    { "decor_id": "dec_az_controller", "location_id": "loc_room_azhe", "kind": "controller", "tile": { "x": 8, "y": 1 }, "offset_px": { "x": 7, "y": 9 }, "size_px": { "w": 18, "h": 10 }, "layer": "life_traces" },
+    { "decor_id": "dec_az_cables", "location_id": "loc_room_azhe", "kind": "cable_bundle", "tile": { "x": 8, "y": 3 }, "offset_px": { "x": 5, "y": 4 }, "size_px": { "w": 22, "h": 17 }, "layer": "life_traces" },
+    { "decor_id": "dec_ww_plant_tall", "location_id": "loc_room_wenwen", "kind": "plant", "tile": { "x": 14, "y": 0 }, "offset_px": { "x": 9, "y": 4 }, "size_px": { "w": 18, "h": 27 }, "layer": "decor" },
+    { "decor_id": "dec_ww_plant_small", "location_id": "loc_room_wenwen", "kind": "plant", "tile": { "x": 10, "y": 3 }, "offset_px": { "x": 8, "y": 8 }, "size_px": { "w": 16, "h": 18 }, "layer": "decor" },
+    { "decor_id": "dec_ww_papers", "location_id": "loc_room_wenwen", "kind": "paper_stack", "tile": { "x": 12, "y": 3 }, "offset_px": { "x": 3, "y": 7 }, "size_px": { "w": 26, "h": 15 }, "layer": "life_traces" },
+    { "decor_id": "dec_bath_mat", "location_id": "loc_bathroom", "kind": "bath_mat", "tile": { "x": 18, "y": 3 }, "offset_px": { "x": 2, "y": 9 }, "size_px": { "w": 30, "h": 18 }, "layer": "decor" },
+    { "decor_id": "dec_bath_towel", "location_id": "loc_bathroom", "kind": "towel", "tile": { "x": 19, "y": 0 }, "offset_px": { "x": 6, "y": 5 }, "size_px": { "w": 20, "h": 16 }, "layer": "decor" },
+    { "decor_id": "dec_hall_runner", "location_id": "loc_hall", "kind": "long_runner_rug", "tile": { "x": 0, "y": 5 }, "offset_px": { "x": 16, "y": 13 }, "size_px": { "w": 688, "h": 46 }, "layer": "decor" },
+    { "decor_id": "dec_hall_shoe_console", "location_id": "loc_hall", "kind": "shoe_console", "tile": { "x": 0, "y": 5 }, "offset_px": { "x": 29, "y": 27 }, "size_px": { "w": 43, "h": 22 }, "layer": "furniture" },
+    { "decor_id": "dec_hall_laundry_basket", "location_id": "loc_hall", "kind": "laundry_basket", "tile": { "x": 18, "y": 5 }, "offset_px": { "x": 2, "y": 25 }, "size_px": { "w": 40, "h": 27 }, "layer": "furniture" },
+    { "decor_id": "dec_hall_photo_left", "location_id": "loc_hall", "kind": "framed_photo", "tile": { "x": 9, "y": 4 }, "offset_px": { "x": 10, "y": 8 }, "size_px": { "w": 19, "h": 15 }, "layer": "decor" },
+    { "decor_id": "dec_hall_photo_right", "location_id": "loc_hall", "kind": "framed_photo", "tile": { "x": 10, "y": 4 }, "offset_px": { "x": 3, "y": 8 }, "size_px": { "w": 19, "h": 15 }, "layer": "decor" },
+    { "decor_id": "dec_genkan_shoes", "location_id": "loc_genkan", "kind": "shoes", "tile": { "x": 0, "y": 10 }, "offset_px": { "x": 5, "y": 8 }, "size_px": { "w": 26, "h": 18 }, "layer": "life_traces" },
+    { "decor_id": "dec_genkan_rack", "location_id": "loc_genkan", "kind": "umbrella_rack", "tile": { "x": 3, "y": 11 }, "offset_px": { "x": 7, "y": 4 }, "size_px": { "w": 18, "h": 28 }, "layer": "furniture" },
+    { "decor_id": "dec_kitchen_spices", "location_id": "loc_kitchen", "kind": "spice_jars", "tile": { "x": 10, "y": 8 }, "offset_px": { "x": 4, "y": 8 }, "size_px": { "w": 26, "h": 14 }, "layer": "decor" },
+    { "decor_id": "dec_kitchen_towel", "location_id": "loc_kitchen", "kind": "dish_towel", "tile": { "x": 10, "y": 11 }, "offset_px": { "x": 6, "y": 8 }, "size_px": { "w": 20, "h": 18 }, "layer": "life_traces" },
+    { "decor_id": "dec_living_rug", "location_id": "loc_living", "kind": "axis_aligned_rug", "tile": { "x": 13, "y": 9 }, "offset_px": { "x": 12, "y": 5 }, "size_px": { "w": 152, "h": 86 }, "layer": "decor" },
+    { "decor_id": "dec_living_coffee_table", "location_id": "loc_living", "kind": "axis_aligned_coffee_table", "tile": { "x": 14, "y": 10 }, "offset_px": { "x": 20, "y": 26 }, "size_px": { "w": 56, "h": 19 }, "layer": "furniture" },
+    { "decor_id": "dec_living_blanket", "location_id": "loc_living", "kind": "blanket", "tile": { "x": 15, "y": 9 }, "offset_px": { "x": 18, "y": 32 }, "size_px": { "w": 24, "h": 14 }, "layer": "life_traces" },
+    { "decor_id": "dec_living_remote", "location_id": "loc_living", "kind": "remote", "tile": { "x": 15, "y": 10 }, "offset_px": { "x": 21, "y": 31 }, "size_px": { "w": 13, "h": 5 }, "layer": "life_traces" },
+    { "decor_id": "dec_living_cup", "location_id": "loc_living", "kind": "cup", "tile": { "x": 14, "y": 10 }, "offset_px": { "x": 30, "y": 35 }, "size_px": { "w": 11, "h": 11 }, "layer": "life_traces" }
+  ],
+  "lamps": [
+    { "lamp_id": "lamp_xq", "location_id": "loc_room_xiaoqing", "center_tile": { "x": 2, "y": 2 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 58, "y": 48 }, "color": "#E4B761", "max_opacity": 0.28, "occupied_by_object_id": "obj_desk_xiaoqing" },
+    { "lamp_id": "lamp_az", "location_id": "loc_room_azhe", "center_tile": { "x": 7, "y": 2 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 58, "y": 48 }, "color": "#E4B761", "max_opacity": 0.28, "occupied_by_object_id": "obj_desk_azhe" },
+    { "lamp_id": "lamp_ww", "location_id": "loc_room_wenwen", "center_tile": { "x": 13, "y": 2 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 62, "y": 48 }, "color": "#E4B761", "max_opacity": 0.28, "occupied_by_object_id": "obj_desk_wenwen" },
+    { "lamp_id": "lamp_bath", "location_id": "loc_bathroom", "center_tile": { "x": 18, "y": 1 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 56, "y": 50 }, "color": "#F1EEE8", "max_opacity": 0.2 },
+    { "lamp_id": "lamp_hall", "location_id": "loc_hall", "center_tile": { "x": 10, "y": 5 }, "offset_px": { "x": 0, "y": 18 }, "radius_px": { "x": 210, "y": 38 }, "color": "#E4B761", "max_opacity": 0.16 },
+    { "lamp_id": "lamp_genkan", "location_id": "loc_genkan", "center_tile": { "x": 2, "y": 9 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 58, "y": 52 }, "color": "#E4B761", "max_opacity": 0.2 },
+    { "lamp_id": "lamp_kitchen", "location_id": "loc_kitchen", "center_tile": { "x": 7, "y": 9 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 86, "y": 62 }, "color": "#E4B761", "max_opacity": 0.32 },
+    { "lamp_id": "lamp_living", "location_id": "loc_living", "center_tile": { "x": 15, "y": 10 }, "offset_px": { "x": 18, "y": 18 }, "radius_px": { "x": 112, "y": 66 }, "color": "#E4B761", "max_opacity": 0.26 }
+  ],
+  "window": {
+    "object_id": "obj_rain_window",
+    "edge": "south",
+    "tile_span": { "from": { "x": 12, "y": 12 }, "to": { "x": 19, "y": 12 } },
+    "frame_color": "#596168",
+    "rain_color": "#8CAFE0",
+    "rain_streaks_static": true,
+    "rain_streaks_default_animated": false,
+    "daylight_wash": { "edge": "south", "opacity": 0.13, "states": ["day"] }
+  },
+  "lighting": {
+    "time_bands": [
+      { "band": "day", "start_minute": 360, "end_minute": 1020 },
+      { "band": "dusk", "start_minute": 1020, "end_minute": 1140 },
+      { "band": "night", "start_minute": 1140, "end_minute": 1380 },
+      { "band": "late_night", "start_minute": 1380, "end_minute": 360 }
+    ],
+    "states": [
+      { "band": "day", "weather": "clear", "window_color": "#8CAFE0", "window_opacity": 0.88, "ambient_tint": "#8CAFE0", "ambient_opacity": 0.04, "lamp_multiplier": 0, "rain_streaks": false, "non_focus_floor_lstar_target": [55, 65] },
+      { "band": "day", "weather": "rain", "window_color": "#8CAFE0", "window_opacity": 0.82, "ambient_tint": "#8CAFE0", "ambient_opacity": 0.06, "lamp_multiplier": 0, "rain_streaks": true, "non_focus_floor_lstar_target": [55, 65] },
+      { "band": "dusk", "weather": "clear", "window_color": "#8CAFE0", "window_opacity": 0.58, "ambient_tint": "#596D80", "ambient_opacity": 0.08, "lamp_multiplier": 0.7, "rain_streaks": false, "non_focus_floor_lstar_target": [40, 48] },
+      { "band": "dusk", "weather": "rain", "window_color": "#8CAFE0", "window_opacity": 0.68, "ambient_tint": "#596D80", "ambient_opacity": 0.1, "lamp_multiplier": 0.85, "rain_streaks": true, "non_focus_floor_lstar_target": [40, 48] },
+      { "band": "night", "weather": "clear", "window_color": "#1B1F22", "window_opacity": 0.72, "ambient_tint": "#171A1D", "ambient_opacity": 0.12, "lamp_multiplier": 1, "rain_streaks": false, "non_focus_floor_lstar_target": [25, 32] },
+      { "band": "night", "weather": "rain", "window_color": "#8CAFE0", "window_opacity": 0.82, "ambient_tint": "#171A1D", "ambient_opacity": 0.12, "lamp_multiplier": 1, "rain_streaks": true, "non_focus_floor_lstar_target": [25, 32] },
+      { "band": "late_night", "weather": "clear", "window_color": "#1B1F22", "window_opacity": 0.9, "ambient_tint": "#171A1D", "ambient_opacity": 0.36, "lamp_multiplier": 0.65, "rain_streaks": false },
+      { "band": "late_night", "weather": "rain", "window_color": "#8CAFE0", "window_opacity": 0.34, "ambient_tint": "#171A1D", "ambient_opacity": 0.4, "lamp_multiplier": 0.7, "rain_streaks": true }
+    ],
+    "focus": {
+      "max_focuses": 1,
+      "non_focus_luminance": 0.625,
+      "fade_ms": 180,
+      "reduced_motion_fade_ms": 0,
+      "minimum_change_interval_ms": 1000,
+      "short_event_policy": "retain_previous_focus",
+      "character_floor_contrast_min": 3
+    }
+  },
+  "traces": [
+    { "trace_id": "trace_xq_desk_light", "location_id": "loc_room_xiaoqing", "kind": "desk_light", "tile": { "x": 2, "y": 2 }, "offset_px": { "x": 18, "y": 10 }, "source": { "kind": "object_occupied_by", "object_id": "obj_desk_xiaoqing" }, "states": [{ "when": "empty", "visual": "off" }, { "when": "nonempty", "visual": "warm_on" }] },
+    { "trace_id": "trace_az_monitor", "location_id": "loc_room_azhe", "kind": "monitor", "tile": { "x": 7, "y": 2 }, "offset_px": { "x": 18, "y": 9 }, "source": { "kind": "object_occupied_by", "object_id": "obj_desk_azhe" }, "states": [{ "when": "empty", "visual": "dark" }, { "when": "nonempty", "visual": "info_blue_on" }] },
+    { "trace_id": "trace_ww_pages", "location_id": "loc_room_wenwen", "kind": "open_pages", "tile": { "x": 13, "y": 2 }, "offset_px": { "x": 18, "y": 9 }, "source": { "kind": "object_occupied_by", "object_id": "obj_desk_wenwen" }, "states": [{ "when": "empty", "visual": "stacked" }, { "when": "nonempty", "visual": "open_with_page_motion" }] },
+    { "trace_id": "trace_tv_screen", "location_id": "loc_living", "kind": "tv_screen", "tile": { "x": 16, "y": 11 }, "offset_px": { "x": 18, "y": 10 }, "source": { "kind": "object_occupied_by", "object_id": "obj_tv" }, "states": [{ "when": "empty", "visual": "dark" }, { "when": "nonempty", "visual": "info_blue_on" }] },
+    { "trace_id": "trace_umbrella", "location_id": "loc_genkan", "kind": "umbrella", "tile": { "x": 3, "y": 10 }, "offset_px": { "x": 12, "y": 7 }, "source": { "kind": "item_holder", "item_id": "itm_umbrella" }, "states": [{ "when": "location:loc_genkan", "visual": "wet_in_rack" }, { "when": "location:*", "visual": "hidden" }, { "when": "character:*", "visual": "on_character" }, { "when": "object:*", "visual": "on_object" }, { "when": "consumed:*", "visual": "hidden" }] },
+    { "trace_id": "trace_pudding", "location_id": "loc_kitchen", "kind": "pudding", "tile": { "x": 5, "y": 9 }, "offset_px": { "x": 24, "y": 20 }, "source": { "kind": "item_holder", "item_id": "itm_pudding" }, "states": [{ "when": "object:obj_fridge", "visual": "inside_fridge_glimpse" }, { "when": "character:*", "visual": "on_character" }, { "when": "object:obj_dining_table", "visual": "on_table" }, { "when": "location:*", "visual": "on_location" }, { "when": "consumed:*", "visual": "hidden" }] },
+    { "trace_id": "trace_genkan_water", "location_id": "loc_genkan", "kind": "water_mark", "tile": { "x": 1, "y": 10 }, "offset_px": { "x": 12, "y": 18 }, "source": { "kind": "environment_weather" }, "states": [{ "when": "rain|storm", "visual": "three_cold_puddles" }, { "when": "other", "visual": "hidden" }] },
+    { "trace_id": "trace_hall_wet_footprints", "location_id": "loc_hall", "kind": "wet_footprints", "tile": { "x": 2, "y": 7 }, "offset_px": { "x": 18, "y": 18 }, "source": { "kind": "environment_weather" }, "states": [{ "when": "rain|storm", "visual": "genkan_to_kitchen" }, { "when": "other", "visual": "hidden" }] },
+    { "trace_id": "trace_window_weather", "location_id": "loc_living", "kind": "rain_streaks", "tile": { "x": 18, "y": 11 }, "offset_px": { "x": 0, "y": 18 }, "source": { "kind": "environment_weather" }, "states": [{ "when": "rain|storm", "visual": "static_info_blue_streaks" }, { "when": "other", "visual": "clear_glass" }] },
+    { "trace_id": "trace_window_time", "location_id": "loc_living", "kind": "window_tone", "tile": { "x": 16, "y": 11 }, "offset_px": { "x": 0, "y": 18 }, "source": { "kind": "sim_tick_band" }, "states": [{ "when": "day", "visual": "info_blue_72" }, { "when": "dusk", "visual": "warning_42" }, { "when": "night", "visual": "surface_deep_82" }, { "when": "late_night", "visual": "surface_deep_90" }] },
+    { "trace_id": "trace_cooked_dishes", "location_id": "loc_kitchen", "kind": "dish_stack", "tile": { "x": 9, "y": 11 }, "offset_px": { "x": 6, "y": 13 }, "source": { "kind": "completed_affordance_count", "affordance_id": "aff_cook", "join": "action_completed.cause_event_ids_to_action_started.affordance_id", "exclude_interrupted": true, "clamp_max": 3 }, "states": [{ "when": "0", "visual": "none" }, { "when": "1", "visual": "one_bowl" }, { "when": "2", "visual": "bowl_and_plate" }, { "when": "3", "visual": "three_piece_stack" }] }
+  ]
+}

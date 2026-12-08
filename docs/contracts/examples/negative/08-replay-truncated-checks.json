@@ -1,0 +1,281 @@
+{
+  "schema_version": "cog.v1",
+  "save_id": "sav_01jf3m2x8y9z0a",
+  "run_id": "run_01jf3m0a1b2c3d",
+  "created_at": "2026-12-06T10:00:00Z",
+  "label": "反例：缺少末版 replay check",
+  "versions": {
+    "engine_version": "0.2.0",
+    "ruleset_version": "rs_m6.1",
+    "content_version": "story.2",
+    "prompt_template_version": "pt_char_action.1",
+    "log_template_version": "lt_zh_tw.1",
+    "contract_revision": "1.1",
+    "scene_template_version": "apt4.0",
+    "profile_versions": {
+      "chr_alice": 1,
+      "chr_bob": 2
+    }
+  },
+  "seed": "5f2c9a7e13b40d68",
+  "world_config": {
+    "schema_version": "cog.v1",
+    "world_id": "wld_contract_lab",
+    "content_version": "story.2",
+    "scene_template_version": "apt4.0",
+    "title": "契約測試屋",
+    "setting_summary": "供 cog.v1 1.1 契約測試使用。",
+    "world_rules": [],
+    "scene": {
+      "scene_id": "scn_contract_lab",
+      "grid": {
+        "width": 8,
+        "height": 6,
+        "blocked_tiles": []
+      },
+      "locations": [
+        {
+          "location_id": "loc_bed_a",
+          "name": "甲的房間",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_shared"
+          ],
+          "room_kind": "bedroom"
+        },
+        {
+          "location_id": "loc_shared",
+          "name": "客廳",
+          "bounds": {
+            "x": 3,
+            "y": 0,
+            "w": 3,
+            "h": 3
+          },
+          "connects_to": [
+            "loc_bed_a"
+          ],
+          "room_kind": "shared"
+        }
+      ],
+      "objects": [
+        {
+          "object_id": "obj_table",
+          "name": "桌子",
+          "location_id": "loc_shared",
+          "tile": {
+            "x": 5,
+            "y": 1
+          },
+          "affordances": []
+        }
+      ]
+    },
+    "items": [
+      {
+        "item_id": "itm_pudding",
+        "name": "布丁",
+        "tags": [
+          "food"
+        ],
+        "consumable": true,
+        "consume_effects": {
+          "hunger": -10,
+          "fun": -5
+        }
+      }
+    ],
+    "time": {
+      "start_tick": 10,
+      "ticks_per_tile": 1
+    },
+    "opening_situation": "兩人在屋裡。",
+    "initial_relationships": [],
+    "event_deck": []
+  },
+  "profiles": [
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_alice",
+      "profile_version": 1,
+      "name": "愛麗絲",
+      "summary": "愛麗絲的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "alice",
+      "locked": true
+    },
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_bob",
+      "profile_version": 2,
+      "name": "柏勃",
+      "summary": "柏勃的角色卡",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "bob",
+      "locked": true
+    }
+  ],
+  "state": {
+    "schema_version": "cog.v1",
+    "run_id": "run_01jf3m0a1b2c3d",
+    "state_version": 1,
+    "sim_tick": 11,
+    "last_event_seq": 0,
+    "rng_state": "0123456789abcdef0123456789abcdef",
+    "characters": [
+      {
+        "character_id": "chr_alice",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_bed_a",
+        "position": {
+          "x": 1,
+          "y": 1
+        },
+        "current_action": null,
+        "needs": {
+          "hunger": 20,
+          "energy": 20,
+          "social": 20,
+          "fun": 20
+        },
+        "mood": {
+          "valence": 0,
+          "arousal": 20,
+          "label": "calm"
+        },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      },
+      {
+        "character_id": "chr_bob",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_shared",
+        "position": {
+          "x": 3,
+          "y": 1
+        },
+        "current_action": null,
+        "needs": {
+          "hunger": 20,
+          "energy": 20,
+          "social": 20,
+          "fun": 20
+        },
+        "mood": {
+          "valence": 0,
+          "arousal": 20,
+          "label": "calm"
+        },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      }
+    ],
+    "relationships": [],
+    "objects": [
+      {
+        "object_id": "obj_table",
+        "entity_version": 1,
+        "occupied_by": [],
+        "flags": {}
+      }
+    ],
+    "items": [
+      {
+        "item_id": "itm_pudding",
+        "entity_version": 1,
+        "holder": {
+          "kind": "object",
+          "id": "obj_table"
+        }
+      }
+    ],
+    "conversations": [],
+    "threads": [],
+    "knowledge": [],
+    "environment": {
+      "weather": "clear",
+      "flags": {},
+      "next_director_tick": 100
+    },
+    "state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "memories": [],
+  "events": [],
+  "event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "initial_starts": [
+    {
+      "character_id": "chr_alice",
+      "location_id": "loc_bed_a",
+      "position": {
+        "x": 1,
+        "y": 1
+      }
+    },
+    {
+      "character_id": "chr_bob",
+      "location_id": "loc_shared",
+      "position": {
+        "x": 3,
+        "y": 1
+      }
+    }
+  ],
+  "resume_evidence": {
+    "state_version": 1,
+    "state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "pending_decisions": [],
+    "awaiting_reply": [],
+    "in_flight": [],
+    "item_owners": [
+      {
+        "item_id": "itm_pudding",
+        "owner_id": "chr_alice"
+      }
+    ],
+    "fact_texts": {}
+  },
+  "decision_records": [],
+  "replay_trace": {
+    "origin_run_id": "run_01jf3m0a1b2c3d",
+    "initial_state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "origin_event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "order_high_water": 0,
+    "steps": [
+      {
+        "op": "advance",
+        "ticks": 1
+      }
+    ],
+    "checks": [
+      {
+        "state_version": 0,
+        "state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  }
+}
+

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; connect-src 'self' https://api.anthropic.com http://127.0.0.1:* http://localhost:* ws://localhost:* ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    />
+    <title>P0 實測：瀏覽器直連 Claude</title>
+    <style>
+      :root { --bg: #fbfaf7; --fg: #23211d; --muted: #6b665c; --line: #ddd8cc; --accent: #2f6f62; --warn: #a8562a; }
+      @media (prefers-color-scheme: dark) { :root { --bg: #1b1a18; --fg: #ece8df; --muted: #a39d90; --line: #3a372f; --accent: #7cc2b1; --warn: #e39a6d; } }
+      body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.6 system-ui, "Noto Sans TC", sans-serif; }
+      main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+      h1 { font-size: 22px; margin: 0 0 4px; }
+      h2 { font-size: 17px; margin: 28px 0 8px; }
+      p.note { color: var(--muted); margin: 4px 0; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 12px; }
+      label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); }
+      input, select, button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); }
+      button { cursor: pointer; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+      button:disabled { opacity: 0.5; cursor: default; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+      #mock-banner { background: var(--warn); color: var(--bg); padding: 6px 10px; border-radius: 6px; margin-bottom: 12px; }
+      .table-wrap { overflow-x: auto; }
+      table { border-collapse: collapse; width: 100%; font-size: 13px; }
+      th, td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+      th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+      pre { white-space: pre-wrap; word-break: break-all; font-size: 13px; background: color-mix(in srgb, var(--line) 30%, transparent); padding: 10px; border-radius: 6px; }
+      #status { color: var(--accent); min-height: 1.6em; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="mock-banner" hidden></div>
+      <h1>P0 實測：瀏覽器直連 Claude</h1>
+      <p class="note">用規格範例 01 的情境（小晴被阿哲問布丁的事）呼叫模型，量延遲、用量與錯誤標頭。頁面來源：<span id="origin"></span></p>
+      <p class="note">金鑰只放在這個分頁的記憶體裡，不存檔、不送往任何遊戲伺服器，只送到 api.anthropic.com。建議建立一把設有花費上限的專用金鑰，測完可以停用。</p>
+
+      <div class="grid">
+        <label>Anthropic 金鑰<input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" /></label>
+        <label>模型
+          <select id="model">
+            <option value="claude-haiku-5-5" selected>Claude Haiku 5.5（規格預設）</option>
+            <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+            <option value="claude-opus-5-5">Claude Opus 5.5</option>
+          </select>
+        </label>
+        <label>思考深度（effort）
+          <select id="effort">
+            <option value="low">低</option>
+            <option value="medium" selected>中</option>
+            <option value="high">高</option>
+          </select>
+        </label>
+        <label>思考模式
+          <select id="thinking">
+            <option value="auto" selected>自動（模型自己決定）</option>
+            <option value="off">關閉</option>
+          </select>
+          <span id="thinking-note"></span>
+        </label>
+        <label>連續呼叫次數<input id="count" type="number" min="1" max="20" value="5" /></label>
+        <label>逾時秒數<input id="timeout" type="number" min="5" max="120" value="30" /></label>
+      </div>
+
+      <div class="actions">
+        <button id="run" class="primary">開始正常呼叫</button>
+        <button id="badkey">測試錯誤金鑰（應回 401）</button>
+        <button id="timeout-test">測試逾時處理</button>
+        <button id="export">下載結果 JSON</button>
+        <button id="clear">清除結果</button>
+      </div>
+      <p id="status"></p>
+
+      <h2>摘要</h2>
+      <p id="summary">還沒有成功的呼叫。</p>
+
+      <h2>每次呼叫</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>#</th><th>測試</th><th>狀態碼</th><th>收到標頭</th><th>總時間</th><th>輸入／輸出 token</th><th>停止原因</th><th>格式與規則檢查</th><th>角色的決定或錯誤</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+
+      <h2>最後一次回應的標頭</h2>
+      <pre id="headers"></pre>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

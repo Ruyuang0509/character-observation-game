@@ -1,0 +1,2212 @@
+{
+  "manifest_version": "cog-contract-examples.v1",
+  "rows": [
+    {
+      "path": "01-decision-context.json",
+      "definition": "DecisionContext",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "02-model-output.json",
+      "definition": "ModelOutput",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "03-action-proposal.json",
+      "definition": "ActionProposal",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 3,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "04-commit-result.json",
+      "definition": "CommitResult",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 4,
+      "http_expectation": {
+        "status": 200,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "05-rejected-proposal.json",
+      "definition": "ActionProposal",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 5,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "ILLEGAL_ACTION"
+      }
+    },
+    {
+      "path": "06-error-response.json",
+      "definition": "ErrorResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 6,
+      "http_expectation": {
+        "status": 422,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "07-save-snapshot.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "01-decision-context.json"
+      ],
+      "evidence_paths": [],
+      "run": "baseline-round",
+      "operation_order": 7,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "08-versioned-save.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/checks",
+        "/resume_evidence"
+      ],
+      "run": "versioned-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/08-profile-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "versioned-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "PROFILE_VERSION_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/08-scene-version-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "versioned-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "SCENE_VERSION_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/08-content-version-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "versioned-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "CONTENT_VERSION_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/08-missing-contract-revision.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "versioned-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "REVISION_MARKER_MISSING"
+      }
+    },
+    {
+      "path": "negative/08-legacy-room-kind.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/world_config/scene/locations/0"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "legacy-reader",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "LEGACY_SHAPE_CHANGED"
+      }
+    },
+    {
+      "path": "08-moved-save.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "08-versioned-save.json"
+      ],
+      "evidence_paths": [
+        "/initial_starts",
+        "/state/characters"
+      ],
+      "initial_state_fixture": "08-versioned-save.json",
+      "run": "moved-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "08-two-segment-save.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/checks",
+        "/replay_segments/0/checks"
+      ],
+      "run": "two-segment-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/08-replay-empty.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/replay_trace/checks"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "REPLAY_CHECKS_EMPTY"
+      },
+      "first_semantic_error": "REPLAY_CHECKS_EMPTY"
+    },
+    {
+      "path": "negative/08-replay-truncated-checks.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/steps",
+        "/replay_trace/checks"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_CHECK_COVERAGE_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_CHECK_COVERAGE_MISMATCH"
+    },
+    {
+      "path": "negative/08-replay-initial-hash.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_trace/initial_state_hash",
+        "/replay_trace/checks/0/state_hash"
+      ],
+      "run": "replay-evidence",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_INITIAL_HASH_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_INITIAL_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/08-replay-last-origin.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/replay_segments/0/origin_run_id"
+      ],
+      "run": "two-segment-save",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_ORIGIN_RUN_MISMATCH"
+      },
+      "first_semantic_error": "REPLAY_ORIGIN_RUN_MISMATCH"
+    },
+    {
+      "path": "negative/09-out-of-grid-bounds.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/world_config/scene/grid",
+        "/world_config/scene/locations/0/bounds"
+      ],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "LOCATION_BOUNDS_OUT_OF_GRID"
+      },
+      "first_semantic_error": "LOCATION_BOUNDS_OUT_OF_GRID"
+    },
+    {
+      "path": "09-run-starts.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "CreateRunResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "09-run-starts-omitted.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts-legacy",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "CreateRunResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "09-run-starts-shared.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts-shared",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "CreateRunResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/09-unknown-room.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "UNKNOWN_LOCATION"
+      }
+    },
+    {
+      "path": "negative/09-outsider.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "OUT_OF_RUN_CHARACTER"
+      }
+    },
+    {
+      "path": "negative/09-duplicate-character.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "DUPLICATE_START"
+      }
+    },
+    {
+      "path": "negative/09-bedroom-conflict.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "BEDROOM_CONFLICT"
+      }
+    },
+    {
+      "path": "negative/09-no-space.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "run-starts",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "NO_AVAILABLE_TILE"
+      }
+    },
+    {
+      "path": "10-legacy-plan.json",
+      "definition": "SaveSnapshot",
+      "pending": "legacy-writer-delivery",
+      "schema_expectation": {
+        "result": "pending",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "legacy-writer:rs_core.1"
+      ],
+      "evidence_paths": [
+        "legacy-transaction-tape"
+      ],
+      "run": "legacy-plan",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "pending"
+      },
+      "semantic_expectation": {
+        "result": "pending",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "REPLAY_EVIDENCE_MISSING"
+      }
+    },
+    {
+      "path": "11-mid-path.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/resume_evidence/in_flight",
+        "/replay_trace"
+      ],
+      "run": "mid-path",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "ImportSaveResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/11-path-evidence-out-of-bounds.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "mid-path",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "PATH_TILE_OUT_OF_BOUNDS"
+      }
+    },
+    {
+      "path": "negative/11-path-evidence-wrong-start.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "mid-path",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "PATH_START_EVENT_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/11-path-evidence-reroute-flag.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "mid-path",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "REPLAY_PATH_MISMATCH"
+      }
+    },
+    {
+      "path": "12-pudding-owner.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/resume_evidence/item_owners",
+        "/resume_evidence/in_flight"
+      ],
+      "run": "pudding-owner",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "ImportSaveResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/12-owner-missing.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "pudding-owner",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 422,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "OWNER_EVIDENCE_MISSING"
+      }
+    },
+    {
+      "path": "negative/12-owner-container-id.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/resume_evidence/item_owners/0/owner_id"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "pudding-owner",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "OWNER_NOT_CHARACTER"
+      }
+    },
+    {
+      "path": "negative/12-owner-null-instead-of-known.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "pudding-owner",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "OWNER_EVIDENCE_CONFLICT"
+      }
+    },
+    {
+      "path": "13-decision-http-new.json",
+      "definition": "DecisionHttpCase",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-http",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "DramaticContext"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "13-decision-http-retry.json",
+      "definition": "DecisionHttpCase",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-http",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": 201,
+        "body": "DramaticContext"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "13-decision-http-empty.json",
+      "definition": "DecisionHttpCase",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-http-empty",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 204,
+        "body": "zero-bytes"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "13-events-empty.json",
+      "definition": "EventsPage",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "events-empty",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "EventsPage"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "13-save-label-empty.json",
+      "definition": "CreateSaveRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "save-label",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "CreateSaveResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/13-body-on-204.json",
+      "definition": "DecisionHttpCase",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/body"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-http-empty",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "BODY_ON_204"
+      }
+    },
+    {
+      "path": "negative/13-save-label-missing.json",
+      "definition": "CreateSaveRequest",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/label"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "save-label",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_REQUIRED"
+      }
+    },
+    {
+      "path": "negative/13-save-label-too-long.json",
+      "definition": "CreateSaveRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "save-label",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "LABEL_UTF16_TOO_LONG"
+      }
+    },
+    {
+      "path": "14-decisions.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/decision_records",
+        "/events"
+      ],
+      "run": "decision-records",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/14-wrong-cause.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-records",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "DECISION_CAUSE_MISSING"
+      }
+    },
+    {
+      "path": "negative/14-nested-legacy-note.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/decision_records/1/result/events/0/payload/legacy_note"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-records",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "WRITER_EVENT_UNKNOWN_FIELD"
+      }
+    },
+    {
+      "path": "negative/14-embedded-event-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "decision-records",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "EMBEDDED_EVENT_MISMATCH"
+      }
+    },
+    {
+      "path": "15-joy-completed.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "manifest:/semantic/initial_tolerance"
+      ],
+      "evidence_paths": [
+        "/events"
+      ],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "SaveSnapshot"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/15-missing-drop-kind.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/events/0/payload/entertainment_kind"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_PAIRED_FIELD"
+      }
+    },
+    {
+      "path": "negative/15-missing-drop-value.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/events/0/payload/actual_fun_reduction"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_PAIRED_FIELD"
+      }
+    },
+    {
+      "path": "negative/15-negative-drop.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/events/0/payload/actual_fun_reduction"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "NEGATIVE_REDUCTION"
+      }
+    },
+    {
+      "path": "negative/15-wrong-kind.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/events/0/payload/action_type"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "ENTERTAINMENT_ACTION_KIND"
+      }
+    },
+    {
+      "path": "negative/15-false-zero.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "ENTERTAINMENT_EVIDENCE_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/15-missing-payload-version.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/events/0/payload/payload_version"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "joy-completed",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_REQUIRED"
+      }
+    },
+    {
+      "path": "16-budget-report.json",
+      "definition": "BudgetReport",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "budget-report",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetReport"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "16-budget-report-exhausted.json",
+      "definition": "BudgetReport",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "budget-report-exhausted",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetReport"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/16-false-stop.json",
+      "definition": "BudgetReport",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "budget-report",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "FALSE_HARD_STOP"
+      }
+    },
+    {
+      "path": "17-permit-request.json",
+      "definition": "BudgetPermitRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "manifest:/request_id=req_permit_0001"
+      ],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetPermitResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "17-permit-response.json",
+      "definition": "BudgetPermitResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/authorization",
+        "/budget"
+      ],
+      "run": "permit",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetPermitResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "17-permit-replay-response.json",
+      "definition": "BudgetPermitResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 3,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetPermitResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "17-permit-truncation-request.json",
+      "definition": "BudgetPermitRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "17-permit-response.json"
+      ],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 4,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetPermitResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/17-permit-missing-parent.json",
+      "definition": "BudgetPermitRequest",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/retry_of_request_id"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_RETRY_PARENT"
+      }
+    },
+    {
+      "path": "negative/17-permit-wrong-reservation.json",
+      "definition": "BudgetPermitResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "RESERVATION_MISMATCH"
+      }
+    },
+    {
+      "path": "negative/17-permit-replay-authorized.json",
+      "definition": "BudgetPermitResponse",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/dispatch_authorized"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "permit",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "REPLAY_REAUTHORIZED"
+      }
+    },
+    {
+      "path": "18-settlement-unknown-request.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-unknown-response.json",
+      "definition": "BudgetSettlementResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-request.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 3,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-response.json",
+      "definition": "BudgetSettlementResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 4,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-replay-response.json",
+      "definition": "BudgetSettlementResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 5,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-overrun-request.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement-overrun",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "18-settlement-overrun-response.json",
+      "definition": "BudgetSettlementResponse",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement-overrun",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": 200,
+        "body": "BudgetSettlementResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/18-settlement-unknown-with-zero.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/input_tokens"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "UNKNOWN_USAGE_WITH_TOKENS"
+      }
+    },
+    {
+      "path": "negative/18-settlement-changed-value.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 6,
+      "http_expectation": {
+        "status": 409,
+        "body": "ErrorResponse"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "needs-run-data-to-reject",
+        "code": "IDEMPOTENCY_CONFLICT"
+      }
+    },
+    {
+      "path": "negative/18-settlement-missing-cache.json",
+      "definition": "BudgetSettlementRequest",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "settlement",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "MISSING_REQUIRED"
+      }
+    },
+    {
+      "path": "19-usage-high.json",
+      "definition": "LegacyUsageCase",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "legacy-usage",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 204,
+        "body": "zero-bytes"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "19-usage-low.json",
+      "definition": "LegacyUsageCase",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "legacy-usage",
+      "operation_order": 2,
+      "http_expectation": {
+        "status": 204,
+        "body": "zero-bytes"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      }
+    },
+    {
+      "path": "negative/19-usage-negative.json",
+      "definition": "LegacyUsageCase",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/request/calls"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "legacy-usage",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "NEGATIVE_USAGE"
+      }
+    },
+    {
+      "path": "negative/19-usage-request-id.json",
+      "definition": "LegacyUsageCase",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/request/request_id"
+      },
+      "precondition_paths": [],
+      "evidence_paths": [],
+      "run": "legacy-usage",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "UNKNOWN_FIELD"
+      }
+    },
+    {
+      "path": "20-resumed-legacy.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [],
+      "evidence_paths": [
+        "/prefix_snapshot",
+        "/resume_start",
+        "/replay_segments/0"
+      ],
+      "run": "resumed-legacy",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": 201,
+        "body": "LoadSaveResponse"
+      },
+      "semantic_expectation": {
+        "result": "pass",
+        "category": "accepted",
+        "code": null
+      },
+      "engine_only_rules": [
+        {
+          "rule": "restore_without_restore_issues",
+          "semantic": "engine"
+        },
+        {
+          "rule": "rehash_after_restore",
+          "semantic": "engine"
+        }
+      ]
+    },
+    {
+      "path": "negative/20-marked-snapshot.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "invalid",
+        "error_location": "/snapshot/versions"
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/snapshot/versions/contract_revision"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "shape-rejection",
+        "code": "RESUMED_SNAPSHOT_MARKED"
+      }
+    },
+    {
+      "path": "negative/20-prefix-chain.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/resume_start/prefix_event_chain_head"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "PREFIX_CHAIN_MISMATCH",
+        "pointer": "/resume_start/prefix_event_chain_head"
+      },
+      "first_semantic_error": "PREFIX_CHAIN_MISMATCH"
+    },
+    {
+      "path": "negative/20-replay-initial-hash.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/replay_segments/0/initial_state_hash",
+        "/replay_segments/0/checks/0/state_hash"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "REPLAY_INITIAL_HASH_MISMATCH",
+        "pointer": "/replay_segments/0/initial_state_hash"
+      },
+      "first_semantic_error": "REPLAY_INITIAL_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/20-writer-event.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/snapshot/events/1",
+        "/snapshot/event_chain_head",
+        "/replay_segments/0/origin_event_chain_head"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "WRITER_EVENT_11_INVALID",
+        "pointer": "/snapshot/events/1"
+      },
+      "first_semantic_error": "WRITER_EVENT_11_INVALID"
+    },
+    {
+      "path": "negative/20-missing-decision-record.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/replay_segments/0/steps/1",
+        "/replay_segments/0/decision_records"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "DECISION_RECORD_MISSING",
+        "pointer": "/replay_segments/0/decision_records"
+      },
+      "first_semantic_error": "DECISION_RECORD_MISSING"
+    },
+    {
+      "path": "negative/20-unverified-to.json",
+      "definition": "ResumedLegacyEnvelope",
+      "schema_expectation": {
+        "result": "valid",
+        "error_location": null
+      },
+      "precondition_paths": [
+        "20-resumed-legacy.json"
+      ],
+      "evidence_paths": [
+        "/resume_start/unverified_state_versions/to",
+        "/resume_start/prefix_state_version"
+      ],
+      "run": "resumed-legacy-negative",
+      "operation_order": 1,
+      "http_expectation": {
+        "status": null,
+        "body": "not-applicable"
+      },
+      "semantic_expectation": {
+        "result": "reject",
+        "category": "structurally-valid-but-restore-not-provable",
+        "code": "UNVERIFIED_VERSION_TO_MISMATCH",
+        "pointer": "/resume_start/unverified_state_versions/to"
+      },
+      "first_semantic_error": "UNVERIFIED_VERSION_TO_MISMATCH"
+    },
+    {
+      "path": "21-persona-setup.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": [],
+      "evidence_paths": ["/persona_setup", "/versions/persona_setup_hash", "/world_config/event_deck"],
+      "run": "persona-setup",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "pass", "category": "accepted", "code": null }
+    },
+    {
+      "path": "negative/21-template-too-long.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_TOO_LONG" },
+      "first_semantic_error": "PERSONA_TEMPLATE_TOO_LONG"
+    },
+    {
+      "path": "negative/21-extra-placeholder.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-line-separator.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-paragraph-separator.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-next-line.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-template-cjk-quote.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-persona-level-three.json",
+      "definition": "PersonaParams",
+      "schema_expectation": { "result": "invalid", "error_location": "/schedule_shift" },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/schedule_shift"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "PERSONA_LEVEL_OUT_OF_RANGE" }
+    },
+    {
+      "path": "negative/21-reaction-slot-two-lines.json",
+      "definition": "ReactionLibrary",
+      "schema_expectation": { "result": "invalid", "error_location": "/brush_past_stranger" },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/brush_past_stranger"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "REACTION_SLOT_SIZE" }
+    },
+    {
+      "path": "negative/21-reaction-library-extra-placeholder.json",
+      "definition": "ReactionLibrary",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/brush_past_stranger/0/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-duplicate-line-id.json",
+      "definition": "PersonaPack",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/reactions"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_LINE_ID_DUPLICATE" },
+      "first_semantic_error": "PERSONA_LINE_ID_DUPLICATE"
+    },
+    {
+      "path": "negative/21-duplicate-character-pack.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/packs"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PACK_DUPLICATE" },
+      "first_semantic_error": "PERSONA_PACK_DUPLICATE"
+    },
+    {
+      "path": "negative/21-unknown-pack-character.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/packs/0/character_id", "/profiles"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PACK_CHARACTER_UNKNOWN" },
+      "first_semantic_error": "PERSONA_PACK_CHARACTER_UNKNOWN"
+    },
+    {
+      "path": "negative/21-profile-version-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/packs/0/for_profile_version", "/profiles/0/profile_version"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PROFILE_VERSION_MISMATCH" },
+      "first_semantic_error": "PERSONA_PROFILE_VERSION_MISMATCH"
+    },
+    {
+      "path": "negative/21-persona-hash-pair.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup", "/versions"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_SETUP_HASH_PAIR_MISMATCH" },
+      "first_semantic_error": "PERSONA_SETUP_HASH_PAIR_MISMATCH"
+    },
+    {
+      "path": "negative/21-content-hash-mismatch.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/content_hash"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_CONTENT_HASH_MISMATCH" },
+      "first_semantic_error": "PERSONA_CONTENT_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/21-unknown-opening-hook.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/opening_hook/template_id", "/world_config/event_deck"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_TEMPLATE_UNKNOWN" },
+      "first_semantic_error": "OPENING_HOOK_TEMPLATE_UNKNOWN"
+    },
+    {
+      "path": "negative/21-reserved-mystery.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/opening_hook/mystery"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_MYSTERY_RESERVED" },
+      "first_semantic_error": "OPENING_HOOK_MYSTERY_RESERVED"
+    },
+    {
+      "path": "negative/21-opening-hook-reserved-mystery.json",
+      "definition": "OpeningHook",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/mystery"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_MYSTERY_RESERVED" },
+      "first_semantic_error": "OPENING_HOOK_MYSTERY_RESERVED"
+    },
+    {
+      "path": "22-action-started-ambient.json",
+      "definition": "CommittedEvent",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/payload/ambient_line"],
+      "run": "ambient-line",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "pass", "category": "accepted", "code": null }
+    },
+    {
+      "path": "negative/22-ambient-unresolved-placeholder.json",
+      "definition": "CommittedEvent",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["22-action-started-ambient.json"],
+      "evidence_paths": ["/payload/ambient_line/text"],
+      "run": "ambient-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER" },
+      "first_semantic_error": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"
+    },
+    {
+      "path": "negative/22-payload-ambient-unresolved-placeholder.json",
+      "definition": "PayloadActionStarted",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["22-action-started-ambient.json"],
+      "evidence_paths": ["/ambient_line/text"],
+      "run": "ambient-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER" },
+      "first_semantic_error": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"
+    }
+  ]
+}

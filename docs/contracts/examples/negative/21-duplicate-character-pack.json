@@ -1,0 +1,57 @@
+{
+  "setup_version": "persona_setup.v1",
+  "packs": [
+    {
+      "character_id": "chr_test",
+      "pack_id": "pp_test_v1",
+      "pack_version": 1,
+      "for_profile_version": 1,
+      "params": {
+        "schedule_shift": 0,
+        "need_weight": { "hunger": 0, "energy": 0, "social": 0, "fun": 0 },
+        "entertainment_pref": { "watch_tv": 0, "desk_work": 0, "watch_rain": 0 },
+        "sociability": 0,
+        "boredom_rate": 0,
+        "greeting_style": "nod"
+      },
+      "reactions": {
+        "brush_past_stranger": [{ "line_id": "rl_a01", "text": "動" }, { "line_id": "rl_a02", "text": "動" }, { "line_id": "rl_a03", "text": "動" }],
+        "brush_past_familiar": [{ "line_id": "rl_a04", "text": "動" }, { "line_id": "rl_a05", "text": "動" }, { "line_id": "rl_a06", "text": "動" }],
+        "same_table_stranger": [{ "line_id": "rl_a07", "text": "動" }, { "line_id": "rl_a08", "text": "動" }, { "line_id": "rl_a09", "text": "動" }],
+        "same_table_familiar": [{ "line_id": "rl_a10", "text": "動" }, { "line_id": "rl_a11", "text": "動" }, { "line_id": "rl_a12", "text": "動" }],
+        "greeted_stranger": [{ "line_id": "rl_a13", "text": "動" }, { "line_id": "rl_a14", "text": "動" }, { "line_id": "rl_a15", "text": "動" }],
+        "greeted_familiar": [{ "line_id": "rl_a16", "text": "動" }, { "line_id": "rl_a17", "text": "動" }, { "line_id": "rl_a18", "text": "動" }],
+        "someone_left": [{ "line_id": "rl_a19", "text": "動" }, { "line_id": "rl_a20", "text": "動" }, { "line_id": "rl_a21", "text": "動" }],
+        "came_home": [{ "line_id": "rl_a22", "text": "動" }, { "line_id": "rl_a23", "text": "動" }, { "line_id": "rl_a24", "text": "動" }],
+        "alone": [{ "line_id": "rl_a25", "text": "動" }, { "line_id": "rl_a26", "text": "動" }, { "line_id": "rl_a27", "text": "動" }, { "line_id": "rl_a28", "text": "動" }, { "line_id": "rl_a29", "text": "動" }, { "line_id": "rl_a30", "text": "動" }]
+      }
+    },
+    {
+      "character_id": "chr_test",
+      "pack_id": "pp_test_v2",
+      "pack_version": 2,
+      "for_profile_version": 1,
+      "params": {
+        "schedule_shift": 0,
+        "need_weight": { "hunger": 0, "energy": 0, "social": 0, "fun": 0 },
+        "entertainment_pref": { "watch_tv": 0, "desk_work": 0, "watch_rain": 0 },
+        "sociability": 0,
+        "boredom_rate": 0,
+        "greeting_style": "nod"
+      },
+      "reactions": {
+        "brush_past_stranger": [{ "line_id": "rl_b01", "text": "動" }, { "line_id": "rl_b02", "text": "動" }, { "line_id": "rl_b03", "text": "動" }],
+        "brush_past_familiar": [{ "line_id": "rl_b04", "text": "動" }, { "line_id": "rl_b05", "text": "動" }, { "line_id": "rl_b06", "text": "動" }],
+        "same_table_stranger": [{ "line_id": "rl_b07", "text": "動" }, { "line_id": "rl_b08", "text": "動" }, { "line_id": "rl_b09", "text": "動" }],
+        "same_table_familiar": [{ "line_id": "rl_b10", "text": "動" }, { "line_id": "rl_b11", "text": "動" }, { "line_id": "rl_b12", "text": "動" }],
+        "greeted_stranger": [{ "line_id": "rl_b13", "text": "動" }, { "line_id": "rl_b14", "text": "動" }, { "line_id": "rl_b15", "text": "動" }],
+        "greeted_familiar": [{ "line_id": "rl_b16", "text": "動" }, { "line_id": "rl_b17", "text": "動" }, { "line_id": "rl_b18", "text": "動" }],
+        "someone_left": [{ "line_id": "rl_b19", "text": "動" }, { "line_id": "rl_b20", "text": "動" }, { "line_id": "rl_b21", "text": "動" }],
+        "came_home": [{ "line_id": "rl_b22", "text": "動" }, { "line_id": "rl_b23", "text": "動" }, { "line_id": "rl_b24", "text": "動" }],
+        "alone": [{ "line_id": "rl_b25", "text": "動" }, { "line_id": "rl_b26", "text": "動" }, { "line_id": "rl_b27", "text": "動" }, { "line_id": "rl_b28", "text": "動" }, { "line_id": "rl_b29", "text": "動" }, { "line_id": "rl_b30", "text": "動" }]
+      }
+    }
+  ],
+  "opening_hook": null,
+  "content_hash": "sha256:f1681fe988aa1c1983661ed402cda91bbc2f305a2f58a36d525062149e9b0680"
+}

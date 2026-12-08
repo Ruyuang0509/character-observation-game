@@ -1,0 +1,13 @@
+{
+  "schema_version": "cog.v1",
+  "receipt": {
+    "body_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "provider_response_id": "provider-response-2",
+    "outcome": "complete"
+  },
+  "status": "settled",
+  "input_tokens": 100,
+  "output_tokens": 100,
+  "cache_read_input_tokens": 10,
+  "cache_write_input_tokens": 0
+}

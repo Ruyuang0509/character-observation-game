@@ -1,0 +1,43 @@
+{
+  "schema_version": "cog.v1",
+  "status": "settled",
+  "request_id": "req_permit_0001",
+  "decision_id": "dec_01jf3kb2a9c8d7",
+  "pricing_evidence": {
+    "price_table_version": "price.1",
+    "rate_source": "pinned",
+    "token_source": "reported"
+  },
+  "reserved_usd": 0.1,
+  "actual_usd": 0.035,
+  "released_usd": 0.065,
+  "overrun_usd": 0,
+  "remaining_calls": 4,
+  "remaining_usd": 0.465,
+  "budget": {
+    "limits": {
+      "calls": 5,
+      "usd": 0.5,
+      "tokens": 1000
+    },
+    "used": {
+      "calls": 1,
+      "settled_usd": 0.035,
+      "reserved_usd": 0,
+      "settled_tokens": 70,
+      "reserved_tokens": 0
+    },
+    "available": {
+      "calls": 4,
+      "usd": 0.465,
+      "tokens": 930
+    },
+    "thresholds": {
+      "warning_limits": [],
+      "exhausted_limits": [],
+      "hard_stopped": false,
+      "awaiting_resume": false,
+      "waiting_for_settlement": false
+    }
+  }
+}

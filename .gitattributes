@@ -1,0 +1,2 @@
+tests/fixtures/legacy/** -text
+docs/contracts/examples/** -text

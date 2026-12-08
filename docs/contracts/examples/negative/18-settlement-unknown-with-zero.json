@@ -1,0 +1,10 @@
+{
+  "schema_version": "cog.v1",
+  "status": "usage_unknown",
+  "receipt": {
+    "body_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "provider_response_id": "provider-response-1",
+    "outcome": "complete"
+  },
+  "input_tokens": 0
+}
