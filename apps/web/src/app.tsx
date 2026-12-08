@@ -25,19 +25,37 @@ import type {
 import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
+  INITIAL_EVENT_LOG_PAGE_STATE,
+  INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
+  EventLogReloadLock,
   attachEventLogFollower,
   appStatus,
+  cappedSpeedForProvider,
   currentActionActivityLabel,
   displayedAppStatus,
+  eventLogPageStateForEarlier,
+  eventLogPageStateForNewer,
+  firstVisibleEventSeq,
+  freezeEventLogPage,
   isObservationStartEligible,
+  paidSpeedNotice,
   playbackStatusTransition,
+  positionalEventLogPageStateForEarlier,
+  positionalEventLogPageStateForNewer,
   presentRestoreIssue,
   providerModeControl,
+  resolveEventLogReload,
+  restorePlaybackEvents,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
-  textOnlyPlaybackEntries,
+  selectEventLogPage,
+  selectPositionalEventLogPage,
+  simulationSpeedOptions,
+  stopEventLogFollowing,
   unsupportedRestoreVersionMessage,
   type EventLogFollower,
+  type EventLogPage,
+  type EventLogPageState,
   type ProviderKind,
 } from "./app-ui.js";
 import {
@@ -52,9 +70,9 @@ import { PaidDispatchStore } from "./paid-dispatch-store.js";
 import { PrefixPlayer, projectDisplayState, type PlayerSnapshot } from "./player.js";
 import { prepareReplay, reconstructReplayInitialState } from "./replay.js";
 import { BudgetReconciliationPanel, BudgetStopPanel } from "./budget-stop-panel.js";
+import { EventLog, TextOnlyEventLog } from "./event-log.js";
 import { ApartmentScene } from "./scene.js";
 import {
-  formatCommittedEventText,
   loadSceneArtForWorld,
   SceneArtValidationError,
   sceneTraceStateHash,
@@ -72,6 +90,8 @@ import {
 } from "./world-compatibility.js";
 
 const RUN_STORAGE = "cog.current-run";
+const RESTORE_TEXT_PLAYBACK_UNAVAILABLE =
+  "原檔事件格式無法使用，純文字播放不可用。";
 
 interface SceneFixtureForTest {
   readonly simTick: number;
@@ -91,7 +111,7 @@ interface RestoreNotice {
   readonly title: string;
   readonly message: string;
   readonly issues: readonly RestoreIssue[];
-  readonly events: readonly CommittedEvent[];
+  readonly events: readonly CommittedEvent[] | null;
 }
 
 function traceHashesForSnapshot(
@@ -183,6 +203,17 @@ export function App(): React.JSX.Element {
   );
   const displayedEvents = displaySnapshot.displayed;
   const renderedPositions = displaySnapshot.renderedPositions;
+  const [eventLogPageState, setEventLogPageState] = useState<EventLogPageState>(
+    INITIAL_EVENT_LOG_PAGE_STATE,
+  );
+  const [eventLogReloading, setEventLogReloading] = useState(false);
+  // True only while a reload is freezing the page; other locked actions must not block following.
+  const eventLogFrozenRef = useRef(false);
+  const [eventLogReloadLock] = useState(() => new EventLogReloadLock());
+  const selectedEventLogPage = useMemo(
+    () => selectEventLogPage(displayedEvents, eventLogPageState),
+    [displayedEvents, eventLogPageState],
+  );
   const [paused, setPaused] = useState(true);
   const [speed, setSpeed] = useState<SimulationSpeed>(1);
   const [mode, setMode] = useState<MockMode>("normal");
@@ -195,6 +226,15 @@ export function App(): React.JSX.Element {
   const [replayMatches, setReplayMatches] = useState<boolean | null>(null);
   const [restoreNotice, setRestoreNotice] = useState<RestoreNotice | null>(null);
   const [restoreTextPlaybackVisible, setRestoreTextPlaybackVisible] = useState(false);
+  const [restoreTextPlaybackPageState, setRestoreTextPlaybackPageState] =
+    useState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
+  const selectedRestoreTextPlaybackPage = useMemo(
+    () => selectPositionalEventLogPage(
+      restoreNotice?.events ?? [],
+      restoreTextPlaybackPageState,
+    ),
+    [restoreNotice, restoreTextPlaybackPageState],
+  );
   const [providerKind, setProviderKind] = useState<ProviderKind>("mock");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [keyRevision, setKeyRevision] = useState(0);
@@ -233,11 +273,15 @@ export function App(): React.JSX.Element {
   const eventLogRef = useRef<HTMLOListElement | null>(null);
   const eventLogJumpRef = useRef<HTMLButtonElement | null>(null);
   const eventLogFollower = useRef<EventLogFollower | null>(null);
+  const eventLogPageRef = useRef<EventLogPage>(selectedEventLogPage);
+  const eventLogPageStateRef = useRef<EventLogPageState>(eventLogPageState);
   const observationStartEligibleRef = useRef(observationStartEligible);
   const scheduler = useRef<SimulationScheduler | null>(null);
   const usageReports = useRef<UsageReportQueue | null>(null);
   const versionStates = useRef(new Map<number, WorldState>());
   const replayResult = useRef<boolean | null>(null);
+  eventLogPageRef.current = selectedEventLogPage;
+  eventLogPageStateRef.current = eventLogPageState;
   observationStartEligibleRef.current = observationStartEligible;
 
   if (keyVault.current === null) keyVault.current = createKeyVault();
@@ -286,28 +330,55 @@ export function App(): React.JSX.Element {
   const profiles = BUILT_IN_PROFILES as CharacterProfile[];
   const builtInWorldConfig = BUILT_IN_WORLD_CONFIG;
 
+  const updateEventLogPageState = useCallback((next: EventLogPageState): void => {
+    eventLogPageStateRef.current = next;
+    setEventLogPageState(next);
+  }, []);
+
+  const resumeEventLogFollowing = useCallback((): void => {
+    updateEventLogPageState(INITIAL_EVENT_LOG_PAGE_STATE);
+    eventLogFollower.current?.resumeFollowing();
+  }, [updateEventLogPageState]);
+
+  const showEarlierEvents = useCallback((): void => {
+    if (eventLogReloadLock.pending) return;
+    eventLogFollower.current?.stopFollowing();
+    updateEventLogPageState(eventLogPageStateForEarlier(eventLogPageRef.current));
+  }, [eventLogReloadLock, updateEventLogPageState]);
+
+  const showNewerEvents = useCallback((): void => {
+    if (eventLogReloadLock.pending) return;
+    eventLogFollower.current?.stopFollowing();
+    updateEventLogPageState(eventLogPageStateForNewer(eventLogPageRef.current));
+  }, [eventLogReloadLock, updateEventLogPageState]);
+
   const clearRestoreNotice = useCallback(() => {
     setRestoreNotice(null);
     setRestoreTextPlaybackVisible(false);
+    setRestoreTextPlaybackPageState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const showRestoreNotice = useCallback((notice: RestoreNotice) => {
     setRestoreNotice(notice);
     setRestoreTextPlaybackVisible(false);
+    setRestoreTextPlaybackPageState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const handleRestoreFailure = useCallback((
     error: unknown,
     snapshot: SaveSnapshot,
   ): boolean => {
+    const playbackEvents = restorePlaybackEvents(snapshot.events);
     if (error instanceof HttpError && error.status === 422) {
       const issues = restoreIssuesFromResponse(error.response);
       if (issues.length > 0) {
         showRestoreNotice({
           title: "無法完整還原",
-          message: "原檔缺少精確還原所需的證據；目前遊戲局未變更。你仍可查看原檔已提交事件的純文字內容。",
+          message: playbackEvents === null
+            ? `原檔缺少精確還原所需的證據；目前遊戲局未變更。${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+            : "原檔缺少精確還原所需的證據；目前遊戲局未變更。你仍可查看原檔已提交事件的純文字內容。",
           issues,
-          events: snapshot.events,
+          events: playbackEvents,
         });
         setStatus(appStatus("無法完整還原", "error"));
         return true;
@@ -319,9 +390,11 @@ export function App(): React.JSX.Element {
       const message = unsupportedRestoreVersionMessage(snapshot);
       showRestoreNotice({
         title: "版本不支援",
-        message: `${message}目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        message: playbackEvents === null
+          ? `${message}目前遊戲局未變更；${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+          : `${message}目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
         issues: [],
-        events: snapshot.events,
+        events: playbackEvents,
       });
       setStatus(appStatus(message, "error"));
       return true;
@@ -329,9 +402,11 @@ export function App(): React.JSX.Element {
     if (error instanceof SceneArtValidationError) {
       showRestoreNotice({
         title: "場景美術資料無法載入",
-        message: `${error.message}。目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        message: playbackEvents === null
+          ? `${error.message}。目前遊戲局未變更；${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+          : `${error.message}。目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
         issues: [],
-        events: snapshot.events,
+        events: playbackEvents,
       });
       setStatus(appStatus(error.message, "error"));
       return true;
@@ -604,6 +679,7 @@ export function App(): React.JSX.Element {
       : mockProvider.current);
     providerKindRef.current = next;
     setProviderKind(next);
+    setSpeed((current) => cappedSpeedForProvider(next, current));
     const guard = next === "anthropic" ? budgetGuard.current : mockBudgetGuard.current;
     if (guard !== null) {
       scheduler.current?.setBudgetGuard(guard);
@@ -709,52 +785,56 @@ export function App(): React.JSX.Element {
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
   const loadExample = useCallback(async (requestedProvider?: ProviderKind) => {
-    clearRestoreNotice();
-    const selectedProvider = requestedProvider ?? providerKindRef.current;
-    try {
-      assertWorldAssetsAvailable(builtInWorldConfig);
-      scheduler.current?.pause();
-      const created = await api.current.createRun(builtInWorldConfig, profiles, {
-        scheduler_mode: selectedProvider === "anthropic" ? "paid" : "mock",
-      });
-      configureProvider(selectedProvider);
-      resetRunUsage();
-      if (selectedProvider === "anthropic") {
-        const configured = budgetGuard.current?.limits;
-        if (configured !== undefined) {
-          const response = await api.current.setBudgetLimits(configured);
-          scheduler.current?.applyAuthoritativeBudget(response);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      const selectedProvider = requestedProvider ?? providerKindRef.current;
+      try {
+        assertWorldAssetsAvailable(builtInWorldConfig);
+        scheduler.current?.pause();
+        const created = await api.current.createRun(builtInWorldConfig, profiles, {
+          scheduler_mode: selectedProvider === "anthropic" ? "paid" : "mock",
+        });
+        configureProvider(selectedProvider);
+        resetRunUsage();
+        if (selectedProvider === "anthropic") {
+          const configured = budgetGuard.current?.limits;
+          if (configured !== undefined) {
+            const response = await api.current.setBudgetLimits(configured);
+            scheduler.current?.applyAuthoritativeBudget(response);
+          }
+          await scheduler.current?.synchronizePaidBudget(created.run_id);
         }
-        await scheduler.current?.synchronizePaidBudget(created.run_id);
+        localStorage.setItem(RUN_STORAGE, created.run_id);
+        versionStates.current.clear();
+        versionStates.current.set(created.state.state_version, created.state);
+        player.current.reset(created.state);
+        player.current.enqueue(created.events);
+        setDisplaySnapshot(player.current.snapshot());
+        setActiveWorldConfig(builtInWorldConfig);
+        setWorld(created.state);
+        setLockLost(false);
+        setLastSaveId(null);
+        setLastExport(null);
+        replayResult.current = null;
+        setReplayMatches(null);
+        if (import.meta.env.DEV && window.__cog !== undefined) {
+          window.__cog.replayComparisons = [];
+        }
+        resumeEventLogFollowing();
+        setStatus(appStatus("範例已載入，可以開始觀察。"));
+        syncDebug();
+      } catch (error) {
+        setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
       }
-      localStorage.setItem(RUN_STORAGE, created.run_id);
-      versionStates.current.clear();
-      versionStates.current.set(created.state.state_version, created.state);
-      player.current.reset(created.state);
-      player.current.enqueue(created.events);
-      setDisplaySnapshot(player.current.snapshot());
-      setActiveWorldConfig(builtInWorldConfig);
-      setWorld(created.state);
-      setLockLost(false);
-      setLastSaveId(null);
-      setLastExport(null);
-      replayResult.current = null;
-      setReplayMatches(null);
-      if (import.meta.env.DEV && window.__cog !== undefined) {
-        window.__cog.replayComparisons = [];
-      }
-      eventLogFollower.current?.resumeFollowing();
-      setStatus(appStatus("範例已載入，可以開始觀察。"));
-      syncDebug();
-    } catch (error) {
-      setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
-    }
+    });
   }, [
     builtInWorldConfig,
     clearRestoreNotice,
     configureProvider,
+    eventLogReloadLock,
     profiles,
     resetRunUsage,
+    resumeEventLogFollowing,
     syncDebug,
   ]);
 
@@ -777,31 +857,67 @@ export function App(): React.JSX.Element {
       setStatus(appStatus("目前沒有可讀取的存檔。", "warning"));
       return;
     }
-    clearRestoreNotice();
-    let snapshot: SaveSnapshot | null = null;
-    try {
-      snapshot = await api.current.exportSave(lastSaveId);
-      const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
-      await api.current.load(lastSaveId);
-      if (providerKindRef.current === "anthropic" && api.current.runId !== null) {
-        await scheduler.current?.synchronizePaidBudget(api.current.runId);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      const capturedReload = {
+        pageState: eventLogPageStateRef.current,
+        following: eventLogFollower.current?.isFollowing()
+          ?? eventLogPageStateRef.current.following,
+      };
+      const visibleAnchorSeq = eventLogRef.current === null
+        ? capturedReload.pageState.visibleAnchorSeq
+        : firstVisibleEventSeq(eventLogRef.current);
+      const frozenPageState = freezeEventLogPage(
+        eventLogPageRef.current,
+        visibleAnchorSeq,
+      );
+      eventLogFrozenRef.current = true;
+      setEventLogReloading(true);
+      eventLogFollower.current?.stopFollowing();
+      updateEventLogPageState(frozenPageState);
+      let snapshot: SaveSnapshot | null = null;
+      let succeeded = false;
+      try {
+        snapshot = await api.current.exportSave(lastSaveId);
+        const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
+        await api.current.load(lastSaveId);
+        if (providerKindRef.current === "anthropic" && api.current.runId !== null) {
+          await scheduler.current?.synchronizePaidBudget(api.current.runId);
+        }
+        scheduler.current?.pause();
+        player.current.restoreCheckpoint(snapshot.state, snapshot.events);
+        player.current.pause();
+        const played = player.current.snapshot();
+        setDisplaySnapshot(played);
+        setActiveWorldConfig(loadedWorldConfig);
+        setWorld(snapshot.state);
+        succeeded = true;
+        setStatus(appStatus("已讀取存檔。"));
+      } catch (error) {
+        if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
+        setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
+      } finally {
+        const resolvedReload = resolveEventLogReload(capturedReload, succeeded);
+        updateEventLogPageState(resolvedReload.pageState);
+        if (resolvedReload.following) {
+          eventLogFollower.current?.resumeFollowing();
+        } else {
+          eventLogFollower.current?.stopFollowing();
+        }
+        eventLogFrozenRef.current = false;
+        setEventLogReloading(false);
       }
-      scheduler.current?.pause();
-      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
-      player.current.pause();
-      const played = player.current.snapshot();
-      setDisplaySnapshot(played);
-      setActiveWorldConfig(loadedWorldConfig);
-      setWorld(snapshot.state);
-      eventLogFollower.current?.resumeFollowing();
-      setStatus(appStatus("已讀取存檔。"));
-    } catch (error) {
-      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
-      setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
-    }
-  }, [clearRestoreNotice, handleRestoreFailure, lastSaveId]);
+    });
+  }, [
+    clearRestoreNotice,
+    eventLogReloadLock,
+    handleRestoreFailure,
+    lastSaveId,
+    updateEventLogPageState,
+  ]);
 
   const replay = useCallback(async () => {
+    if (eventLogReloadLock.pending) return;
     if (lastExport === null) {
       setStatus(appStatus("請先儲存或匯入一份存檔。", "warning"));
       return;
@@ -833,7 +949,7 @@ export function App(): React.JSX.Element {
     player.current.resume();
     const replayStart = player.current.snapshot();
     setDisplaySnapshot(replayStart);
-    eventLogFollower.current?.resumeFollowing();
+    resumeEventLogFollowing();
     setStatus(appStatus(
       prepared.matches
         ? "雜湊驗證完成，正從第一個事件依序回放。"
@@ -841,7 +957,7 @@ export function App(): React.JSX.Element {
       prepared.matches ? "info" : "error",
     ));
     if (!player.current.isAnimating) finishReplay();
-  }, [finishReplay, lastExport]);
+  }, [eventLogReloadLock, finishReplay, lastExport, resumeEventLogFollowing]);
 
   const skipReplay = useCallback(() => {
     if (!replaying) return;
@@ -853,35 +969,44 @@ export function App(): React.JSX.Element {
   }, [finishReplay, replaying]);
 
   const importFile = useCallback(async (file: File) => {
-    clearRestoreNotice();
-    let snapshot: SaveSnapshot | null = null;
-    try {
-      snapshot = JSON.parse(await file.text()) as SaveSnapshot;
-      const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
-      const imported = await api.current.importSave(snapshot);
-      resetRunUsage();
-      // Portable import creates an independent paid run by contract.
-      if (budgetGuard.current !== null) {
-        activeProvider.select(anthropicProvider.current as AnthropicProvider);
-        providerKindRef.current = "anthropic";
-        setProviderKind("anthropic");
-        scheduler.current?.setBudgetGuard(budgetGuard.current);
-        await scheduler.current?.synchronizePaidBudget(imported.run_id);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      let snapshot: SaveSnapshot | null = null;
+      try {
+        snapshot = JSON.parse(await file.text()) as SaveSnapshot;
+        const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
+        const imported = await api.current.importSave(snapshot);
+        resetRunUsage();
+        // Portable import creates an independent paid run by contract.
+        if (budgetGuard.current !== null) {
+          activeProvider.select(anthropicProvider.current as AnthropicProvider);
+          providerKindRef.current = "anthropic";
+          setProviderKind("anthropic");
+          scheduler.current?.setBudgetGuard(budgetGuard.current);
+          await scheduler.current?.synchronizePaidBudget(imported.run_id);
+        }
+        localStorage.setItem(RUN_STORAGE, imported.run_id);
+        player.current.restoreCheckpoint(snapshot.state, snapshot.events);
+        setActiveWorldConfig(importedWorldConfig);
+        setWorld(snapshot.state);
+        setDisplaySnapshot(player.current.snapshot());
+        setLastSaveId(imported.save_id);
+        setLastExport(snapshot);
+        resumeEventLogFollowing();
+        setStatus(appStatus("存檔已匯入成新的遊戲局。"));
+      } catch (error) {
+        if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
+        setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
       }
-      localStorage.setItem(RUN_STORAGE, imported.run_id);
-      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
-      setActiveWorldConfig(importedWorldConfig);
-      setWorld(snapshot.state);
-      setDisplaySnapshot(player.current.snapshot());
-      setLastSaveId(imported.save_id);
-      setLastExport(snapshot);
-      eventLogFollower.current?.resumeFollowing();
-      setStatus(appStatus("存檔已匯入成新的遊戲局。"));
-    } catch (error) {
-      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
-      setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
-    }
-  }, [activeProvider, clearRestoreNotice, handleRestoreFailure, resetRunUsage]);
+    });
+  }, [
+    activeProvider,
+    clearRestoreNotice,
+    eventLogReloadLock,
+    handleRestoreFailure,
+    resetRunUsage,
+    resumeEventLogFollowing,
+  ]);
 
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.character_id, profile])),
@@ -899,22 +1024,32 @@ export function App(): React.JSX.Element {
     () => sceneUtterancesForPrefix(displayedEvents, displaySnapshot.displayTick),
     [displaySnapshot.displayTick, displayedEvents],
   );
-  const latestDisplayedEventId = displayedEvents.at(-1)?.event_id;
+  const latestRenderedEventId = selectedEventLogPage.rows.at(-1)?.event_id;
   useLayoutEffect(() => {
     const log = eventLogRef.current;
     const jumpControl = eventLogJumpRef.current;
     if (log === null || jumpControl === null) return;
-    const follower = attachEventLogFollower(log, jumpControl);
+    const follower = attachEventLogFollower(log, jumpControl, {
+      canResumeFollowing: () => eventLogPageRef.current.isLatestPage
+        && !eventLogFrozenRef.current,
+      onFollowingChange: ({ following, visibleAnchorSeq }) => {
+        if (eventLogFrozenRef.current) return;
+        updateEventLogPageState(following
+          ? INITIAL_EVENT_LOG_PAGE_STATE
+          : stopEventLogFollowing(eventLogPageRef.current, visibleAnchorSeq));
+      },
+    });
     eventLogFollower.current = follower;
     follower.followNewEvents();
     return () => {
       follower.dispose();
       if (eventLogFollower.current === follower) eventLogFollower.current = null;
     };
-  }, []);
+  }, [eventLogReloadLock, updateEventLogPageState]);
   useLayoutEffect(() => {
+    if (eventLogFrozenRef.current) return;
     eventLogFollower.current?.followNewEvents();
-  }, [latestDisplayedEventId]);
+  }, [eventLogReloadLock, latestRenderedEventId]);
   const updateBudgetLimit = async (
     dimension: keyof BudgetLimits,
     rawValue: number,
@@ -1060,6 +1195,8 @@ export function App(): React.JSX.Element {
     providerKind,
     world !== null && api.current.runId !== null,
   );
+  const speedOptions = simulationSpeedOptions(providerKind, speed);
+  const speedNotice = paidSpeedNotice(providerKind);
 
   return (
     <main className="app-shell">
@@ -1088,17 +1225,19 @@ export function App(): React.JSX.Element {
           onClick={() => scheduler.current?.step()}
           disabled={!observationStartEligible}
         >單步</button>
-        {([0.5, 1, 2, 4] as const).map((value) => (
+        {speedOptions.map((option) => (
           <button
-            key={value}
+            key={option.value}
             type="button"
-            className={speed === value ? "selected" : ""}
-            aria-pressed={speed === value}
-            onClick={() => setSpeed(value)}
+            className={option.selected ? "selected" : ""}
+            aria-pressed={option.selected}
+            disabled={option.disabled}
+            onClick={() => setSpeed(option.value)}
           >
-            速度 {value}×
+            速度 {option.value}×
           </button>
         ))}
+        {speedNotice !== null && <span>{speedNotice}</span>}
         {needsResume && (
           <button
             type="button"
@@ -1172,30 +1311,14 @@ export function App(): React.JSX.Element {
       <div className="lower-grid">
         <section className="event-panel">
           <h2>事件紀錄</h2>
-          <div className="event-log-shell">
-            <ol
-              ref={eventLogRef}
-              className="event-log"
-            >
-              {displayedEvents.map((event) => (
-                <li key={event.event_id} data-event-id={event.event_id}>
-                  <span className="event-seq">#{event.seq}</span>
-                  <span>{formatCommittedEventText(event)}</span>
-                  {event.type === "utterance" && typeof event.payload["text"] === "string" && (
-                    <blockquote className="speech-bubble" data-event-id={event.event_id}>
-                      {event.payload["text"]}
-                    </blockquote>
-                  )}
-                </li>
-              ))}
-            </ol>
-            <button
-              ref={eventLogJumpRef}
-              type="button"
-              className="event-log-jump"
-              hidden
-            >跳到最新</button>
-          </div>
+          <EventLog
+            page={selectedEventLogPage}
+            onShowEarlier={showEarlierEvents}
+            onShowNewer={showNewerEvents}
+            logRef={eventLogRef}
+            jumpRef={eventLogJumpRef}
+            pagingDisabled={eventLogReloading}
+          />
         </section>
 
         <aside className="tools-panel">
@@ -1203,18 +1326,31 @@ export function App(): React.JSX.Element {
             <h2>存檔與回放</h2>
             <div className="button-row">
               <button type="button" onClick={() => { void save(); }} disabled={world === null}>儲存</button>
-              <button type="button" onClick={() => { void load(); }} disabled={lastSaveId === null}>讀檔</button>
+              <button
+                type="button"
+                onClick={() => { void load(); }}
+                disabled={lastSaveId === null || eventLogReloading}
+              >讀檔</button>
               <button type="button" onClick={() => {
                 if (lastExport !== null) downloadSnapshot(lastExport);
               }} disabled={lastExport === null}>匯出</button>
               <label className="file-button">
                 匯入
-                <input type="file" accept="application/json" onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (file !== undefined) void importFile(file);
-                }} />
+                <input
+                  type="file"
+                  accept="application/json"
+                  disabled={eventLogReloading}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file !== undefined) void importFile(file);
+                  }}
+                />
               </label>
-              <button type="button" onClick={() => { void replay(); }} disabled={lastExport === null || replaying}>從頭回放</button>
+              <button
+                type="button"
+                onClick={() => { void replay(); }}
+                disabled={lastExport === null || replaying || eventLogReloading}
+              >從頭回放</button>
               {replaying && <button type="button" onClick={skipReplay}>跳到結尾</button>}
             </div>
             {replayMatches === false && <p className="mismatch">回放錯誤：狀態雜湊不一致。</p>}
@@ -1243,35 +1379,39 @@ export function App(): React.JSX.Element {
                     })}
                   </ol>
                 )}
-                <button
-                  type="button"
-                  aria-expanded={restoreTextPlaybackVisible}
-                  aria-controls="restore-text-playback"
-                  onClick={() => setRestoreTextPlaybackVisible((visible) => !visible)}
-                >
-                  {restoreTextPlaybackVisible ? "關閉純文字播放" : "開啟純文字播放"}
-                </button>
-                {restoreTextPlaybackVisible && (
-                  <div id="restore-text-playback" className="restore-text-playback">
-                    <h3>原檔事件（純文字）</h3>
-                    {restoreNotice.events.length === 0 ? (
-                      <p>原檔沒有已提交事件。</p>
-                    ) : (
-                      <ol className="event-log" aria-label="原檔事件純文字播放">
-                        {textOnlyPlaybackEntries(restoreNotice.events).map((event) => (
-                          <li key={`${event.eventId}-${event.seq}`}>
-                            <span className="event-seq">#{event.seq}</span>
-                            <span>{event.text}</span>
-                            {event.utterance !== null && (
-                              <blockquote className="speech-bubble">
-                                {event.utterance}
-                              </blockquote>
+                {restoreNotice.events === null ? null : (
+                  <>
+                    <button
+                      type="button"
+                      aria-expanded={restoreTextPlaybackVisible}
+                      aria-controls="restore-text-playback"
+                      onClick={() => setRestoreTextPlaybackVisible((visible) => !visible)}
+                    >
+                      {restoreTextPlaybackVisible ? "關閉純文字播放" : "開啟純文字播放"}
+                    </button>
+                    {restoreTextPlaybackVisible && (
+                      <div id="restore-text-playback" className="restore-text-playback">
+                        <h3>原檔事件（純文字）</h3>
+                        {restoreNotice.events.length === 0 ? (
+                          <p>原檔沒有已提交事件。</p>
+                        ) : (
+                          <TextOnlyEventLog
+                            page={selectedRestoreTextPlaybackPage}
+                            onShowEarlier={() => setRestoreTextPlaybackPageState(
+                              positionalEventLogPageStateForEarlier(
+                                selectedRestoreTextPlaybackPage,
+                              ),
                             )}
-                          </li>
-                        ))}
-                      </ol>
+                            onShowNewer={() => setRestoreTextPlaybackPageState(
+                              positionalEventLogPageStateForNewer(
+                                selectedRestoreTextPlaybackPage,
+                              ),
+                            )}
+                          />
+                        )}
+                      </div>
                     )}
-                  </div>
+                  </>
                 )}
               </div>
             )}
@@ -1305,6 +1445,7 @@ export function App(): React.JSX.Element {
                 {providerControl.switchTarget !== null && (
                   <button
                     type="button"
+                    disabled={eventLogReloading}
                     onClick={() => {
                       void loadExample(providerControl.switchTarget ?? providerKind);
                     }}
@@ -1445,7 +1586,11 @@ export function App(): React.JSX.Element {
             <h2>世界與角色</h2>
             <p><strong>{activeWorldConfig.title}</strong>，{activeWorldConfig.scene.grid.width}×{activeWorldConfig.scene.grid.height} 格，{activeWorldConfig.scene.locations.length} 個區域，{activeWorldConfig.scene.objects.length} 個物件。</p>
             <p>角色：{profiles.map((profile) => profile.name).join("、")}。物品：{activeWorldConfig.items.map((item) => item.name).join("、")}。</p>
-            <button type="button" onClick={() => { void loadExample(); }}>載入範例</button>
+            <button
+              type="button"
+              disabled={eventLogReloading}
+              onClick={() => { void loadExample(); }}
+            >載入範例</button>
           </section>
         </aside>
       </div>

@@ -307,6 +307,44 @@ async function runOnce(
   await scheduler.flush();
 }
 
+describe("SimulationScheduler speed caps", () => {
+  it("clamps paid speeds internally and reapplies the cap after a provider switch", () => {
+    const mock = new MockProvider("normal");
+    const anthropic: ProposalProvider = {
+      id: "anthropic",
+      async request(context, repair) {
+        return await mock.request(context, repair);
+      },
+    };
+
+    const paidScheduler = new SimulationScheduler(
+      new FakeBackend(),
+      anthropic,
+      {},
+      { intervalMs: 60_000 },
+    );
+    paidScheduler.setSpeed(4);
+    expect(paidScheduler.speed).toBe(1);
+
+    const mockBudget = new BudgetGuard();
+    const activeProvider = new ActiveProvider(mock);
+    const switchedScheduler = new SimulationScheduler(
+      new FakeBackend(),
+      activeProvider,
+      {},
+      { budgetGuard: mockBudget, intervalMs: 60_000 },
+    );
+    switchedScheduler.setSpeed(4);
+    expect(switchedScheduler.speed).toBe(4);
+
+    activeProvider.select(anthropic);
+    expect(switchedScheduler.speed).toBe(1);
+
+    paidScheduler.stop();
+    switchedScheduler.stop();
+  });
+});
+
 describe("SimulationScheduler 錯誤處理", () => {
   it.each([
     "world not loaded",

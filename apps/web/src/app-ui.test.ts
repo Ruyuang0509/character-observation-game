@@ -10,17 +10,35 @@ import type {
 import { BUILT_IN_WORLD_CONFIG } from "@cog/engine";
 
 import {
+  EVENT_LOG_PAGE_SIZE,
+  EventLogReloadLock,
+  INITIAL_EVENT_LOG_PAGE_STATE,
+  INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
   SCENE_UTTERANCE_VISIBLE_TICKS,
   appStatus,
+  cappedSpeedForProvider,
   currentActionActivityLabel,
   displayedAppStatus,
+  eventLogPageStateAfterReload,
+  eventLogPageStateForEarlier,
+  eventLogPageStateForNewer,
+  freezeEventLogPage,
   isObservationStartEligible,
   isEventLogNearBottom,
+  paidSpeedNotice,
   playbackStatusTransition,
   presentRestoreIssue,
   providerModeControl,
+  positionalEventLogPageStateForEarlier,
+  positionalEventLogPageStateForNewer,
+  resolveEventLogReload,
+  restorePlaybackEvents,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
+  selectEventLogPage,
+  selectPositionalEventLogPage,
+  simulationSpeedOptions,
+  stopEventLogFollowing,
   textOnlyPlaybackEntries,
   unsupportedRestoreVersionMessage,
 } from "./app-ui.js";
@@ -100,6 +118,262 @@ describe("event log following", () => {
       scrollTop: 700,
       clientHeight: 200,
     })).toBe(false);
+  });
+});
+
+describe("event log reload lock", () => {
+  it("rejects a duplicate reload and blocks prefix-changing actions until completion", () => {
+    const lock = new EventLogReloadLock();
+
+    expect(lock.tryStart()).toBe(true);
+    expect(lock.pending).toBe(true);
+    expect(lock.tryStart()).toBe(false);
+
+    lock.finish();
+    expect(lock.pending).toBe(false);
+    expect(lock.tryStart()).toBe(true);
+  });
+
+  it("gives the first prefix-changing action exclusive ownership and always releases it", async () => {
+    const lock = new EventLogReloadLock();
+    let releaseFirst = (): void => undefined;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const changes: string[] = [];
+
+    const first = lock.runExclusive(async () => {
+      changes.push("example-started");
+      await firstGate;
+      changes.push("example-finished");
+    });
+    const ignoredReload = await lock.runExclusive(async () => {
+      changes.push("reload-started");
+    });
+
+    expect(ignoredReload).toBe(false);
+    expect(changes).toEqual(["example-started"]);
+    releaseFirst();
+    await expect(first).resolves.toBe(true);
+    expect(lock.pending).toBe(false);
+
+    await expect(lock.runExclusive(async () => {
+      throw new Error("import failed");
+    })).rejects.toThrow("import failed");
+    expect(lock.pending).toBe(false);
+  });
+});
+
+describe("event log paging", () => {
+  const events = (count: number): CommittedEvent[] => Array.from(
+    { length: count },
+    (_, index) => event(index + 1, index + 1, "environment_event", null, {}),
+  );
+
+  it.each([
+    [0, 0, undefined, undefined],
+    [1, 1, 1, 1],
+    [499, 499, 1, 499],
+    [500, 500, 1, 500],
+    [501, 500, 2, 501],
+    [10_000, 500, 9_501, 10_000],
+  ] as const)(
+    "renders the latest sequence window for %i displayed events",
+    (count, expectedCount, firstSeq, lastSeq) => {
+      const page = selectEventLogPage(events(count), INITIAL_EVENT_LOG_PAGE_STATE);
+
+      expect(page.rows).toHaveLength(expectedCount);
+      expect(page.rows[0]?.seq).toBe(firstSeq);
+      expect(page.rows.at(-1)?.seq).toBe(lastSeq);
+      expect(page.rows.length).toBeLessThanOrEqual(EVENT_LOG_PAGE_SIZE);
+      expect(page.showNewer).toBe(false);
+    },
+  );
+
+  it("slides the latest window as events arrive while following", () => {
+    const before = selectEventLogPage(events(500), INITIAL_EVENT_LOG_PAGE_STATE);
+    const after = selectEventLogPage(events(501), INITIAL_EVENT_LOG_PAGE_STATE);
+
+    expect(before.rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 500 }, (_, index) => index + 1),
+    );
+    expect(after.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect(after.rows[0]?.seq).toBe(2);
+    expect(after.rows.at(-1)?.seq).toBe(501);
+  });
+
+  it("grows a scrolled-up partial latest page from its first seq until the cap", () => {
+    const partialLatest = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const scrolledState = stopEventLogFollowing(partialLatest, 10);
+
+    const appended = selectEventLogPage(events(26), scrolledState);
+    expect(appended.rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 26 }, (_, index) => index + 1),
+    );
+
+    const full = selectEventLogPage(events(500), scrolledState);
+    const overflow = selectEventLogPage(events(501), scrolledState);
+    expect(full.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect(overflow.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect([overflow.rows[0]?.seq, overflow.rows.at(-1)?.seq]).toEqual([1, 500]);
+    expect(overflow.showNewer).toBe(true);
+  });
+
+  it("keeps an earlier sequence page unchanged as later events arrive", () => {
+    const latest = selectEventLogPage(events(1_000), INITIAL_EVENT_LOG_PAGE_STATE);
+    const earlierState = eventLogPageStateForEarlier(latest);
+    const before = selectEventLogPage(events(1_000), earlierState);
+    const after = selectEventLogPage(events(1_001), earlierState);
+
+    expect(before.rows.map(({ seq }) => seq)).toEqual(after.rows.map(({ seq }) => seq));
+    expect(after.rows[0]?.seq).toBe(1);
+    expect(after.rows.at(-1)?.seq).toBe(500);
+    expect(after.showNewer).toBe(true);
+  });
+
+  it("moves across previous and newer page boundaries without passing either end", () => {
+    const allEvents = events(1_001);
+    const latest = selectEventLogPage(allEvents, INITIAL_EVENT_LOG_PAGE_STATE);
+    expect([latest.rows[0]?.seq, latest.rows.at(-1)?.seq]).toEqual([502, 1_001]);
+
+    const middle = selectEventLogPage(allEvents, eventLogPageStateForEarlier(latest));
+    expect([middle.rows[0]?.seq, middle.rows.at(-1)?.seq]).toEqual([2, 501]);
+    expect(middle.showEarlier).toBe(true);
+    expect(middle.showNewer).toBe(true);
+
+    const oldest = selectEventLogPage(allEvents, eventLogPageStateForEarlier(middle));
+    expect(oldest.rows.map(({ seq }) => seq)).toEqual([1]);
+    expect(oldest.showEarlier).toBe(false);
+    expect(oldest.showNewer).toBe(true);
+    expect(eventLogPageStateForEarlier(oldest)).toEqual({
+      following: false,
+      pageEndSeq: 1,
+      pageStartSeq: null,
+      visibleAnchorSeq: null,
+    });
+
+    const middleAgain = selectEventLogPage(allEvents, eventLogPageStateForNewer(oldest));
+    expect([middleAgain.rows[0]?.seq, middleAgain.rows.at(-1)?.seq]).toEqual([2, 501]);
+    const latestAgain = selectEventLogPage(allEvents, eventLogPageStateForNewer(middleAgain));
+    expect([latestAgain.rows[0]?.seq, latestAgain.rows.at(-1)?.seq]).toEqual([502, 1_001]);
+    expect(latestAgain.showNewer).toBe(false);
+  });
+
+  it("clamps a page anchor to a seek cursor below that page", () => {
+    const latest = selectEventLogPage(events(10_000), INITIAL_EVENT_LOG_PAGE_STATE);
+    const earlierState = eventLogPageStateForEarlier(latest);
+    const sought = selectEventLogPage(events(240), earlierState);
+
+    expect(sought.rows).toHaveLength(240);
+    expect(sought.rows[0]?.seq).toBe(1);
+    expect(sought.rows.at(-1)?.seq).toBe(240);
+    expect(sought.resolvedPageEndSeq).toBe(240);
+    expect(sought.showNewer).toBe(false);
+  });
+
+  it("resets a successful reload to the save's last page and preserves a failed reload", () => {
+    const currentEvents = events(1_200);
+    const currentLatest = selectEventLogPage(currentEvents, INITIAL_EVENT_LOG_PAGE_STATE);
+    const currentState = eventLogPageStateForEarlier(currentLatest);
+    const currentPage = selectEventLogPage(currentEvents, currentState);
+
+    const successState = eventLogPageStateAfterReload(currentState, true);
+    const loadedPage = selectEventLogPage(events(2_000), successState);
+    expect(successState).toEqual(INITIAL_EVENT_LOG_PAGE_STATE);
+    expect([loadedPage.rows[0]?.seq, loadedPage.rows.at(-1)?.seq]).toEqual([1_501, 2_000]);
+
+    const failureState = eventLogPageStateAfterReload(currentState, false);
+    const retainedPage = selectEventLogPage(currentEvents, failureState);
+    expect(failureState).toBe(currentState);
+    expect(retainedPage.rows.map(({ seq }) => seq)).toEqual(
+      currentPage.rows.map(({ seq }) => seq),
+    );
+  });
+
+  it("keeps the selected page snapshot frozen throughout a reload, including an empty page", () => {
+    const emptyPage = selectEventLogPage([], INITIAL_EVENT_LOG_PAGE_STATE);
+    const frozenEmpty = freezeEventLogPage(emptyPage, null);
+    expect(selectEventLogPage(events(2), frozenEmpty).rows).toEqual([]);
+
+    const partialPage = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const frozenPartial = freezeEventLogPage(partialPage, 10);
+    expect(selectEventLogPage(events(26), frozenPartial).rows.map(({ seq }) => seq)).toEqual(
+      Array.from({ length: 25 }, (_, index) => index + 1),
+    );
+  });
+
+  it("restores the pre-reload page and follow mode exactly after a failed reload", () => {
+    const cursorZeroState = INITIAL_EVENT_LOG_PAGE_STATE;
+    const cursorZeroPage = selectEventLogPage([], cursorZeroState);
+    const frozenCursorZero = freezeEventLogPage(cursorZeroPage, null);
+    expect(frozenCursorZero).not.toBe(cursorZeroState);
+    expect(resolveEventLogReload({
+      pageState: cursorZeroState,
+      following: true,
+    }, false)).toEqual({
+      pageState: cursorZeroState,
+      following: true,
+    });
+
+    const partialLatest = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const scrolledState = stopEventLogFollowing(partialLatest, 10);
+    const frozenScrolled = freezeEventLogPage(partialLatest, 10);
+    expect(frozenScrolled).not.toBe(scrolledState);
+    expect(resolveEventLogReload({
+      pageState: scrolledState,
+      following: false,
+    }, false)).toEqual({
+      pageState: scrolledState,
+      following: false,
+    });
+  });
+
+  it("pages rejected out-of-order events by stable array position", () => {
+    const descending = events(501).reverse();
+    const latest = selectPositionalEventLogPage(
+      descending,
+      INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
+    );
+    expect(latest.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect([latest.rows[0]?.seq, latest.rows.at(-1)?.seq]).toEqual([500, 1]);
+
+    const earlierState = positionalEventLogPageStateForEarlier(latest);
+    const earlier = selectPositionalEventLogPage(descending, earlierState);
+    expect(earlier.rows.map(({ seq }) => seq)).toEqual([501]);
+
+    const newerState = positionalEventLogPageStateForNewer(earlier);
+    const newer = selectPositionalEventLogPage(descending, newerState);
+    expect(newer.rows.map(({ event_id }) => event_id)).toEqual(
+      latest.rows.map(({ event_id }) => event_id),
+    );
+    expect(new Set(
+      [...earlier.rows, ...newer.rows].map(({ event_id }) => event_id),
+    ).size).toBe(501);
+  });
+});
+
+describe("provider speed cap", () => {
+  it("disables 2x and 4x for paid play", () => {
+    expect(simulationSpeedOptions("anthropic", 1)).toEqual([
+      { value: 0.5, selected: false, disabled: false },
+      { value: 1, selected: true, disabled: false },
+      { value: 2, selected: false, disabled: true },
+      { value: 4, selected: false, disabled: true },
+    ]);
+  });
+
+  it("caps an existing 4x selection at 1x when switching to paid", () => {
+    expect(cappedSpeedForProvider("anthropic", 4)).toBe(1);
+  });
+
+  it("keeps all four speeds available for mock play", () => {
+    expect(cappedSpeedForProvider("mock", 4)).toBe(4);
+    expect(simulationSpeedOptions("mock", 4).map(({ disabled }) => disabled))
+      .toEqual([false, false, false, false]);
+  });
+
+  it("shows the exact paid notice only for paid play", () => {
+    expect(paidSpeedNotice("anthropic"))
+      .toBe("付費模式先限 1×，避免角色反應排隊延遲。");
+    expect(paidSpeedNotice("mock")).toBeNull();
   });
 });
 
@@ -297,6 +571,13 @@ describe("provider mode control", () => {
 });
 
 describe("restore diagnostics", () => {
+  it("marks a non-array event collection as unavailable for text playback", () => {
+    expect(restorePlaybackEvents({})).toBeNull();
+
+    const playable = [event(1, 10, "environment_event", null, {})];
+    expect(restorePlaybackEvents(playable)).toBe(playable);
+  });
+
   it("presents the issue code, every supplied target, and detail with Traditional Chinese labels", () => {
     const issue: RestoreIssue = {
       code: "OWNER_EVIDENCE_MISSING",
