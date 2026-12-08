@@ -293,6 +293,8 @@ describe("paged event log React markup", () => {
     expect(markup).toContain('data-event-seq="10305"');
     expect(markup).toContain('data-event-seq="10804"');
     expect(markup).not.toContain('data-event-seq="10304"');
+    // Each marker carries its own seq, so out-of-order diagnostic files cannot show conflicting numbers.
+    expect(markup).toContain('value="10305"');
     findButton(view, "顯示較早的事件").props.onClick?.();
     expect(showEarlier).toHaveBeenCalledOnce();
     expect(showNewer).not.toHaveBeenCalled();

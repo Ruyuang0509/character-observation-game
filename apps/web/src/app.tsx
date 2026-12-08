@@ -207,6 +207,8 @@ export function App(): React.JSX.Element {
     INITIAL_EVENT_LOG_PAGE_STATE,
   );
   const [eventLogReloading, setEventLogReloading] = useState(false);
+  // True only while a reload is freezing the page; other locked actions must not block following.
+  const eventLogFrozenRef = useRef(false);
   const [eventLogReloadLock] = useState(() => new EventLogReloadLock());
   const selectedEventLogPage = useMemo(
     () => selectEventLogPage(displayedEvents, eventLogPageState),
@@ -869,6 +871,7 @@ export function App(): React.JSX.Element {
         eventLogPageRef.current,
         visibleAnchorSeq,
       );
+      eventLogFrozenRef.current = true;
       setEventLogReloading(true);
       eventLogFollower.current?.stopFollowing();
       updateEventLogPageState(frozenPageState);
@@ -901,6 +904,7 @@ export function App(): React.JSX.Element {
         } else {
           eventLogFollower.current?.stopFollowing();
         }
+        eventLogFrozenRef.current = false;
         setEventLogReloading(false);
       }
     });
@@ -1027,9 +1031,9 @@ export function App(): React.JSX.Element {
     if (log === null || jumpControl === null) return;
     const follower = attachEventLogFollower(log, jumpControl, {
       canResumeFollowing: () => eventLogPageRef.current.isLatestPage
-        && !eventLogReloadLock.pending,
+        && !eventLogFrozenRef.current,
       onFollowingChange: ({ following, visibleAnchorSeq }) => {
-        if (eventLogReloadLock.pending) return;
+        if (eventLogFrozenRef.current) return;
         updateEventLogPageState(following
           ? INITIAL_EVENT_LOG_PAGE_STATE
           : stopEventLogFollowing(eventLogPageRef.current, visibleAnchorSeq));
@@ -1043,7 +1047,7 @@ export function App(): React.JSX.Element {
     };
   }, [eventLogReloadLock, updateEventLogPageState]);
   useLayoutEffect(() => {
-    if (eventLogReloadLock.pending) return;
+    if (eventLogFrozenRef.current) return;
     eventLogFollower.current?.followNewEvents();
   }, [eventLogReloadLock, latestRenderedEventId]);
   const updateBudgetLimit = async (
@@ -1375,9 +1379,7 @@ export function App(): React.JSX.Element {
                     })}
                   </ol>
                 )}
-                {restoreNotice.events === null ? (
-                  <p>{RESTORE_TEXT_PLAYBACK_UNAVAILABLE}</p>
-                ) : (
+                {restoreNotice.events === null ? null : (
                   <>
                     <button
                       type="button"

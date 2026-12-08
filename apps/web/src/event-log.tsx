@@ -97,6 +97,7 @@ export function TextOnlyEventLog({
         {entries.map((event, index) => (
           <li
             key={`${event.eventId}-${event.seq}-${index}`}
+            value={event.seq}
             data-event-id={event.eventId}
             data-event-seq={event.seq}
           >
