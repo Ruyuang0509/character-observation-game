@@ -61,7 +61,8 @@ export function personaScheduleShiftMinutes(level: number): number {
 }
 
 export function isAwake(character: CharacterState): boolean {
-  return character.status === "active";
+  return character.status === "active" &&
+    !/^aff_sleep_[a-z0-9_]+$/u.test(character.current_action?.affordance_id ?? "");
 }
 
 function distance(left: Position, right: Position): number {
@@ -134,15 +135,18 @@ function recentArrivalOrDeparture(
   if (actor === undefined) return undefined;
   for (const event of [...state.events].reverse()) {
     if (event.tick < state.world.sim_tick - 1) break;
-    if (event.actor_id === null || event.actor_id === actorId) continue;
+    if (event.type !== "action_completed" ||
+        event.payload["action_type"] !== "move_to" ||
+        event.actor_id === null || event.actor_id === actorId) continue;
     const other = characterById(state, event.actor_id);
     if (other === undefined) continue;
-    if (event.type === "action_completed" && event.payload["action_type"] === "move_to" &&
-        other.location_id === actor.location_id) {
-      return { kind: "came_home", other };
-    }
-    if (event.type !== "action_started" || event.payload["action_type"] !== "move_to") continue;
-    const rawPath = event.payload["path"];
+    const started = event.cause_event_ids
+      .map((causeId) => state.events.find((candidate) => candidate.event_id === causeId))
+      .find((candidate) =>
+        candidate?.type === "action_started" &&
+        candidate.actor_id === event.actor_id &&
+        candidate.payload["action_type"] === "move_to");
+    const rawPath = started?.payload["path"];
     if (!Array.isArray(rawPath) || rawPath.length < 2) continue;
     const path = rawPath.filter((value): value is Position =>
       typeof value === "object" && value !== null &&
@@ -150,9 +154,15 @@ function recentArrivalOrDeparture(
       typeof (value as { y?: unknown }).y === "number");
     const origin = path[0];
     const destination = path.at(-1);
-    if (origin !== undefined && destination !== undefined &&
-        locationAt(state, origin) === actor.location_id &&
-        locationAt(state, destination) !== actor.location_id) {
+    if (origin === undefined || destination === undefined) continue;
+    const originLocation = locationAt(state, origin);
+    const destinationLocation = locationAt(state, destination);
+    if (originLocation === undefined || destinationLocation === undefined ||
+        originLocation === destinationLocation) continue;
+    if (destinationLocation === actor.location_id) {
+      return { kind: "came_home", other };
+    }
+    if (originLocation === actor.location_id) {
       return { kind: "someone_left", other };
     }
   }
@@ -280,8 +290,8 @@ export function selectAmbientLine(
   const selected = lines[stableLineIndex(state, input.actorId, seq, lines.length)];
   if (selected === undefined) return undefined;
   const otherName = context.otherId === undefined ? "" : profileName(state, context.otherId);
-  const text = selected.text.replaceAll("{name}", otherName);
-  if (text.length > 60 || text.includes("{")) return undefined;
+  const text = selected.text.replaceAll("{name}", () => otherName);
+  if ([...text].length > 60 || text.includes("{")) return undefined;
   return {
     line_id: selected.line_id,
     slot: context.slot,

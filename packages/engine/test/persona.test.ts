@@ -9,9 +9,10 @@ import {
   brushPastCharacter,
   canonicalJson,
   createBuiltInSample,
+  createEngineState,
   createPersonaSetup,
-  exportPersonaBlindTranscript,
   greetingStyleTail,
+  isAwake,
   neutralPersonaSetup,
   personaContentHash,
   personaLevelMultiplier,
@@ -122,6 +123,42 @@ describe("rs_m7.1 persona setup and legacy isolation", () => {
     expect(actual.world).toEqual(expected.world);
     expect(actual.world.state_hash).toBe(stateHash(actual.world));
     expect(actual.runtime).toEqual(expected.runtime);
+  });
+
+  it("keeps current at rs_m7.1 without silently selecting it for new engine states", () => {
+    expect(CURRENT_RULESET_VERSION).toBe("rs_m7.1");
+    expect(createBuiltInSample("implicit-ruleset").runtime.rulesetVersion).toBe("rs_m6.3");
+
+    const source = createBuiltInSample("implicit-state-source", "rs_m6.3");
+    const implicit = createEngineState({
+      worldConfig: source.worldConfig,
+      profiles: source.profiles,
+      runId: "run_implicitruleset",
+      seed: "implicit-state",
+      characters: source.world.characters,
+      itemHolders: Object.fromEntries(source.world.items.map((item) => [item.item_id, item.holder])),
+    });
+    expect(implicit.runtime.rulesetVersion).toBe("rs_m6.3");
+    expect(implicit.personaSetup).toBeUndefined();
+  });
+
+  it("resolves roster packs independently from the world-specific opening hook", () => {
+    const source = createBuiltInSample("custom-world-packs", "rs_m6.3");
+    const custom = createEngineState({
+      worldConfig: { ...source.worldConfig, world_id: "wld_same_roster_other_world" },
+      profiles: source.profiles,
+      runId: "run_customworldpacks",
+      seed: "custom-world-packs",
+      characters: source.world.characters,
+      itemHolders: Object.fromEntries(source.world.items.map((item) => [item.item_id, item.holder])),
+      rulesetVersion: "rs_m7.1",
+    });
+    expect(custom.personaSetup?.packs.map((pack) => pack.character_id)).toEqual([
+      "chr_xiaoqing",
+      "chr_azhe",
+      "chr_wenwen",
+    ]);
+    expect(custom.personaSetup?.opening_hook).toBeNull();
   });
 });
 
@@ -251,6 +288,142 @@ describe("persona routine parameters", () => {
 });
 
 describe("ambient reactions and opening hook", () => {
+  it("treats an active character's ongoing bed action as asleep", () => {
+    const state = personaState();
+    const wenwen = state.world.characters.find((actor) => actor.character_id === "chr_wenwen");
+    expect(wenwen).toBeDefined();
+    if (wenwen === undefined) return;
+    expect(isAwake({
+      ...wenwen,
+      status: "active",
+      current_action: {
+        action_type: "interact_with",
+        target_id: "obj_bed_wenwen",
+        affordance_id: "aff_sleep_wenwen",
+        path: [{ ...wenwen.position }],
+        started_tick: state.world.sim_tick,
+        end_tick: state.world.sim_tick + 120,
+        interruptible: false,
+        started_event_id: "evt_000001",
+      },
+    })).toBe(false);
+  });
+
+  it("emits arrival and departure slots only after an actual location transition", () => {
+    const base = personaState();
+    const started = (path: readonly { x: number; y: number }[], seq = 1): CommittedEvent => ({
+      event_id: "evt_" + String(seq).padStart(6, "0"),
+      run_id: base.world.run_id,
+      seq,
+      state_version: seq,
+      tick: base.world.sim_tick,
+      type: "action_started",
+      actor_id: "chr_azhe",
+      payload: {
+        action_type: "move_to",
+        target_id: "loc_living",
+        path,
+        end_tick: base.world.sim_tick + 1,
+        reserved_object_ids: [],
+      },
+      source: "rule",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: [],
+      log_text: "移動。",
+    });
+    const completed = (causeId: string, seq = 2): CommittedEvent => ({
+      event_id: "evt_" + String(seq).padStart(6, "0"),
+      run_id: base.world.run_id,
+      seq,
+      state_version: seq,
+      tick: base.world.sim_tick,
+      type: "action_completed",
+      actor_id: "chr_azhe",
+      payload: { action_type: "move_to", target_id: "loc_living" },
+      source: "rule",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [causeId],
+      perceived_by: [],
+      log_text: "抵達。",
+    });
+    const input = {
+      actorId: "chr_xiaoqing",
+      path: [{ x: 13, y: 9 }],
+      output: { action_type: "wait" as const, target_id: "chr_xiaoqing", affordance_id: "none" },
+      routine: false,
+    };
+    const placeAzhe = (state: EngineState, locationId: string, position: { x: number; y: number }) => ({
+      ...state,
+      world: {
+        ...state.world,
+        characters: state.world.characters.map((actor) => actor.character_id === "chr_xiaoqing"
+          ? { ...actor, location_id: "loc_living", position: { x: 13, y: 9 }, current_action: null }
+          : actor.character_id === "chr_azhe"
+            ? { ...actor, location_id: locationId, position, current_action: null }
+            : { ...actor, status: "away" as const, current_action: null }) as WorldState["characters"],
+      },
+    });
+
+    const sameRoomStart = started([{ x: 13, y: 9 }, { x: 14, y: 9 }]);
+    const sameRoom = placeAzhe({
+      ...base,
+      events: [sameRoomStart, completed(sameRoomStart.event_id)],
+    }, "loc_living", { x: 14, y: 9 });
+    expect(selectAmbientLine(sameRoom, input)).toBeUndefined();
+
+    const leavingStart = started([{ x: 13, y: 9 }, { x: 6, y: 9 }]);
+    const notLeftYet = placeAzhe({ ...base, events: [leavingStart] }, "loc_living", { x: 13, y: 9 });
+    expect(selectAmbientLine(notLeftYet, input)).toBeUndefined();
+
+    const left = placeAzhe({
+      ...base,
+      events: [leavingStart, completed(leavingStart.event_id)],
+    }, "loc_kitchen", { x: 6, y: 9 });
+    expect(selectAmbientLine(left, input)?.slot).toBe("someone_left");
+
+    const arrivingStart = started([{ x: 6, y: 9 }, { x: 13, y: 9 }]);
+    const arrived = placeAzhe({
+      ...base,
+      events: [arrivingStart, completed(arrivingStart.event_id)],
+    }, "loc_living", { x: 13, y: 9 });
+    expect(selectAmbientLine(arrived, input)?.slot).toBe("came_home");
+  });
+
+  it("substitutes names literally and enforces the resolved limit in Unicode code points", () => {
+    const packs = JSON.parse(JSON.stringify(
+      BUILT_IN_PERSONA_SETUP.packs,
+    )) as PersonaSetup["packs"];
+    const xiaoqing = packs.find((pack) => pack.character_id === "chr_xiaoqing");
+    expect(xiaoqing).toBeDefined();
+    if (xiaoqing === undefined) return;
+    xiaoqing.reactions.brush_past_familiar = xiaoqing.reactions.brush_past_familiar.map((line) => ({
+      ...line,
+      text: "看向{name}",
+    })) as typeof xiaoqing.reactions.brush_past_familiar;
+    const setup = createPersonaSetup(packs, BUILT_IN_PERSONA_SETUP.opening_hook);
+    const input = {
+      actorId: "chr_xiaoqing",
+      path: [{ x: 16, y: 9 }, { x: 16, y: 10 }, { x: 16, y: 11 }],
+      output: { action_type: "move_to" as const, target_id: "loc_living", affordance_id: "none" },
+      routine: true,
+    };
+    const named = (name: string): EngineState => {
+      const state = personaState(setup);
+      return {
+        ...state,
+        profiles: state.profiles.map((profile) => profile.character_id === "chr_azhe"
+          ? { ...profile, name }
+          : profile),
+      };
+    };
+    expect(selectAmbientLine(named("$&"), input)?.text).toBe("看向$&");
+    const astralName = "😀".repeat(31);
+    expect(selectAmbientLine(named(astralName), input)?.text).toBe("看向" + astralName);
+  });
+
   it("selects ambient text without changing rng state and omits it from log text", () => {
     const state = personaState();
     const rngBefore = state.world.rng_state;
@@ -423,6 +596,72 @@ describe("ambient reactions and opening hook", () => {
       event.payload["phase"] === undefined)).toHaveLength(1);
   });
 
+  it("keeps a non-package waiting hook on its committed template, location, and delivery cooldown", () => {
+    const template = {
+      template_id: "env_bathroom_ping",
+      label: "浴室傳來聲響",
+      weight: 1,
+      cooldown_ticks: 90,
+      location_id: "loc_bathroom",
+    };
+    const setup = createPersonaSetup(BUILT_IN_PERSONA_SETUP.packs, {
+      template_id: template.template_id,
+      due_within_ticks: 30,
+    });
+    const base = createBuiltInSample("non-package-hook", "rs_m7.1", { personaSetup: setup });
+    const empty = withStateHash({
+      ...base,
+      worldConfig: {
+        ...base.worldConfig,
+        event_deck: [...base.worldConfig.event_deck, template],
+      },
+      world: {
+        ...base.world,
+        characters: base.world.characters.map((actor) => ({
+          ...actor,
+          status: "away" as const,
+          current_action: null,
+        })) as WorldState["characters"],
+      },
+    });
+    const delivered = advance(empty, 1, new SeededRng(empty.world.rng_state)).newState;
+    const source = delivered.events.find((event) =>
+      event.type === "environment_event" &&
+      event.payload["template_id"] === template.template_id &&
+      event.payload["phase"] === undefined);
+    expect(source).toBeDefined();
+    const deadline = delivered.world.environment.next_director_tick;
+    expect(deadline).toBe((source?.tick ?? 0) + template.cooldown_ticks);
+
+    const discovered = withStateHash({
+      ...delivered,
+      world: {
+        ...delivered.world,
+        characters: delivered.world.characters.map((actor) => actor.character_id === "chr_xiaoqing"
+          ? {
+              ...actor,
+              status: "active" as const,
+              location_id: "loc_bathroom",
+              position: { x: 17, y: 1 },
+              current_action: null,
+            }
+          : actor) as WorldState["characters"],
+      },
+    });
+    const noticed = advance(discovered, 1, new SeededRng(discovered.world.rng_state)).newState;
+    const notice = noticed.events.find((event) => event.payload["phase"] === "noticed");
+    expect(notice).toMatchObject({
+      payload: {
+        template_id: template.template_id,
+        kind: template.template_id,
+        location_id: "loc_bathroom",
+      },
+      cause_event_ids: [source?.event_id],
+      perceived_by: ["chr_xiaoqing"],
+    });
+    expect(noticed.world.environment.next_director_tick).toBe(deadline);
+  });
+
   it("is deterministic across whole, single, irregular, and serialized segments", () => {
     const run = (chunks: readonly number[], serializeAt = -1): EngineState => {
       let state = createBuiltInSample("persona-segmentation", "rs_m7.1");
@@ -454,31 +693,4 @@ describe("ambient reactions and opening hook", () => {
     }
   });
 
-  it("exports deterministic blind transcripts with and without ambient reactions", () => {
-    const initial = createBuiltInSample("persona-blind-export", "rs_m7.1");
-    const state = advance(initial, 60, new SeededRng(initial.world.rng_state)).newState;
-    const withLines = exportPersonaBlindTranscript(state, {
-      startTick: initial.world.sim_tick,
-      endTick: initial.world.sim_tick + 60,
-    });
-    expect(exportPersonaBlindTranscript(state, {
-      startTick: initial.world.sim_tick,
-      endTick: initial.world.sim_tick + 60,
-    })).toEqual(withLines);
-    const serialized = JSON.stringify(withLines);
-    for (const profile of state.profiles) {
-      expect(serialized).not.toContain(profile.character_id);
-      expect(serialized).not.toContain(profile.name);
-    }
-    expect(serialized).not.toMatch(/(?:evt|loc|obj|aff|run)_[A-Za-z0-9_]+/u);
-
-    const withoutLines = exportPersonaBlindTranscript(state, {
-      startTick: initial.world.sim_tick,
-      endTick: initial.world.sim_tick + 60,
-      includeAmbientLines: false,
-    });
-    expect(withoutLines.includes_ambient_lines).toBe(false);
-    expect(withoutLines.tracks.every((track) =>
-      track.entries.every((entry) => entry.ambient_line === undefined))).toBe(true);
-  });
 });

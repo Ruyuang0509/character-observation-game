@@ -4143,6 +4143,12 @@
             "mock"
           ]
         },
+        "ruleset_version": {
+          "enum": [
+            "rs_m6.3",
+            "rs_m7.1"
+          ]
+        },
         "starts": {
           "type": "array",
           "items": {

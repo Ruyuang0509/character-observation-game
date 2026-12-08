@@ -2207,6 +2207,28 @@
       "http_expectation": { "status": null, "body": "not-applicable" },
       "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER" },
       "first_semantic_error": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"
+    },
+    {
+      "path": "23-create-run-ruleset.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": [],
+      "evidence_paths": ["/ruleset_version"],
+      "run": "create-run-ruleset",
+      "operation_order": 1,
+      "http_expectation": { "status": 201, "body": "CreateRunResponse" },
+      "semantic_expectation": { "result": "pass", "category": "accepted", "code": null }
+    },
+    {
+      "path": "negative/23-create-run-unknown-ruleset.json",
+      "definition": "CreateRunRequest",
+      "schema_expectation": { "result": "invalid", "error_location": "/ruleset_version" },
+      "precondition_paths": ["23-create-run-ruleset.json"],
+      "evidence_paths": ["/ruleset_version"],
+      "run": "create-run-ruleset",
+      "operation_order": 2,
+      "http_expectation": { "status": 422, "body": "ErrorResponse" },
+      "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "RULESET_VERSION_UNKNOWN" }
     }
   ]
 }

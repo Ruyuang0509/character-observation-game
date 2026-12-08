@@ -65,6 +65,20 @@ function readExample(path: string): any {
 }
 
 describe("cog.v1 revision 1.2 contracts", () => {
+  it("accepts only the two rulesets available to new-run opt-in", () => {
+    const base = readExample("09-run-starts-omitted.json");
+    for (const rulesetVersion of ["rs_m6.3", "rs_m7.1"] as const) {
+      expect(validateContract("CreateRunRequest", {
+        ...base,
+        ruleset_version: rulesetVersion,
+      }), rulesetVersion).toBe(true);
+    }
+    expect(validateContract("CreateRunRequest", {
+      ...base,
+      ruleset_version: "rs_future.1",
+    })).toBe(false);
+  });
+
   it.each(revision12Cases)(
     "checks %s against %s with Ajv",
     (path, definition, expectedResult) => {

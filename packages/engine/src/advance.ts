@@ -995,9 +995,9 @@ function actionHasArrived(draft: EngineState, actorId: string): boolean {
     ownsObject;
 }
 
-const PACKAGE_WITNESS_TARGET = 2;
+const OPENING_WITNESS_TARGET = 2;
 
-function emitPackagePerceivedTriggers(
+function emitDirectorPerceivedTriggers(
   draft: MutableEngineState,
   event: CommittedEvent,
 ): void {
@@ -1020,7 +1020,7 @@ function emitPackagePerceivedTriggers(
  * delivery may wait for a witness, so another clock edge cannot replace its
  * cause id. Only characters actually in the location perceive the event.
  */
-function dealDuePackageEvent(draft: MutableEngineState): void {
+function dealDueDirectorEvent(draft: MutableEngineState): void {
   if (typeof draft.world.environment.flags["package_waiting_event_id"] === "string") return;
   const openingHook = draft.runtime.rulesetVersion === "rs_m7.1"
     ? draft.personaSetup?.opening_hook
@@ -1076,7 +1076,23 @@ function dealDuePackageEvent(draft: MutableEngineState): void {
     };
   }
   writeMemoriesForEvent(draft, event);
-  emitPackagePerceivedTriggers(draft, event);
+  emitDirectorPerceivedTriggers(draft, event);
+}
+
+function waitingDirectorEvent(draft: EngineState): {
+  readonly sourceEventId: string;
+  readonly template: EngineState["worldConfig"]["event_deck"][number];
+  readonly locationId: string;
+} | undefined {
+  const sourceEventId = draft.world.environment.flags["package_waiting_event_id"];
+  if (typeof sourceEventId !== "string") return undefined;
+  const source = draft.events.find((event) =>
+    event.event_id === sourceEventId && event.type === "environment_event");
+  const templateId = source?.payload["template_id"];
+  const locationId = source?.payload["location_id"];
+  if (typeof templateId !== "string" || typeof locationId !== "string") return undefined;
+  const template = draft.worldConfig.event_deck.find((entry) => entry.template_id === templateId);
+  return template === undefined ? undefined : { sourceEventId, template, locationId };
 }
 
 /**
@@ -1084,20 +1100,18 @@ function dealDuePackageEvent(draft: MutableEngineState): void {
  * character, with stable actor-id tie breaking, walks to the genkan. This is
  * not dramatic work; perception is emitted only after arrival.
  */
-function summonWaitingPackageWitness(
+function summonWaitingDirectorWitness(
   draft: MutableEngineState,
   rng: SeededRng,
 ): SeededRng {
-  if (typeof draft.world.environment.flags["package_waiting_event_id"] !== "string") return rng;
-  const template = draft.worldConfig.event_deck.find((entry) =>
-    entry.template_id === "env_package_arrives");
-  if (template === undefined || template.location_id === undefined) return rng;
+  const waiting = waitingDirectorEvent(draft);
+  if (waiting === undefined) return rng;
 
   let currentRng = rng;
-  while (charactersInLocation(draft, template.location_id).length +
+  while (charactersInLocation(draft, waiting.locationId).length +
       Object.values(draft.runtime.inFlight).filter((action) =>
-        action.targetLocationId === template.location_id).length <
-      PACKAGE_WITNESS_TARGET) {
+        action.targetLocationId === waiting.locationId).length <
+      OPENING_WITNESS_TARGET) {
     const candidates = [...draft.world.characters]
       // Urgent needs keep their higher behaviour-tree priority. The knock only
       // redirects someone who would otherwise choose scheduled routine work.
@@ -1108,7 +1122,7 @@ function summonWaitingPackageWitness(
         selected: selectRoutineToLocation(
           draft,
           character.character_id,
-          template.location_id ?? "",
+          waiting.locationId,
           currentRng,
         ),
       }))
@@ -1128,18 +1142,15 @@ function summonWaitingPackageWitness(
 }
 
 /** Emits the first actual perception when an unwitnessed delivery is found. */
-function noticeWaitingPackage(draft: MutableEngineState): void {
-  const sourceEventId = draft.world.environment.flags["package_waiting_event_id"];
-  if (typeof sourceEventId !== "string") return;
-  const template = draft.worldConfig.event_deck.find((entry) =>
-    entry.template_id === "env_package_arrives");
-  if (template === undefined || template.location_id === undefined) return;
-  const witnesses = charactersInLocation(draft, template.location_id)
+function noticeWaitingDirectorEvent(draft: MutableEngineState): void {
+  const waiting = waitingDirectorEvent(draft);
+  if (waiting === undefined) return;
+  const witnesses = charactersInLocation(draft, waiting.locationId)
     .sort((left, right) => left.localeCompare(right));
   if (witnesses.length === 0) return;
   const inboundWitnesses = Object.entries(draft.runtime.inFlight).filter(([actorId, action]) =>
-    !witnesses.includes(actorId) && action.targetLocationId === template.location_id);
-  if (witnesses.length < PACKAGE_WITNESS_TARGET && inboundWitnesses.length > 0) return;
+    !witnesses.includes(actorId) && action.targetLocationId === waiting.locationId);
+  if (witnesses.length < OPENING_WITNESS_TARGET && inboundWitnesses.length > 0) return;
 
   const { package_waiting_event_id: _noticed, ...flags } =
     draft.world.environment.flags;
@@ -1147,10 +1158,12 @@ function noticeWaitingPackage(draft: MutableEngineState): void {
     ...draft.world,
     environment: {
       ...draft.world.environment,
-      next_director_tick: Math.max(
-        draft.world.environment.next_director_tick,
-        draft.world.sim_tick + template.cooldown_ticks,
-      ),
+      // Historical rules restarted the package cooldown on notice. Preserve
+      // those sealed hashes; rs_m7.1 keeps the deadline established when its
+      // opening delivery was committed.
+      ...(draft.runtime.rulesetVersion === "rs_m7.1"
+        ? {}
+        : { next_director_tick: draft.world.sim_tick + waiting.template.cooldown_ticks }),
       flags,
     },
   };
@@ -1158,33 +1171,31 @@ function noticeWaitingPackage(draft: MutableEngineState): void {
     type: "environment_event",
     actorId: null,
     payload: {
-      kind: template.template_id,
-      template_id: template.template_id,
-      location_id: template.location_id,
+      kind: waiting.template.template_id,
+      template_id: waiting.template.template_id,
+      location_id: waiting.locationId,
       phase: "noticed",
     },
     source: "director",
-    causeEventIds: [sourceEventId],
+    causeEventIds: [waiting.sourceEventId],
     perceivedBy: witnesses,
     logText: witnesses.length === 1
-      ? profileName(draft, witnesses[0] ?? "") + "注意到" + template.label + "。"
-      : template.label + "被看見了。",
+      ? profileName(draft, witnesses[0] ?? "") + "注意到" + waiting.template.label + "。"
+      : waiting.template.label + "被看見了。",
   });
   writeMemoriesForEvent(draft, event);
-  emitPackagePerceivedTriggers(draft, event);
+  emitDirectorPerceivedTriggers(draft, event);
 }
 
-function isHoldingForPackageWitness(
+function isHoldingForDirectorWitness(
   draft: EngineState,
   actorId: string,
 ): boolean {
-  if (typeof draft.world.environment.flags["package_waiting_event_id"] !== "string") return false;
-  const template = draft.worldConfig.event_deck.find((entry) =>
-    entry.template_id === "env_package_arrives");
+  const waiting = waitingDirectorEvent(draft);
   const actor = characterById(draft, actorId);
-  if (template?.location_id === undefined || actor?.location_id !== template.location_id) return false;
+  if (waiting === undefined || actor?.location_id !== waiting.locationId) return false;
   return Object.entries(draft.runtime.inFlight).some(([otherActorId, action]) =>
-    otherActorId !== actorId && action.targetLocationId === template.location_id);
+    otherActorId !== actorId && action.targetLocationId === waiting.locationId);
 }
 
 export function advance(
@@ -1221,9 +1232,9 @@ export function advance(
         completeAction(draft, actorId);
       }
     }
-    dealDuePackageEvent(draft);
-    currentRng = summonWaitingPackageWitness(draft, currentRng);
-    noticeWaitingPackage(draft);
+    dealDueDirectorEvent(draft);
+    currentRng = summonWaitingDirectorWitness(draft, currentRng);
+    noticeWaitingDirectorEvent(draft);
     for (const character of [...draft.world.characters]
       .sort((left, right) => left.character_id.localeCompare(right.character_id))) {
       if (character.current_action !== null || character.status !== "active") continue;
@@ -1275,7 +1286,7 @@ export function advance(
       }
       // A waiting co-witness is below reply deadlines and urgent needs in the
       // behaviour tree. It may hold only otherwise-scheduled routine work.
-      if (isHoldingForPackageWitness(draft, character.character_id) &&
+      if (isHoldingForDirectorWitness(draft, character.character_id) &&
           Object.values(character.needs).every((need) => need <= 85)) continue;
       currentRng = startRoutine(draft, character.character_id, currentRng);
     }

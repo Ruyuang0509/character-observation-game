@@ -28,16 +28,6 @@ export function personaActivityCategory(payload: Readonly<Record<string, unknown
   return actionType;
 }
 
-function terminalTick(
-  events: readonly CommittedEvent[],
-  started: CommittedEvent,
-): number | undefined {
-  return events.find((event) =>
-    event.tick >= started.tick &&
-    (event.type === "action_completed" || event.type === "action_interrupted") &&
-    (event.cause_event_ids as readonly string[]).includes(started.event_id))?.tick;
-}
-
 export function activitySegmentsForWindow(
   state: Pick<EngineState, "events" | "profiles">,
   start: number,
@@ -49,54 +39,66 @@ export function activitySegmentsForWindow(
   const result: ActivitySegment[] = [];
   for (const profile of state.profiles) {
     const actorId = profile.character_id;
-    const starts = state.events
+    const events = state.events
       .filter((event) =>
-        event.type === "action_started" &&
         event.actor_id === actorId &&
         event.tick < end &&
-        typeof event.payload["end_tick"] === "number" &&
-        event.payload["end_tick"] > start)
+        (event.type === "action_started" ||
+          event.type === "action_completed" ||
+          event.type === "action_interrupted"))
       .sort((left, right) => left.tick - right.tick || left.seq - right.seq);
     let cursor = start;
-    for (const [index, event] of starts.entries()) {
-      const from = Math.max(start, event.tick, cursor);
-      if (from > cursor) {
-        result.push({
-          actorId,
-          from: cursor,
-          to: from,
-          category: "idle",
-          startedEventId: null,
-        });
+    let active: {
+      readonly event: CommittedEvent;
+      readonly rawEnd: number;
+    } | undefined;
+
+    const push = (
+      from: number,
+      to: number,
+      category: string,
+      startedEventId: string | null,
+    ): void => {
+      if (to <= from) return;
+      result.push({ actorId, from, to, category, startedEventId });
+    };
+    const advanceCursor = (requestedBoundary: number): void => {
+      const boundary = Math.min(end, Math.max(start, requestedBoundary));
+      if (boundary <= cursor) return;
+      if (active !== undefined) {
+        const activeEnd = Math.min(boundary, active.rawEnd);
+        push(
+          cursor,
+          activeEnd,
+          personaActivityCategory(active.event.payload),
+          active.event.event_id,
+        );
+        cursor = activeEnd;
+        if (active.rawEnd <= boundary) active = undefined;
       }
-      const next = starts[index + 1];
-      const rawEnd = Number(event.payload["end_tick"]);
-      const to = Math.min(
-        end,
-        rawEnd,
-        terminalTick(state.events, event) ?? rawEnd,
-        next?.tick ?? end,
-      );
-      if (to > from) {
-        result.push({
-          actorId,
-          from,
-          to,
-          category: personaActivityCategory(event.payload),
-          startedEventId: event.event_id,
-        });
-        cursor = to;
+      if (cursor < boundary) {
+        push(cursor, boundary, "idle", null);
+        cursor = boundary;
       }
+    };
+
+    for (const event of events) {
+      advanceCursor(event.tick);
+      if (event.type === "action_started") {
+        const rawEnd = event.payload["end_tick"];
+        if (typeof rawEnd !== "number" || rawEnd <= event.tick) {
+          active = undefined;
+          continue;
+        }
+        // A new action is the actor's authoritative trajectory even when the
+        // preceding interruption cites a different causal event. Environment
+        // reroutes are deliberately absent from this actor-local sweep.
+        active = { event, rawEnd };
+        continue;
+      }
+      active = undefined;
     }
-    if (cursor < end) {
-      result.push({
-        actorId,
-        from: cursor,
-        to: end,
-        category: "idle",
-        startedEventId: null,
-      });
-    }
+    advanceCursor(end);
   }
   return result;
 }

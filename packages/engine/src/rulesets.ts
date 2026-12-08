@@ -1,4 +1,6 @@
 export const CURRENT_RULESET_VERSION = "rs_m7.1" as const;
+/** New runs remain on the pre-persona rules until callers explicitly opt in. */
+export const DEFAULT_CREATE_RULESET_VERSION = "rs_m6.3" as const;
 
 export type RulesetVersion =
   | "rs_core.1"

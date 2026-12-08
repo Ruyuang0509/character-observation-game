@@ -1,0 +1,52 @@
+{
+  "world_config": {
+    "schema_version": "cog.v1",
+    "world_id": "wld_ruleset_contract",
+    "content_version": "ruleset.1",
+    "scene_template_version": "ruleset_scene.1",
+    "title": "規則版本測試屋",
+    "setting_summary": "測試建局時明確選擇規則版本。",
+    "world_rules": [],
+    "scene": {
+      "scene_id": "scn_ruleset_contract",
+      "grid": { "width": 4, "height": 4, "blocked_tiles": [] },
+      "locations": [
+        {
+          "location_id": "loc_shared",
+          "name": "共用空間",
+          "bounds": { "x": 0, "y": 0, "w": 4, "h": 4 },
+          "connects_to": [],
+          "room_kind": "shared"
+        }
+      ],
+      "objects": []
+    },
+    "items": [],
+    "time": { "start_tick": 10, "ticks_per_tile": 1 },
+    "opening_situation": "角色正在共用空間。",
+    "initial_relationships": [],
+    "event_deck": []
+  },
+  "profiles": [
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_ruleset_tester",
+      "profile_version": 1,
+      "name": "測試者",
+      "summary": "用於規則版本契約測試。",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "ruleset_tester",
+      "locked": true
+    }
+  ],
+  "seed": "5f2c9a7e13b40d68",
+  "scheduler_mode": "paid",
+  "ruleset_version": "rs_m7.1"
+}

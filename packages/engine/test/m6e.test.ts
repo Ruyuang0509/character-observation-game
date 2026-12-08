@@ -40,6 +40,8 @@ import {
   withCommittedDramaticTrigger,
 } from "./helpers.js";
 
+const M6E_RULESETS = ["rs_m6.3", "rs_m7.1"] as const;
+
 function isolatedKitchen(
   hunger: number,
   fun = 0,
@@ -248,8 +250,8 @@ describe("M6-E rules-only routine selection", () => {
     })).toThrow(/does not match pending work/u);
   });
 
-  it("crosses the former 30-minute boundaries using rules and creates no idle work", () => {
-    const base = createBuiltInSample("m6e-no-idle", "rs_m6.3");
+  it.each(M6E_RULESETS)("crosses the former 30-minute boundaries using rules and creates no idle work under %s", (rulesetVersion) => {
+    const base = createBuiltInSample("m6e-no-idle", rulesetVersion);
     const progressed = advance(base, 61, new SeededRng(base.world.rng_state));
 
     expect(progressed.events.some((event) => event.type === "action_started" && event.source === "rule"))
@@ -263,8 +265,8 @@ describe("M6-E rules-only routine selection", () => {
       .toBe(false);
   });
 
-  it("reaches a witnessed, cause-backed dramatic trigger within 600 ticks", () => {
-    let state = createBuiltInSample(undefined, "rs_m6.3");
+  it.each(M6E_RULESETS)("reaches a witnessed, cause-backed dramatic trigger within 600 ticks under %s", (rulesetVersion) => {
+    let state = createBuiltInSample(undefined, rulesetVersion);
     const initialTick = state.world.sim_tick;
     const triggers = new Map<string, typeof state.pendingDecisions[number]>();
     let firstPackageTrigger: typeof state.pendingDecisions[number] | undefined;
@@ -332,8 +334,8 @@ describe("M6-E rules-only routine selection", () => {
     });
   });
 
-  it("keeps one unwitnessed package across multiple cooldowns without dramatic work", () => {
-    const base = createBuiltInSample("m6e-empty-genkan", "rs_m6.3");
+  it.each(M6E_RULESETS)("keeps one unwitnessed package across multiple cooldowns without dramatic work under %s", (rulesetVersion) => {
+    const base = createBuiltInSample("m6e-empty-genkan", rulesetVersion);
     const packageTemplate = base.worldConfig.event_deck.find((entry) =>
       entry.template_id === "env_package_arrives");
     expect(packageTemplate).toBeDefined();
@@ -382,8 +384,8 @@ describe("M6-E rules-only routine selection", () => {
     expect(Object.keys(stayedEmpty.newState.runtime.decisions)).toEqual([]);
   });
 
-  it("lets reply deadlines and urgent needs outrank waiting for a co-witness", () => {
-    const base = createBuiltInSample("m6e-package-priority", "rs_m6.3");
+  it.each(M6E_RULESETS)("lets reply deadlines and urgent needs outrank waiting for a co-witness under %s", (rulesetVersion) => {
+    const base = createBuiltInSample("m6e-package-priority", rulesetVersion);
     const allAway = withStateHash({
       ...base,
       world: {
@@ -823,8 +825,8 @@ describe("M6-E nod and deterministic stepping", () => {
     expect(isDecisionStale(progressed.newState, record, "talk_to")).toBe(staleBefore);
   });
 
-  it("keeps events and world content equivalent across whole, split, and save/load advances", () => {
-    const initial = createBuiltInSample("m6e-split-advance", "rs_m6.3");
+  it.each(M6E_RULESETS)("keeps events and world content equivalent across whole, split, and save/load advances under %s", (rulesetVersion) => {
+    const initial = createBuiltInSample("m6e-split-advance", rulesetVersion);
     const prepared = withCommittedDramaticTrigger(initial, "chr_xiaoqing");
     const base = prepared.state;
     expect(base.world.state_version).toBe(initial.world.state_version + 1);
@@ -919,8 +921,8 @@ describe("M6-E nod and deterministic stepping", () => {
     }
   });
 
-  it("moves a fresh sample identically in one 240-tick batch and 240 single ticks", () => {
-    const initial = createBuiltInSample(undefined, "rs_m6.3");
+  it.each(M6E_RULESETS)("moves a fresh sample identically in one 240-tick batch and 240 single ticks under %s", (rulesetVersion) => {
+    const initial = createBuiltInSample(undefined, rulesetVersion);
     const startingPositions = Object.fromEntries(initial.world.characters.map((actor) => [
       actor.character_id,
       actor.position,

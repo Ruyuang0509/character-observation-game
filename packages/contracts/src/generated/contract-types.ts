@@ -8545,6 +8545,7 @@ export interface CreateRunRequest {
       ];
   seed?: string;
   scheduler_mode?: "paid" | "mock";
+  ruleset_version?: "rs_m6.3" | "rs_m7.1";
   /**
    * @minItems 1
    * @maxItems 8

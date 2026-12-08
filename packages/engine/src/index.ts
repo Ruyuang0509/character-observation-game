@@ -55,13 +55,6 @@ export {
   type ActivitySegment,
 } from "./persona-js-gate.js";
 export {
-  exportPersonaBlindTranscript,
-  type BlindTranscriptEntry,
-  type BlindTranscriptTrack,
-  type PersonaBlindTranscript,
-  type PersonaBlindTranscriptOptions,
-} from "./persona-transcript.js";
-export {
   buildDecisionContext,
   issueDecision,
   legalActionsFor,
@@ -138,6 +131,7 @@ export {
 } from "./plan-chain.js";
 export {
   CURRENT_RULESET_VERSION,
+  DEFAULT_CREATE_RULESET_VERSION,
   RULESETS,
   isRulesetVersion,
   rulesetParameters,

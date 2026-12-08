@@ -8,10 +8,10 @@ import type {
 } from "@cog/contracts";
 
 import { canonicalJson, EMPTY_EVENT_CHAIN_HASH, sha256, type CanonicalJsonValue } from "./hash.js";
-import { createPersonaSetup } from "./persona-content.js";
+import { personaSetupForProfiles } from "./persona-content.js";
 import { initialPlanCompleteBudget } from "./plan-chain.js";
 import { SeededRng } from "./rng.js";
-import { CURRENT_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
+import { DEFAULT_CREATE_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
 import type { CreateStateOptions, EngineState } from "./types.js";
 
 export function cloneState(state: EngineState): EngineState {
@@ -30,10 +30,10 @@ export function withStateHash(state: EngineState): EngineState {
 }
 
 export function createEngineState(options: CreateStateOptions): EngineState {
-  const rulesetVersion = options.rulesetVersion ?? CURRENT_RULESET_VERSION;
+  const rulesetVersion = options.rulesetVersion ?? DEFAULT_CREATE_RULESET_VERSION;
   const personaSetup = rulesetVersion === "rs_m7.1"
     ? JSON.parse(JSON.stringify(
-        options.personaSetup ?? createPersonaSetup([], null),
+        options.personaSetup ?? personaSetupForProfiles(options.profiles, null),
       )) as NonNullable<EngineState["personaSetup"]>
     : undefined;
   const rng = new SeededRng(options.seed);

@@ -61,7 +61,7 @@ import {
   BUILT_IN_PROFILES,
   BUILT_IN_OPENING_HOOK,
   BUILT_IN_WORLD_CONFIG,
-  CURRENT_RULESET_VERSION,
+  DEFAULT_CREATE_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
   SeededRng,
   ResumeEvidenceError,
@@ -211,8 +211,6 @@ export interface ServerClock {
 
 export interface ServerOptions {
   readonly databasePath?: string;
-  /** Overrides the ruleset used for newly created runs; omitted in production. */
-  readonly defaultRulesetVersion?: RulesetVersion;
   readonly databaseMigrationHooks?: DatabaseMigrationHooks;
   readonly clock?: ServerClock;
   readonly leaseSeconds?: number;
@@ -1032,7 +1030,7 @@ function createLegacyInitialState(
   body: CreateRunBody,
   runId: string,
   seed: string,
-  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  rulesetVersion: RulesetVersion = DEFAULT_CREATE_RULESET_VERSION,
   personaSetup?: NonNullable<EngineState["personaSetup"]>,
 ): EngineState {
   if (usesBuiltInInitializer(body)) {
@@ -1097,7 +1095,7 @@ function createInitialState(
   body: CreateRunBody,
   runId: string,
   seed: string,
-  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  rulesetVersion: RulesetVersion = DEFAULT_CREATE_RULESET_VERSION,
   personaSetup?: NonNullable<EngineState["personaSetup"]>,
 ): InitialRunState {
   validateRunProfileReferences(body.world_config, body.profiles);
@@ -1171,6 +1169,31 @@ function createInitialState(
     }),
     initialStarts: resolved,
   };
+}
+
+function assertCreatePersonaSetup(state: EngineState): void {
+  if (state.runtime.rulesetVersion !== "rs_m7.1") return;
+  if (state.personaSetup === undefined) {
+    throw new AppError("SCHEMA_INVALID", {
+      violations: [{
+        code: "FIELD_COMBINATION",
+        path: "/ruleset_version",
+        detail: "rs_m7.1 requires a sealed persona setup.",
+      }],
+    });
+  }
+  const issues = personaSetupIssues(state.personaSetup, {
+    profiles: state.profiles,
+    worldConfig: state.worldConfig,
+  });
+  if (issues.length === 0) return;
+  throw new AppError("SCHEMA_INVALID", {
+    violations: issues.slice(0, 20).map((issue) => ({
+      code: "FIELD_COMBINATION" as const,
+      path: issue.path,
+      detail: issue.detail,
+    })),
+  });
 }
 
 function createRunFieldError(error: unknown): never {
@@ -1335,8 +1358,8 @@ function publishedPendingDecisions(state: EngineState): PendingDecision[] {
   // rs_m7.1 idle work is resolved entirely by the rule scheduler. Publishing
   // it as leaseable work would make a client ask /decisions for a trigger the
   // server intentionally cannot lease, producing a spurious 204. Publish the
-  // highest-priority dramatic turn only; its commit publishes the next one,
-  // so one actor cannot invalidate a concurrently advertised fresh context.
+  // highest-priority dramatic turn for every actor. A commit can invalidate a
+  // later turn for the same actor, but must not hide an independent witness.
   if (state.runtime.rulesetVersion !== "rs_m7.1") return ready;
   const actorIds = [...new Set(
     ready.filter(isDramaticPendingDecision).map((pending) => pending.actor_id),
@@ -1347,8 +1370,7 @@ function publishedPendingDecisions(state: EngineState): PendingDecision[] {
   }).sort((left, right) =>
     PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
     left.not_before_tick - right.not_before_tick ||
-    left.actor_id.localeCompare(right.actor_id))
-    .slice(0, 1);
+    left.actor_id.localeCompare(right.actor_id));
   return published;
 }
 
@@ -1452,20 +1474,21 @@ function isVersionedRevision(
 
 function assertPersonaSnapshot(snapshot: SaveSnapshot): void {
   const personaRules = snapshot.versions.ruleset_version === "rs_m7.1";
-  if (!personaRules) {
-    if (snapshot.versions.contract_revision === "1.2" ||
-        snapshot.persona_setup !== undefined ||
-        snapshot.versions.persona_setup_hash !== undefined) {
-      versionMismatch("/versions/contract_revision", "舊規則版本不可攜帶 persona 1.2 封存。");
-    }
+  const personaRevision = snapshot.versions.contract_revision === "1.2";
+  const hasPersonaFields = snapshot.persona_setup !== undefined ||
+    snapshot.versions.persona_setup_hash !== undefined;
+  if (!personaRules && !personaRevision && !hasPersonaFields) {
     return;
   }
-  if (snapshot.versions.contract_revision !== "1.2") {
+  if (personaRules && !personaRevision) {
     versionMismatch("/versions/contract_revision", "rs_m7.1 存檔必須標記契約修訂 1.2。");
+  }
+  if (!personaRules && !personaRevision) {
+    versionMismatch("/versions/contract_revision", "persona 封存欄位必須標記契約修訂 1.2。");
   }
   const setup = snapshot.persona_setup;
   if (setup === undefined) {
-    versionMismatch("/persona_setup", "rs_m7.1 存檔缺少 persona 封存。");
+    versionMismatch("/persona_setup", "persona 1.2 封存缺少 persona_setup。");
   }
   if (snapshot.versions.persona_setup_hash !== setup.content_hash) {
     versionMismatch("/versions/persona_setup_hash", "persona 封存雜湊索引不一致。");
@@ -1497,7 +1520,7 @@ function assertPersonaSnapshot(snapshot: SaveSnapshot): void {
 
 function runVersionsForCreate(
   body: CreateRunBody,
-  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  rulesetVersion: RulesetVersion = DEFAULT_CREATE_RULESET_VERSION,
 ): KnownRunVersions {
   return {
     engine_version: ENGINE_VERSION,
@@ -2609,7 +2632,9 @@ function rebuiltPendingFromEvents(
           source_event_id: event.event_id,
           not_before_tick: event.tick +
             (event.type === "environment_event" &&
-              event.payload["kind"] === "env_package_arrives"
+              (state.runtime.rulesetVersion === "rs_m7.1"
+                ? event.source === "director"
+                : event.payload["kind"] === "env_package_arrives")
               ? witnessIndex
               : 0),
         });
@@ -2795,6 +2820,21 @@ function remapEngineState(state: EngineState, runId: string): EngineState {
     world: { ...state.world, run_id: runId },
     events,
     eventChainHead: eventChainHead(events),
+  };
+}
+
+function snapshotWithoutInactivePersona(snapshot: SaveSnapshot): SaveSnapshot {
+  if (snapshot.versions.ruleset_version === "rs_m7.1") return snapshot;
+  const { persona_setup: _personaSetup, ...withoutPersona } = snapshot;
+  const { persona_setup_hash: _personaSetupHash, ...versions } = snapshot.versions;
+  return {
+    ...withoutPersona,
+    versions: {
+      ...versions,
+      ...(versions.contract_revision === "1.2"
+        ? { contract_revision: "1.1" as const }
+        : {}),
+    },
   };
 }
 
@@ -3171,7 +3211,8 @@ function assertReplayMatchesSnapshot(state: EngineState, snapshot: SaveSnapshot)
       !canonicalEqual(state.world, snapshot.state) ||
       !canonicalEqual(state.memories, snapshot.memories) ||
       !canonicalEqual(state.events, snapshot.events) ||
-      !canonicalEqualOptional(state.personaSetup, snapshot.persona_setup) ||
+      (snapshot.versions.ruleset_version === "rs_m7.1" &&
+        !canonicalEqualOptional(state.personaSetup, snapshot.persona_setup)) ||
       state.eventChainHead !== snapshot.event_chain_head) {
     replayMismatch("replayed terminal snapshot mismatch");
   }
@@ -3281,14 +3322,21 @@ function validateRestoreReplay(envelope: RestoreWithEvidence): ValidatedPortable
   );
   const state = replayTraceChain(initial, traces, envelope.replay_trace.decision_records !== undefined);
   assertReplayMatchesSnapshot(state, snapshot);
+  const versionedEvidence = snapshot.versions.contract_revision === "1.2";
   return {
     state,
-    evidence: {
-      kind: "restore",
-      initialStarts: envelope.initial_starts,
-      replayTrace: traces[0] as ReplayTrace,
-      replaySegments: traces.slice(1),
-    },
+    evidence: versionedEvidence
+      ? {
+          kind: "1.1",
+          replayTrace: traces[0] as ReplayTrace,
+          replaySegments: traces.slice(1),
+        }
+      : {
+          kind: "restore",
+          initialStarts: envelope.initial_starts,
+          replayTrace: traces[0] as ReplayTrace,
+          replaySegments: traces.slice(1),
+        },
     initialStarts: envelope.initial_starts,
   };
 }
@@ -3441,7 +3489,6 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   const graceTicks = options.decisionGraceTicks ?? 5;
   const maxModelCalls = options.maxModelCalls ?? 3;
   const semanticAttemptLimit = options.semanticAttemptLimit ?? 3;
-  const defaultRulesetVersion = options.defaultRulesetVersion ?? CURRENT_RULESET_VERSION;
   if (!Number.isInteger(semanticAttemptLimit) ||
       semanticAttemptLimit < 1 || semanticAttemptLimit > 3) {
     throw new RangeError("Invalid semantic attempt limit.");
@@ -3781,14 +3828,16 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const body = validateCreateRun(request.body);
     const runId = id("run");
     const seed = body.seed ?? DEFAULT_SEED;
+    const rulesetVersion = body.ruleset_version ?? DEFAULT_CREATE_RULESET_VERSION;
     const initialized = (() => {
       try {
-        return createInitialState(body, runId, seed, defaultRulesetVersion);
+        return createInitialState(body, runId, seed, rulesetVersion);
       } catch (error) {
         return createRunFieldError(error);
       }
     })();
-    const versions = runVersionsForCreate(body, defaultRulesetVersion);
+    assertCreatePersonaSetup(initialized.state);
+    const versions = runVersionsForCreate(body, rulesetVersion);
     const writerEvidence: WriterEvidence = {
       kind: "1.1",
       replayTrace: createReplayTrace(initialized.state),
@@ -4698,8 +4747,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       sourceState = closeReplayStateLeases(sourceState);
     }
     const state = remapEngineState(sourceState, runId);
+    const importSourceSnapshot = snapshotWithoutInactivePersona(snapshot);
     let importedSnapshot: SaveSnapshot = {
-      ...snapshot,
+      ...importSourceSnapshot,
       save_id: saveId,
       run_id: runId,
       created_at: createdAt,

@@ -1,7 +1,7 @@
 import type { CharacterProfile, PersonaSetup, WorldConfig, WorldState } from "@cog/contracts";
 
 import { BUILT_IN_PERSONA_SETUP } from "./persona-content.js";
-import { CURRENT_RULESET_VERSION, type RulesetVersion } from "./rulesets.js";
+import { DEFAULT_CREATE_RULESET_VERSION, type RulesetVersion } from "./rulesets.js";
 import { createEngineState, withStateHash } from "./state.js";
 import type { EngineState } from "./types.js";
 
@@ -200,7 +200,7 @@ const BUILT_IN_CHARACTERS = [
 
 export function createBuiltInSample(
   seed = "5f2c9a7e13b40d68",
-  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  rulesetVersion: RulesetVersion = DEFAULT_CREATE_RULESET_VERSION,
   options: {
     readonly startTick?: number;
     readonly personaSetup?: PersonaSetup;

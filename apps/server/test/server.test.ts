@@ -165,7 +165,7 @@ async function startServer(options: Omit<ServerOptions, "databasePath"> = {}, da
     ? await mkdtemp(join(tmpdir(), "cog-server-"))
     : resolve(databasePath, "..");
   const path = databasePath ?? join(directory, "game.sqlite");
-  const app = await createServer({ defaultRulesetVersion: "rs_m6.3", ...options, databasePath: path });
+  const app = await createServer({ ...options, databasePath: path });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");
@@ -2502,6 +2502,85 @@ describe("Milestone 3 HTTP API", () => {
     expect(dueContext.trigger).toEqual({
       reason: "perceived_event",
       source_event_id: duePerceived.source_event_id,
+    });
+  });
+
+  it("publishes the highest ready trigger for each unrelated actor on rs_m7.1", async () => {
+    const { app, client } = await startServer();
+    const body = createBody();
+    body["ruleset_version"] = "rs_m7.1";
+    body["scheduler_mode"] = "mock";
+    const created = await client.post<{ run_id: string }>("/v1/runs", body);
+    expect(created.response.status).toBe(201);
+    const claim = await client.post<{ run_lock_epoch: number }>(
+      "/v1/runs/" + created.body.run_id + "/claim",
+      {},
+    );
+    expect(claim.response.status).toBe(200);
+    const opening = await client.post<{ pending_decisions: PendingDecision[] }>(
+      "/v1/runs/" + created.body.run_id + "/advance",
+      { schema_version: "cog.v1", max_ticks: 30 },
+      claim.body.run_lock_epoch,
+    );
+    expect(opening.response.status).toBe(200);
+    const beforeReady = storedState(app, created.body.run_id);
+    const perceived = beforeReady.pendingDecisions.filter((pending) =>
+      pending.reason === "perceived_event" && pending.source_event_id !== null);
+    const sharedSource = perceived.find((pending) => perceived.some((candidate) =>
+      candidate.actor_id !== pending.actor_id &&
+      candidate.source_event_id === pending.source_event_id))?.source_event_id;
+    expect(sharedSource).toBeDefined();
+    const witnesses = perceived
+      .filter((pending) => pending.source_event_id === sharedSource)
+      .sort((left, right) => left.actor_id.localeCompare(right.actor_id));
+    expect(witnesses).toHaveLength(2);
+
+    // The opening beat staggers co-witnesses by one tick. Make both already
+    // eligible without changing committed history, then exercise publication
+    // and fallback through the HTTP surface.
+    const readyState: EngineState = {
+      ...beforeReady,
+      pendingDecisions: beforeReady.pendingDecisions.map((pending) =>
+        pending.source_event_id === sharedSource
+          ? { ...pending, not_before_tick: beforeReady.world.sim_tick }
+          : pending),
+    };
+    app.gameDatabase.commitState(
+      created.body.run_id,
+      readyState,
+      beforeReady.events.length,
+      beforeReady.memories.length,
+    );
+    const advanced = await client.post<{ pending_decisions: PendingDecision[] }>(
+      "/v1/runs/" + created.body.run_id + "/advance",
+      { schema_version: "cog.v1", max_ticks: 1 },
+      claim.body.run_lock_epoch,
+    );
+    expect(advanced.response.status).toBe(200);
+    expect(advanced.body.pending_decisions).toEqual(expect.arrayContaining(
+      witnesses.map((pending) => ({
+        ...pending,
+        not_before_tick: beforeReady.world.sim_tick,
+      })),
+    ));
+
+    const first = witnesses[0]!;
+    const second = witnesses[1]!;
+    const opened = await client.post<DecisionContext>(
+      "/v1/runs/" + created.body.run_id + "/decisions",
+      { schema_version: "cog.v1", actor_id: first.actor_id, kind: "character_action" },
+      claim.body.run_lock_epoch,
+    );
+    expect(opened.response.status, JSON.stringify(opened.body)).toBe(201);
+    const committed = await client.post<CommitResult>(
+      "/v1/runs/" + created.body.run_id + "/decisions/" + opened.body.decision_id + "/abandon",
+      { schema_version: "cog.v1", reason: "refused", attempts_used: 1 },
+      claim.body.run_lock_epoch,
+    );
+    expect(committed.response.status).toBe(200);
+    expect(committed.body.pending_decisions).toContainEqual({
+      ...second,
+      not_before_tick: beforeReady.world.sim_tick,
     });
   });
 
