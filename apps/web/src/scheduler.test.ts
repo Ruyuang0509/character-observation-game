@@ -338,7 +338,6 @@ describe("SimulationScheduler speed caps", () => {
     expect(switchedScheduler.speed).toBe(4);
 
     activeProvider.select(anthropic);
-    switchedScheduler.setBudgetGuard(new BudgetGuard());
     expect(switchedScheduler.speed).toBe(1);
 
     paidScheduler.stop();

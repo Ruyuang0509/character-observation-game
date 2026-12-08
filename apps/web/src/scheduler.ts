@@ -172,6 +172,17 @@ function speedForProvider(providerId: string, speed: SimulationSpeed): Simulatio
   return providerId === "anthropic" && speed > 1 ? 1 : speed;
 }
 
+interface ProviderSelectionObservable {
+  readonly onSelectionChange: (listener: () => void) => () => void;
+}
+
+function observesProviderSelection(
+  provider: ProposalProvider,
+): provider is ProposalProvider & ProviderSelectionObservable {
+  return "onSelectionChange" in provider
+    && typeof provider.onSelectionChange === "function";
+}
+
 const REPAIR_CODES = new Set<ErrorResponse["error"]["code"]>([
   "SCHEMA_INVALID",
   "UNKNOWN_FIELD",
@@ -236,6 +247,9 @@ export class SimulationScheduler {
     this.canStart = options.canStart ?? (() => true);
     this.paidDispatchStore = options.paidDispatchStore;
     this.budgetGuard = options.budgetGuard ?? new BudgetGuard();
+    if (observesProviderSelection(provider)) {
+      provider.onSelectionChange(() => { this.setSpeed(this.speed); });
+    }
   }
 
   get idle(): boolean {

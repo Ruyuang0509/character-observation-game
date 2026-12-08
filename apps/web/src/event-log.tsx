@@ -65,10 +65,11 @@ export function EventLog({
   );
 }
 
-export type TextOnlyEventLogProps = Pick<
-  EventLogProps,
-  "page" | "onShowEarlier" | "onShowNewer"
->;
+export interface TextOnlyEventLogProps {
+  readonly page: Pick<EventLogPage, "rows" | "showEarlier" | "showNewer">;
+  readonly onShowEarlier: () => void;
+  readonly onShowNewer: () => void;
+}
 
 export function TextOnlyEventLog({
   page,
@@ -93,9 +94,9 @@ export function TextOnlyEventLog({
         start={entries[0]?.seq}
         aria-label="原檔事件純文字播放"
       >
-        {entries.map((event) => (
+        {entries.map((event, index) => (
           <li
-            key={`${event.eventId}-${event.seq}`}
+            key={`${event.eventId}-${event.seq}-${index}`}
             data-event-id={event.eventId}
             data-event-seq={event.seq}
           >

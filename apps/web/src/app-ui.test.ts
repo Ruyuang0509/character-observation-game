@@ -13,6 +13,7 @@ import {
   EVENT_LOG_PAGE_SIZE,
   EventLogReloadLock,
   INITIAL_EVENT_LOG_PAGE_STATE,
+  INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
   SCENE_UTTERANCE_VISIBLE_TICKS,
   appStatus,
   cappedSpeedForProvider,
@@ -28,9 +29,14 @@ import {
   playbackStatusTransition,
   presentRestoreIssue,
   providerModeControl,
+  positionalEventLogPageStateForEarlier,
+  positionalEventLogPageStateForNewer,
+  resolveEventLogReload,
+  restorePlaybackEvents,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
   selectEventLogPage,
+  selectPositionalEventLogPage,
   simulationSpeedOptions,
   stopEventLogFollowing,
   textOnlyPlaybackEntries,
@@ -126,6 +132,33 @@ describe("event log reload lock", () => {
     lock.finish();
     expect(lock.pending).toBe(false);
     expect(lock.tryStart()).toBe(true);
+  });
+
+  it("gives the first prefix-changing action exclusive ownership and always releases it", async () => {
+    const lock = new EventLogReloadLock();
+    let releaseFirst = (): void => undefined;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const changes: string[] = [];
+
+    const first = lock.runExclusive(async () => {
+      changes.push("example-started");
+      await firstGate;
+      changes.push("example-finished");
+    });
+    const ignoredReload = await lock.runExclusive(async () => {
+      changes.push("reload-started");
+    });
+
+    expect(ignoredReload).toBe(false);
+    expect(changes).toEqual(["example-started"]);
+    releaseFirst();
+    await expect(first).resolves.toBe(true);
+    expect(lock.pending).toBe(false);
+
+    await expect(lock.runExclusive(async () => {
+      throw new Error("import failed");
+    })).rejects.toThrow("import failed");
+    expect(lock.pending).toBe(false);
   });
 });
 
@@ -265,6 +298,55 @@ describe("event log paging", () => {
     expect(selectEventLogPage(events(26), frozenPartial).rows.map(({ seq }) => seq)).toEqual(
       Array.from({ length: 25 }, (_, index) => index + 1),
     );
+  });
+
+  it("restores the pre-reload page and follow mode exactly after a failed reload", () => {
+    const cursorZeroState = INITIAL_EVENT_LOG_PAGE_STATE;
+    const cursorZeroPage = selectEventLogPage([], cursorZeroState);
+    const frozenCursorZero = freezeEventLogPage(cursorZeroPage, null);
+    expect(frozenCursorZero).not.toBe(cursorZeroState);
+    expect(resolveEventLogReload({
+      pageState: cursorZeroState,
+      following: true,
+    }, false)).toEqual({
+      pageState: cursorZeroState,
+      following: true,
+    });
+
+    const partialLatest = selectEventLogPage(events(25), INITIAL_EVENT_LOG_PAGE_STATE);
+    const scrolledState = stopEventLogFollowing(partialLatest, 10);
+    const frozenScrolled = freezeEventLogPage(partialLatest, 10);
+    expect(frozenScrolled).not.toBe(scrolledState);
+    expect(resolveEventLogReload({
+      pageState: scrolledState,
+      following: false,
+    }, false)).toEqual({
+      pageState: scrolledState,
+      following: false,
+    });
+  });
+
+  it("pages rejected out-of-order events by stable array position", () => {
+    const descending = events(501).reverse();
+    const latest = selectPositionalEventLogPage(
+      descending,
+      INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
+    );
+    expect(latest.rows).toHaveLength(EVENT_LOG_PAGE_SIZE);
+    expect([latest.rows[0]?.seq, latest.rows.at(-1)?.seq]).toEqual([500, 1]);
+
+    const earlierState = positionalEventLogPageStateForEarlier(latest);
+    const earlier = selectPositionalEventLogPage(descending, earlierState);
+    expect(earlier.rows.map(({ seq }) => seq)).toEqual([501]);
+
+    const newerState = positionalEventLogPageStateForNewer(earlier);
+    const newer = selectPositionalEventLogPage(descending, newerState);
+    expect(newer.rows.map(({ event_id }) => event_id)).toEqual(
+      latest.rows.map(({ event_id }) => event_id),
+    );
+    expect(new Set(
+      [...earlier.rows, ...newer.rows].map(({ event_id }) => event_id),
+    ).size).toBe(501);
   });
 });
 
@@ -489,6 +571,13 @@ describe("provider mode control", () => {
 });
 
 describe("restore diagnostics", () => {
+  it("marks a non-array event collection as unavailable for text playback", () => {
+    expect(restorePlaybackEvents({})).toBeNull();
+
+    const playable = [event(1, 10, "environment_event", null, {})];
+    expect(restorePlaybackEvents(playable)).toBe(playable);
+  });
+
   it("presents the issue code, every supplied target, and detail with Traditional Chinese labels", () => {
     const issue: RestoreIssue = {
       code: "OWNER_EVIDENCE_MISSING",

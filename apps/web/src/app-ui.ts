@@ -146,6 +146,26 @@ export function textOnlyPlaybackEntries(
   }));
 }
 
+function isRestorePlaybackEvent(value: unknown): value is CommittedEvent {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const event = value as Record<string, unknown>;
+  const payload = event["payload"];
+  return typeof event["event_id"] === "string"
+    && Number.isSafeInteger(event["seq"])
+    && typeof event["type"] === "string"
+    && typeof event["log_text"] === "string"
+    && payload !== null
+    && typeof payload === "object"
+    && !Array.isArray(payload);
+}
+
+/** Returns only an event collection that diagnostic text playback can safely render. */
+export function restorePlaybackEvents(events: unknown): readonly CommittedEvent[] | null {
+  return Array.isArray(events) && events.every(isRestorePlaybackEvent)
+    ? events
+    : null;
+}
+
 export const EVENT_LOG_PAGE_SIZE = 500;
 
 /** Coordinates the one reload that may own the displayed event-log snapshot. */
@@ -164,6 +184,16 @@ export class EventLogReloadLock {
 
   finish(): void {
     this.#pending = false;
+  }
+
+  async runExclusive(operation: () => Promise<void>): Promise<boolean> {
+    if (!this.tryStart()) return false;
+    try {
+      await operation();
+      return true;
+    } finally {
+      this.finish();
+    }
   }
 }
 
@@ -349,6 +379,87 @@ export function eventLogPageStateAfterReload(
   succeeded: boolean,
 ): EventLogPageState {
   return succeeded ? INITIAL_EVENT_LOG_PAGE_STATE : current;
+}
+
+export interface EventLogReloadSnapshot {
+  readonly pageState: EventLogPageState;
+  readonly following: boolean;
+}
+
+export function resolveEventLogReload(
+  captured: EventLogReloadSnapshot,
+  succeeded: boolean,
+): EventLogReloadSnapshot {
+  return succeeded
+    ? { pageState: INITIAL_EVENT_LOG_PAGE_STATE, following: true }
+    : captured;
+}
+
+export interface PositionalEventLogPageState {
+  /** Null means the last page of the current array. */
+  readonly pageEndIndex: number | null;
+}
+
+export const INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE: PositionalEventLogPageState =
+  Object.freeze({ pageEndIndex: null });
+
+export interface PositionalEventLogPage {
+  readonly rows: readonly CommittedEvent[];
+  readonly resolvedPageEndIndex: number | null;
+  readonly previousPageEndIndex: number | null;
+  readonly nextPageEndIndex: number | null;
+  readonly showEarlier: boolean;
+  readonly showNewer: boolean;
+}
+
+export function selectPositionalEventLogPage(
+  events: readonly CommittedEvent[],
+  state: PositionalEventLogPageState,
+): PositionalEventLogPage {
+  if (events.length === 0) {
+    return {
+      rows: [],
+      resolvedPageEndIndex: null,
+      previousPageEndIndex: null,
+      nextPageEndIndex: null,
+      showEarlier: false,
+      showNewer: false,
+    };
+  }
+  const requestedEndIndex = state.pageEndIndex ?? events.length - 1;
+  const resolvedPageEndIndex = Math.min(
+    events.length - 1,
+    Math.max(0, requestedEndIndex),
+  );
+  const startIndex = Math.max(0, resolvedPageEndIndex - EVENT_LOG_PAGE_SIZE + 1);
+  const previousPageEndIndex = startIndex === 0 ? null : startIndex - 1;
+  const nextPageEndIndex = resolvedPageEndIndex >= events.length - 1
+    ? null
+    : Math.min(events.length - 1, resolvedPageEndIndex + EVENT_LOG_PAGE_SIZE);
+  return {
+    rows: events.slice(startIndex, resolvedPageEndIndex + 1),
+    resolvedPageEndIndex,
+    previousPageEndIndex,
+    nextPageEndIndex,
+    showEarlier: previousPageEndIndex !== null,
+    showNewer: nextPageEndIndex !== null,
+  };
+}
+
+export function positionalEventLogPageStateForEarlier(
+  page: PositionalEventLogPage,
+): PositionalEventLogPageState {
+  return {
+    pageEndIndex: page.previousPageEndIndex ?? page.resolvedPageEndIndex,
+  };
+}
+
+export function positionalEventLogPageStateForNewer(
+  page: PositionalEventLogPage,
+): PositionalEventLogPageState {
+  return {
+    pageEndIndex: page.nextPageEndIndex ?? page.resolvedPageEndIndex,
+  };
 }
 
 export const EVENT_LOG_FOLLOW_THRESHOLD_PX = 48;

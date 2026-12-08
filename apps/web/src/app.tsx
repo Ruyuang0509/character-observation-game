@@ -26,13 +26,13 @@ import { ActiveProvider } from "./active-provider.js";
 import { ApiClient, HttpError } from "./api.js";
 import {
   INITIAL_EVENT_LOG_PAGE_STATE,
+  INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE,
   EventLogReloadLock,
   attachEventLogFollower,
   appStatus,
   cappedSpeedForProvider,
   currentActionActivityLabel,
   displayedAppStatus,
-  eventLogPageStateAfterReload,
   eventLogPageStateForEarlier,
   eventLogPageStateForNewer,
   firstVisibleEventSeq,
@@ -40,11 +40,16 @@ import {
   isObservationStartEligible,
   paidSpeedNotice,
   playbackStatusTransition,
+  positionalEventLogPageStateForEarlier,
+  positionalEventLogPageStateForNewer,
   presentRestoreIssue,
   providerModeControl,
+  resolveEventLogReload,
+  restorePlaybackEvents,
   restoreIssuesFromResponse,
   sceneUtterancesForPrefix,
   selectEventLogPage,
+  selectPositionalEventLogPage,
   simulationSpeedOptions,
   stopEventLogFollowing,
   unsupportedRestoreVersionMessage,
@@ -85,6 +90,8 @@ import {
 } from "./world-compatibility.js";
 
 const RUN_STORAGE = "cog.current-run";
+const RESTORE_TEXT_PLAYBACK_UNAVAILABLE =
+  "原檔事件格式無法使用，純文字播放不可用。";
 
 interface SceneFixtureForTest {
   readonly simTick: number;
@@ -104,7 +111,7 @@ interface RestoreNotice {
   readonly title: string;
   readonly message: string;
   readonly issues: readonly RestoreIssue[];
-  readonly events: readonly CommittedEvent[];
+  readonly events: readonly CommittedEvent[] | null;
 }
 
 function traceHashesForSnapshot(
@@ -218,9 +225,12 @@ export function App(): React.JSX.Element {
   const [restoreNotice, setRestoreNotice] = useState<RestoreNotice | null>(null);
   const [restoreTextPlaybackVisible, setRestoreTextPlaybackVisible] = useState(false);
   const [restoreTextPlaybackPageState, setRestoreTextPlaybackPageState] =
-    useState<EventLogPageState>(INITIAL_EVENT_LOG_PAGE_STATE);
+    useState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
   const selectedRestoreTextPlaybackPage = useMemo(
-    () => selectEventLogPage(restoreNotice?.events ?? [], restoreTextPlaybackPageState),
+    () => selectPositionalEventLogPage(
+      restoreNotice?.events ?? [],
+      restoreTextPlaybackPageState,
+    ),
     [restoreNotice, restoreTextPlaybackPageState],
   );
   const [providerKind, setProviderKind] = useState<ProviderKind>("mock");
@@ -343,27 +353,30 @@ export function App(): React.JSX.Element {
   const clearRestoreNotice = useCallback(() => {
     setRestoreNotice(null);
     setRestoreTextPlaybackVisible(false);
-    setRestoreTextPlaybackPageState(INITIAL_EVENT_LOG_PAGE_STATE);
+    setRestoreTextPlaybackPageState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const showRestoreNotice = useCallback((notice: RestoreNotice) => {
     setRestoreNotice(notice);
     setRestoreTextPlaybackVisible(false);
-    setRestoreTextPlaybackPageState(INITIAL_EVENT_LOG_PAGE_STATE);
+    setRestoreTextPlaybackPageState(INITIAL_POSITIONAL_EVENT_LOG_PAGE_STATE);
   }, []);
 
   const handleRestoreFailure = useCallback((
     error: unknown,
     snapshot: SaveSnapshot,
   ): boolean => {
+    const playbackEvents = restorePlaybackEvents(snapshot.events);
     if (error instanceof HttpError && error.status === 422) {
       const issues = restoreIssuesFromResponse(error.response);
       if (issues.length > 0) {
         showRestoreNotice({
           title: "無法完整還原",
-          message: "原檔缺少精確還原所需的證據；目前遊戲局未變更。你仍可查看原檔已提交事件的純文字內容。",
+          message: playbackEvents === null
+            ? `原檔缺少精確還原所需的證據；目前遊戲局未變更。${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+            : "原檔缺少精確還原所需的證據；目前遊戲局未變更。你仍可查看原檔已提交事件的純文字內容。",
           issues,
-          events: snapshot.events,
+          events: playbackEvents,
         });
         setStatus(appStatus("無法完整還原", "error"));
         return true;
@@ -375,9 +388,11 @@ export function App(): React.JSX.Element {
       const message = unsupportedRestoreVersionMessage(snapshot);
       showRestoreNotice({
         title: "版本不支援",
-        message: `${message}目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        message: playbackEvents === null
+          ? `${message}目前遊戲局未變更；${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+          : `${message}目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
         issues: [],
-        events: snapshot.events,
+        events: playbackEvents,
       });
       setStatus(appStatus(message, "error"));
       return true;
@@ -385,9 +400,11 @@ export function App(): React.JSX.Element {
     if (error instanceof SceneArtValidationError) {
       showRestoreNotice({
         title: "場景美術資料無法載入",
-        message: `${error.message}。目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
+        message: playbackEvents === null
+          ? `${error.message}。目前遊戲局未變更；${RESTORE_TEXT_PLAYBACK_UNAVAILABLE}`
+          : `${error.message}。目前遊戲局未變更；原檔已提交事件仍可用純文字查看。`,
         issues: [],
-        events: snapshot.events,
+        events: playbackEvents,
       });
       setStatus(appStatus(error.message, "error"));
       return true;
@@ -766,47 +783,48 @@ export function App(): React.JSX.Element {
   useEffect(() => { syncDebug(); }, [displayedEvents, renderedPositions, syncDebug]);
 
   const loadExample = useCallback(async (requestedProvider?: ProviderKind) => {
-    if (eventLogReloadLock.pending) return;
-    clearRestoreNotice();
-    const selectedProvider = requestedProvider ?? providerKindRef.current;
-    try {
-      assertWorldAssetsAvailable(builtInWorldConfig);
-      scheduler.current?.pause();
-      const created = await api.current.createRun(builtInWorldConfig, profiles, {
-        scheduler_mode: selectedProvider === "anthropic" ? "paid" : "mock",
-      });
-      configureProvider(selectedProvider);
-      resetRunUsage();
-      if (selectedProvider === "anthropic") {
-        const configured = budgetGuard.current?.limits;
-        if (configured !== undefined) {
-          const response = await api.current.setBudgetLimits(configured);
-          scheduler.current?.applyAuthoritativeBudget(response);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      const selectedProvider = requestedProvider ?? providerKindRef.current;
+      try {
+        assertWorldAssetsAvailable(builtInWorldConfig);
+        scheduler.current?.pause();
+        const created = await api.current.createRun(builtInWorldConfig, profiles, {
+          scheduler_mode: selectedProvider === "anthropic" ? "paid" : "mock",
+        });
+        configureProvider(selectedProvider);
+        resetRunUsage();
+        if (selectedProvider === "anthropic") {
+          const configured = budgetGuard.current?.limits;
+          if (configured !== undefined) {
+            const response = await api.current.setBudgetLimits(configured);
+            scheduler.current?.applyAuthoritativeBudget(response);
+          }
+          await scheduler.current?.synchronizePaidBudget(created.run_id);
         }
-        await scheduler.current?.synchronizePaidBudget(created.run_id);
+        localStorage.setItem(RUN_STORAGE, created.run_id);
+        versionStates.current.clear();
+        versionStates.current.set(created.state.state_version, created.state);
+        player.current.reset(created.state);
+        player.current.enqueue(created.events);
+        setDisplaySnapshot(player.current.snapshot());
+        setActiveWorldConfig(builtInWorldConfig);
+        setWorld(created.state);
+        setLockLost(false);
+        setLastSaveId(null);
+        setLastExport(null);
+        replayResult.current = null;
+        setReplayMatches(null);
+        if (import.meta.env.DEV && window.__cog !== undefined) {
+          window.__cog.replayComparisons = [];
+        }
+        resumeEventLogFollowing();
+        setStatus(appStatus("範例已載入，可以開始觀察。"));
+        syncDebug();
+      } catch (error) {
+        setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
       }
-      localStorage.setItem(RUN_STORAGE, created.run_id);
-      versionStates.current.clear();
-      versionStates.current.set(created.state.state_version, created.state);
-      player.current.reset(created.state);
-      player.current.enqueue(created.events);
-      setDisplaySnapshot(player.current.snapshot());
-      setActiveWorldConfig(builtInWorldConfig);
-      setWorld(created.state);
-      setLockLost(false);
-      setLastSaveId(null);
-      setLastExport(null);
-      replayResult.current = null;
-      setReplayMatches(null);
-      if (import.meta.env.DEV && window.__cog !== undefined) {
-        window.__cog.replayComparisons = [];
-      }
-      resumeEventLogFollowing();
-      setStatus(appStatus("範例已載入，可以開始觀察。"));
-      syncDebug();
-    } catch (error) {
-      setStatus(appStatus(error instanceof Error ? error.message : "載入範例失敗。", "error"));
-    }
+    });
   }, [
     builtInWorldConfig,
     clearRestoreNotice,
@@ -837,46 +855,55 @@ export function App(): React.JSX.Element {
       setStatus(appStatus("目前沒有可讀取的存檔。", "warning"));
       return;
     }
-    if (!eventLogReloadLock.tryStart()) return;
-    clearRestoreNotice();
-    const visibleAnchorSeq = eventLogRef.current === null
-      ? eventLogPageStateRef.current.visibleAnchorSeq
-      : firstVisibleEventSeq(eventLogRef.current);
-    const frozenPageState = freezeEventLogPage(
-      eventLogPageRef.current,
-      visibleAnchorSeq,
-    );
-    setEventLogReloading(true);
-    eventLogFollower.current?.stopFollowing();
-    updateEventLogPageState(frozenPageState);
-    const finishEventLogReload = (succeeded: boolean): void => {
-      eventLogReloadLock.finish();
-      setEventLogReloading(false);
-      updateEventLogPageState(eventLogPageStateAfterReload(frozenPageState, succeeded));
-      if (succeeded) eventLogFollower.current?.resumeFollowing();
-    };
-    let snapshot: SaveSnapshot | null = null;
-    try {
-      snapshot = await api.current.exportSave(lastSaveId);
-      const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
-      await api.current.load(lastSaveId);
-      if (providerKindRef.current === "anthropic" && api.current.runId !== null) {
-        await scheduler.current?.synchronizePaidBudget(api.current.runId);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      const capturedReload = {
+        pageState: eventLogPageStateRef.current,
+        following: eventLogFollower.current?.isFollowing()
+          ?? eventLogPageStateRef.current.following,
+      };
+      const visibleAnchorSeq = eventLogRef.current === null
+        ? capturedReload.pageState.visibleAnchorSeq
+        : firstVisibleEventSeq(eventLogRef.current);
+      const frozenPageState = freezeEventLogPage(
+        eventLogPageRef.current,
+        visibleAnchorSeq,
+      );
+      setEventLogReloading(true);
+      eventLogFollower.current?.stopFollowing();
+      updateEventLogPageState(frozenPageState);
+      let snapshot: SaveSnapshot | null = null;
+      let succeeded = false;
+      try {
+        snapshot = await api.current.exportSave(lastSaveId);
+        const loadedWorldConfig = validatedSnapshotWorldConfig(snapshot);
+        await api.current.load(lastSaveId);
+        if (providerKindRef.current === "anthropic" && api.current.runId !== null) {
+          await scheduler.current?.synchronizePaidBudget(api.current.runId);
+        }
+        scheduler.current?.pause();
+        player.current.restoreCheckpoint(snapshot.state, snapshot.events);
+        player.current.pause();
+        const played = player.current.snapshot();
+        setDisplaySnapshot(played);
+        setActiveWorldConfig(loadedWorldConfig);
+        setWorld(snapshot.state);
+        succeeded = true;
+        setStatus(appStatus("已讀取存檔。"));
+      } catch (error) {
+        if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
+        setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
+      } finally {
+        const resolvedReload = resolveEventLogReload(capturedReload, succeeded);
+        updateEventLogPageState(resolvedReload.pageState);
+        if (resolvedReload.following) {
+          eventLogFollower.current?.resumeFollowing();
+        } else {
+          eventLogFollower.current?.stopFollowing();
+        }
+        setEventLogReloading(false);
       }
-      scheduler.current?.pause();
-      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
-      player.current.pause();
-      const played = player.current.snapshot();
-      setDisplaySnapshot(played);
-      setActiveWorldConfig(loadedWorldConfig);
-      setWorld(snapshot.state);
-      finishEventLogReload(true);
-      setStatus(appStatus("已讀取存檔。"));
-    } catch (error) {
-      finishEventLogReload(false);
-      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
-      setStatus(appStatus(error instanceof Error ? error.message : "讀取失敗。", "error"));
-    }
+    });
   }, [
     clearRestoreNotice,
     eventLogReloadLock,
@@ -938,35 +965,36 @@ export function App(): React.JSX.Element {
   }, [finishReplay, replaying]);
 
   const importFile = useCallback(async (file: File) => {
-    if (eventLogReloadLock.pending) return;
-    clearRestoreNotice();
-    let snapshot: SaveSnapshot | null = null;
-    try {
-      snapshot = JSON.parse(await file.text()) as SaveSnapshot;
-      const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
-      const imported = await api.current.importSave(snapshot);
-      resetRunUsage();
-      // Portable import creates an independent paid run by contract.
-      if (budgetGuard.current !== null) {
-        activeProvider.select(anthropicProvider.current as AnthropicProvider);
-        providerKindRef.current = "anthropic";
-        setProviderKind("anthropic");
-        scheduler.current?.setBudgetGuard(budgetGuard.current);
-        await scheduler.current?.synchronizePaidBudget(imported.run_id);
+    await eventLogReloadLock.runExclusive(async () => {
+      clearRestoreNotice();
+      let snapshot: SaveSnapshot | null = null;
+      try {
+        snapshot = JSON.parse(await file.text()) as SaveSnapshot;
+        const importedWorldConfig = validatedSnapshotWorldConfig(snapshot);
+        const imported = await api.current.importSave(snapshot);
+        resetRunUsage();
+        // Portable import creates an independent paid run by contract.
+        if (budgetGuard.current !== null) {
+          activeProvider.select(anthropicProvider.current as AnthropicProvider);
+          providerKindRef.current = "anthropic";
+          setProviderKind("anthropic");
+          scheduler.current?.setBudgetGuard(budgetGuard.current);
+          await scheduler.current?.synchronizePaidBudget(imported.run_id);
+        }
+        localStorage.setItem(RUN_STORAGE, imported.run_id);
+        player.current.restoreCheckpoint(snapshot.state, snapshot.events);
+        setActiveWorldConfig(importedWorldConfig);
+        setWorld(snapshot.state);
+        setDisplaySnapshot(player.current.snapshot());
+        setLastSaveId(imported.save_id);
+        setLastExport(snapshot);
+        resumeEventLogFollowing();
+        setStatus(appStatus("存檔已匯入成新的遊戲局。"));
+      } catch (error) {
+        if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
+        setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
       }
-      localStorage.setItem(RUN_STORAGE, imported.run_id);
-      player.current.restoreCheckpoint(snapshot.state, snapshot.events);
-      setActiveWorldConfig(importedWorldConfig);
-      setWorld(snapshot.state);
-      setDisplaySnapshot(player.current.snapshot());
-      setLastSaveId(imported.save_id);
-      setLastExport(snapshot);
-      resumeEventLogFollowing();
-      setStatus(appStatus("存檔已匯入成新的遊戲局。"));
-    } catch (error) {
-      if (snapshot !== null && handleRestoreFailure(error, snapshot)) return;
-      setStatus(appStatus(error instanceof Error ? error.message : "匯入失敗。", "error"));
-    }
+    });
   }, [
     activeProvider,
     clearRestoreNotice,
@@ -1347,31 +1375,41 @@ export function App(): React.JSX.Element {
                     })}
                   </ol>
                 )}
-                <button
-                  type="button"
-                  aria-expanded={restoreTextPlaybackVisible}
-                  aria-controls="restore-text-playback"
-                  onClick={() => setRestoreTextPlaybackVisible((visible) => !visible)}
-                >
-                  {restoreTextPlaybackVisible ? "關閉純文字播放" : "開啟純文字播放"}
-                </button>
-                {restoreTextPlaybackVisible && (
-                  <div id="restore-text-playback" className="restore-text-playback">
-                    <h3>原檔事件（純文字）</h3>
-                    {restoreNotice.events.length === 0 ? (
-                      <p>原檔沒有已提交事件。</p>
-                    ) : (
-                      <TextOnlyEventLog
-                        page={selectedRestoreTextPlaybackPage}
-                        onShowEarlier={() => setRestoreTextPlaybackPageState(
-                          eventLogPageStateForEarlier(selectedRestoreTextPlaybackPage),
+                {restoreNotice.events === null ? (
+                  <p>{RESTORE_TEXT_PLAYBACK_UNAVAILABLE}</p>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      aria-expanded={restoreTextPlaybackVisible}
+                      aria-controls="restore-text-playback"
+                      onClick={() => setRestoreTextPlaybackVisible((visible) => !visible)}
+                    >
+                      {restoreTextPlaybackVisible ? "關閉純文字播放" : "開啟純文字播放"}
+                    </button>
+                    {restoreTextPlaybackVisible && (
+                      <div id="restore-text-playback" className="restore-text-playback">
+                        <h3>原檔事件（純文字）</h3>
+                        {restoreNotice.events.length === 0 ? (
+                          <p>原檔沒有已提交事件。</p>
+                        ) : (
+                          <TextOnlyEventLog
+                            page={selectedRestoreTextPlaybackPage}
+                            onShowEarlier={() => setRestoreTextPlaybackPageState(
+                              positionalEventLogPageStateForEarlier(
+                                selectedRestoreTextPlaybackPage,
+                              ),
+                            )}
+                            onShowNewer={() => setRestoreTextPlaybackPageState(
+                              positionalEventLogPageStateForNewer(
+                                selectedRestoreTextPlaybackPage,
+                              ),
+                            )}
+                          />
                         )}
-                        onShowNewer={() => setRestoreTextPlaybackPageState(
-                          eventLogPageStateForNewer(selectedRestoreTextPlaybackPage),
-                        )}
-                      />
+                      </div>
                     )}
-                  </div>
+                  </>
                 )}
               </div>
             )}

@@ -12,6 +12,7 @@ import type {
 /** Stable scheduler dependency whose delegate can be changed from the settings panel. */
 export class ActiveProvider implements ProposalProvider {
   #delegate: ProposalProvider | AnthropicProposalProvider;
+  readonly #selectionListeners = new Set<() => void>();
 
   constructor(initial: ProposalProvider | AnthropicProposalProvider) {
     this.#delegate = initial;
@@ -27,6 +28,12 @@ export class ActiveProvider implements ProposalProvider {
 
   select(provider: ProposalProvider | AnthropicProposalProvider): void {
     this.#delegate = provider;
+    for (const listener of this.#selectionListeners) listener();
+  }
+
+  onSelectionChange(listener: () => void): () => void {
+    this.#selectionListeners.add(listener);
+    return () => { this.#selectionListeners.delete(listener); };
   }
 
   async request(
