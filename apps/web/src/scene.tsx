@@ -61,6 +61,7 @@ import {
   type LifeTraceNotice,
   type ResolvedLifeTrace,
   type SceneArtV1,
+  type SceneBubblePlacement,
   type SceneFocusTarget,
   type ScenePosition,
 } from "./scene-art.js";
@@ -1619,6 +1620,14 @@ export interface SceneAmbientLinePlacement {
   readonly top: number;
 }
 
+export interface SceneAmbientSpeechBubble {
+  readonly actorId: string;
+  readonly text: string;
+  readonly placement: SceneBubblePlacement;
+}
+
+const NO_AMBIENT_SPEECH_BUBBLES: readonly SceneAmbientSpeechBubble[] = [];
+
 export interface SceneAmbientLinePlacementInput {
   readonly anchorX: number;
   readonly anchorY: number;
@@ -1710,17 +1719,43 @@ export function resolveSceneAmbientLinePlacement({
   return { mode: fallback.mode, left: centeredLeft, top: fallback.top };
 }
 
-export function sameAmbientOverlayActorPositions(
-  ambientEvents: readonly CommittedEvent[],
+function speechBubbleForActor(
+  speechBubbles: readonly SceneAmbientSpeechBubble[],
+  actorId: string,
+): SceneAmbientSpeechBubble | undefined {
+  return speechBubbles.find((speechBubble) => speechBubble.actorId === actorId);
+}
+
+function sameAmbientSpeechBubble(
+  previous: SceneAmbientSpeechBubble | undefined,
+  next: SceneAmbientSpeechBubble | undefined,
+): boolean {
+  return previous?.text === next?.text
+    && previous?.placement.leftPercent === next?.placement.leftPercent
+    && previous?.placement.topPercent === next?.placement.topPercent
+    && previous?.placement.below === next?.placement.below
+    && previous?.placement.mode === next?.placement.mode;
+}
+
+export function sameAmbientOverlayActorState(
+  ambientLines: readonly VisibleSceneAmbientLine[],
   previousPositions: Readonly<Record<string, Position | undefined>>,
   nextPositions: Readonly<Record<string, Position | undefined>>,
+  previousSpeechBubbles: readonly SceneAmbientSpeechBubble[],
+  nextSpeechBubbles: readonly SceneAmbientSpeechBubble[],
 ): boolean {
-  if (ambientEvents.length === 0) return true;
-  for (const event of ambientEvents) {
-    if (event.actor_id === null) continue;
-    const previous = previousPositions[event.actor_id];
-    const next = nextPositions[event.actor_id];
+  if (ambientLines.length === 0) return true;
+  const comparedActors = new Set<string>();
+  for (const ambientLine of ambientLines) {
+    if (comparedActors.has(ambientLine.actorId)) continue;
+    comparedActors.add(ambientLine.actorId);
+    const previous = previousPositions[ambientLine.actorId];
+    const next = nextPositions[ambientLine.actorId];
     if (previous?.x !== next?.x || previous?.y !== next?.y) return false;
+    if (!sameAmbientSpeechBubble(
+      speechBubbleForActor(previousSpeechBubbles, ambientLine.actorId),
+      speechBubbleForActor(nextSpeechBubbles, ambientLine.actorId),
+    )) return false;
   }
   return true;
 }
@@ -1745,11 +1780,13 @@ export function SceneAmbientOverlay({
   art,
   projection,
   ambientLines,
+  speechBubbles = NO_AMBIENT_SPEECH_BUBBLES,
   stageWidth,
 }: {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly ambientLines: readonly VisibleSceneAmbientLine[];
+  readonly speechBubbles?: readonly SceneAmbientSpeechBubble[];
   readonly stageWidth?: number;
 }): React.JSX.Element {
   const elementByEventId = useRef(new Map<string, HTMLSpanElement>());
@@ -1767,7 +1804,8 @@ export function SceneAmbientOverlay({
     if (stageElement === null || stageElement === undefined) return;
     const stageRect = stageElement.getBoundingClientRect();
     if (stageRect.width <= 0 || stageRect.height <= 0) return;
-    const speechBubbles = Array.from(
+    const speechActors = new Set(speechBubbles.map(({ actorId }) => actorId));
+    const speechBubbleElements = speechActors.size === 0 ? [] : Array.from(
       stageElement.querySelectorAll<HTMLElement>(".scene-speech-bubble"),
     );
     const nextPlacements = new Map<string, SceneAmbientLinePlacement>();
@@ -1791,9 +1829,11 @@ export function SceneAmbientOverlay({
         bottom: anchorY + actorRadius,
       };
       let preferBelow = anchor.below;
-      const speechBubble = speechBubbles.find(
-        (candidate) => candidate.dataset["sceneActorId"] === ambientLine.actorId,
-      );
+      const speechBubble = speechActors.has(ambientLine.actorId)
+        ? speechBubbleElements.find(
+          (candidate) => candidate.dataset["sceneActorId"] === ambientLine.actorId,
+        )
+        : undefined;
       if (speechBubble !== undefined) {
         const speechRect = speechBubble.getBoundingClientRect();
         const relativeSpeechRect = {
@@ -1827,7 +1867,7 @@ export function SceneAmbientOverlay({
     setMeasuredPlacements((current) => (
       sameAmbientPlacements(current, nextPlacements) ? current : nextPlacements
     ));
-  }, [ambientLines, art, projection.renderedPositions, stageWidth]);
+  }, [ambientLines, art, projection.renderedPositions, speechBubbles, stageWidth]);
 
   return (
     <>
@@ -1870,19 +1910,20 @@ interface TrackedSceneAmbientOverlayProps {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly ambientEvents: readonly CommittedEvent[];
+  readonly speechBubbles: readonly SceneAmbientSpeechBubble[];
   readonly stageWidth: number;
+  readonly timeline: SceneAmbientLineTimeline;
 }
 
 const TrackedSceneAmbientOverlay = memo(function TrackedSceneAmbientOverlay({
   art,
   projection,
   ambientEvents,
+  speechBubbles,
   stageWidth,
+  timeline,
 }: TrackedSceneAmbientOverlayProps): React.JSX.Element {
-  const timelineRef = useRef<SceneAmbientLineTimeline | null>(null);
   const [expiryRevision, setExpiryRevision] = useState(0);
-  if (timelineRef.current === null) timelineRef.current = new SceneAmbientLineTimeline();
-  const timeline = timelineRef.current;
   timeline.update(ambientEvents, Date.now());
 
   useEffect(() => {
@@ -1908,18 +1949,22 @@ const TrackedSceneAmbientOverlay = memo(function TrackedSceneAmbientOverlay({
       art={art}
       projection={projection}
       ambientLines={timeline.lines}
+      speechBubbles={speechBubbles}
       stageWidth={stageWidth}
     />
   );
 }, (previous, next) => {
   if (previous.ambientEvents !== next.ambientEvents) return false;
-  if (next.ambientEvents.length === 0) return true;
+  if (previous.timeline !== next.timeline) return false;
+  if (next.timeline.lines.length === 0) return true;
   return previous.art === next.art
     && previous.stageWidth === next.stageWidth
-    && sameAmbientOverlayActorPositions(
-      next.ambientEvents,
+    && sameAmbientOverlayActorState(
+      next.timeline.lines,
       previous.projection.renderedPositions,
       next.projection.renderedPositions,
+      previous.speechBubbles,
+      next.speechBubbles,
     );
 });
 
@@ -1938,6 +1983,11 @@ function BubbleOverlay({
   const logicalWidth = art.grid.width * art.grid.tile_size_reference_px
     + art.grid.outer_wall_margin_px * 2;
   const [stageWidth, setStageWidth] = useState(logicalWidth);
+  const ambientTimelineRef = useRef<SceneAmbientLineTimeline | null>(null);
+  if (ambientTimelineRef.current === null) {
+    ambientTimelineRef.current = new SceneAmbientLineTimeline();
+  }
+  const ambientTimeline = ambientTimelineRef.current;
   useEffect(() => {
     const overlay = overlayRef.current;
     if (overlay === null) return;
@@ -1965,17 +2015,27 @@ function BubbleOverlay({
     })),
     stageWidth,
   ), [art, stageWidth, visibleUtterances]);
-  const placementByEvent = new Map(placements.map((placement) => [
+  const placementByEvent = useMemo(() => new Map(placements.map((placement) => [
     placement.eventId,
     placement,
-  ]));
+  ])), [placements]);
+  const ambientSpeechBubbles = useMemo(() => visibleUtterances.flatMap(({ utterance }) => {
+    const placement = placementByEvent.get(utterance.eventId);
+    return placement === undefined || placement.mode !== "bubble" ? [] : [{
+      actorId: utterance.actorId,
+      text: utterance.text,
+      placement,
+    }];
+  }), [placementByEvent, visibleUtterances]);
   return (
     <div ref={overlayRef} className="scene-dom-bubbles" aria-label="場景台詞">
       <TrackedSceneAmbientOverlay
         art={art}
         projection={projection}
         ambientEvents={ambientEvents}
+        speechBubbles={ambientSpeechBubbles}
         stageWidth={stageWidth}
+        timeline={ambientTimeline}
       />
       {visibleUtterances.map(({ utterance }) => {
         const placement = placementByEvent.get(utterance.eventId);

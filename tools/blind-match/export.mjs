@@ -17,30 +17,49 @@ const CONTRACT_ID_PREFIXES = [
 const OPAQUE_ID_PREFIXES = new Set(["dec", "prp", "req", "run", "sav"]);
 const NUMERIC_ID_PREFIXES = new Set(["evt"]);
 const VERSIONED_ID_PREFIXES = new Set(["lt", "pt", "rs"]);
-const CONTRACT_ID_TOKEN_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => (
+const CONTRACT_ID_VALUE_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => (
   prefix + "_" + (OPAQUE_ID_PREFIXES.has(prefix)
     ? "[0-9a-z]{10,32}"
     : NUMERIC_ID_PREFIXES.has(prefix)
       ? "[0-9]{6,12}"
       : VERSIONED_ID_PREFIXES.has(prefix)
-        ? "[a-z0-9_]+(?:\\.[a-z0-9_]+)*"
+        ? "[a-z0-9_.]{1,40}"
         : "[a-z0-9_]{1,40}")
 )).join("|");
+const CONTRACT_ID_TOKEN_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => {
+  if (VERSIONED_ID_PREFIXES.has(prefix)) {
+    return prefix + "_(?:"
+      + "[a-z0-9_.]{1,40}(?=\\.(?![a-z0-9_.]))"
+      + "|[a-z0-9_.]{1,40}(?![a-z0-9_.]))";
+  }
+  const suffix = OPAQUE_ID_PREFIXES.has(prefix)
+    ? "[0-9a-z]{10,32}"
+    : NUMERIC_ID_PREFIXES.has(prefix) ? "[0-9]{6,12}" : "[a-z0-9_]{1,40}";
+  return prefix + "_" + suffix + "(?![a-z0-9_])";
+}).join("|");
 const SHAPED_ID_TOKEN_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => (
-  prefix + "_[\\p{L}\\p{N}_]+(?:\\.[\\p{L}\\p{N}_]+)*"
+  VERSIONED_ID_PREFIXES.has(prefix)
+    ? prefix + "_(?:"
+      + "[\\p{L}\\p{N}_.]+(?=\\.(?![\\p{L}\\p{N}_.]))"
+      + "|[\\p{L}\\p{N}_.]+)"
+    : prefix + "_[\\p{L}\\p{N}_]+"
 )).join("|");
 const INTERNAL_ID_VALUE_PATTERN = new RegExp(
-  "^(?:" + CONTRACT_ID_TOKEN_PATTERN + ")$",
+  "^(?:" + CONTRACT_ID_VALUE_PATTERN + ")$",
   "iu",
 );
 const INTERNAL_ID_TOKEN_PATTERN = new RegExp(
-  "(?<![a-z0-9_])(?:" + CONTRACT_ID_TOKEN_PATTERN + ")(?![a-z0-9_])",
+  "(?<![a-z0-9_])(?:" + CONTRACT_ID_TOKEN_PATTERN + ")",
   "giu",
 );
 const ID_SHAPED_PATTERN = new RegExp(
-  "(?<![\\p{L}\\p{N}_])(?:" + SHAPED_ID_TOKEN_PATTERN
+  "(?<![a-z0-9_])(?:" + SHAPED_ID_TOKEN_PATTERN
     + ")(?![\\p{L}\\p{N}_])",
   "giu",
+);
+const ID_PREFIX_PATTERN = new RegExp(
+  "(?<![a-z0-9_])(?:" + CONTRACT_ID_PREFIXES.join("|") + ")_",
+  "iu",
 );
 const ENTITY_COLLECTION_ID_KEYS = new Map([
   ["entities", "entity_id"],
@@ -355,7 +374,8 @@ export function assertNoIdentityLeaks(files, profiles) {
         throw new Error(`${filename} 洩漏角色 ID：${profile.character_id}`);
       }
     }
-    const leakedToken = scanned.match(ID_SHAPED_PATTERN)?.[0];
+    const leakedToken = scanned.match(ID_SHAPED_PATTERN)?.[0]
+      ?? scanned.match(ID_PREFIX_PATTERN)?.[0];
     if (leakedToken !== undefined) {
       throw new Error(`${filename} 留有 ID 形狀字串：${leakedToken}`);
     }

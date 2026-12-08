@@ -27,7 +27,7 @@ vi.mock("pixi.js", () => ({
 import {
   SceneAmbientOverlay,
   resolveSceneAmbientLinePlacement,
-  sameAmbientOverlayActorPositions,
+  sameAmbientOverlayActorState,
 } from "./scene.js";
 import { loadSceneArtForWorld } from "./scene-art.js";
 
@@ -88,12 +88,75 @@ describe("ambient-line React markup", () => {
   });
 
   it("recompares rendered positions only while the ambient overlay is non-empty", () => {
-    const ambientEvent = event(true);
+    const ambientLine = {
+      eventId: "evt_ambient_markup_000001",
+      actorId: "chr_xiaoqing",
+      text: "整理衣袖",
+      shownAtMs: 1_000,
+    };
     const before = { chr_xiaoqing: { x: 3, y: 4 } };
     const after = { chr_xiaoqing: { x: 10, y: 4 } };
 
-    expect(sameAmbientOverlayActorPositions([ambientEvent], before, after)).toBe(false);
-    expect(sameAmbientOverlayActorPositions([], before, after)).toBe(true);
+    expect(sameAmbientOverlayActorState(
+      [ambientLine], before, after, [], [],
+    )).toBe(false);
+    expect(sameAmbientOverlayActorState([], before, after, [], [])).toBe(true);
+  });
+
+  it("recompares a visible reaction when its actor gains or changes a speech bubble", () => {
+    const ambientLine = {
+      eventId: "evt_ambient_markup_000001",
+      actorId: "chr_xiaoqing",
+      text: "整理衣袖",
+      shownAtMs: 1_000,
+    };
+    const positions = { chr_xiaoqing: { x: 3, y: 4 } };
+    const speech = {
+      actorId: "chr_xiaoqing",
+      text: "窗外下雨了。",
+      placement: {
+        eventId: "evt_speech_000001",
+        leftPercent: 40,
+        topPercent: 30,
+        below: false,
+        mode: "bubble" as const,
+      },
+    };
+
+    expect(sameAmbientOverlayActorState(
+      [ambientLine], positions, positions, [], [speech],
+    )).toBe(false);
+    expect(sameAmbientOverlayActorState(
+      [ambientLine], positions, positions, [speech], [{ ...speech, text: "雨停了。" }],
+    )).toBe(false);
+    expect(sameAmbientOverlayActorState(
+      [ambientLine],
+      positions,
+      positions,
+      [speech],
+      [{ ...speech, placement: { ...speech.placement, topPercent: 44 } }],
+    )).toBe(false);
+  });
+
+  it("returns before reading actor state when no reactions are currently visible", () => {
+    let positionReads = 0;
+    let speechReads = 0;
+    const positions = new Proxy({}, {
+      get: () => {
+        positionReads += 1;
+        return { x: 3, y: 4 };
+      },
+    });
+    const speech = new Proxy([], {
+      get: (target, property, receiver) => {
+        speechReads += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+
+    expect(sameAmbientOverlayActorState([], positions, positions, speech, speech)).toBe(true);
+    expect(positionReads).toBe(0);
+    expect(speechReads).toBe(0);
   });
 
   it("uses measured line width to choose right, left, then an in-stage vertical placement", () => {

@@ -242,6 +242,68 @@ describe("blind-match export", () => {
     expect(viewer).toMatch(/Went to 廚房\. Then [甲乙丙]\./u);
   });
 
+  it("removes ID-shaped text immediately following non-ASCII prose", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    const fixture = fixtureSave();
+    fixture.events[0]!.log_text = "拿起obj_小晴。";
+    await writeFile(inputPath, JSON.stringify(fixture), "utf8");
+
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "non-ascii-boundary-seed",
+    });
+
+    const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
+    expect(viewer).not.toContain("obj_");
+  });
+
+  it("rejects every contract ID prefix immediately following non-ASCII prose", () => {
+    const profiles = fixtureSave().profiles;
+    const contractIds = [
+      "aff_x", "chr_x", "cnv_x", "cond_x", "dec_0123456789", "env_x",
+      "evt_000001", "fact_x", "goal_x", "itm_x", "loc_x", "lt_.draft",
+      "mem_x", "obj_小晴", "pp_x", "prp_0123456789", "pt_.draft",
+      "req_0123456789", "rl_x", "rr_x", "rs_.draft", "rule_x",
+      "run_0123456789", "sav_0123456789", "scn_x", "sec_x", "seed_x",
+      "thr_x", "wld_x",
+    ];
+
+    for (const contractId of contractIds) {
+      expect(() => assertNoIdentityLeaks(
+        new Map([["viewer-01.md", `拿起${contractId}。`]]),
+        profiles,
+      ), contractId).toThrow(/viewer-01\.md/u);
+    }
+  });
+
+  it("removes contract-valid dotted version IDs without consuming sentence punctuation", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    const fixture = fixtureSave();
+    fixture.events[0]!.log_text = "Switched to pt_.draft. Then lt_.zh_tw. Finally rs_.m7.1.";
+    await writeFile(inputPath, JSON.stringify(fixture), "utf8");
+
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "dotted-version-seed",
+    });
+
+    const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
+    expect(viewer).toContain("Switched to . Then . Finally .");
+    expect(viewer).not.toMatch(/(?:pt|lt|rs)_/u);
+  });
+
   it("removes identities, varies seeded permutations, and reproduces the same files", async () => {
     const root = await temporaryDirectory();
     const inputPath = join(root, "save.json");
