@@ -763,15 +763,24 @@ function parseBudgetRequest(row: BudgetRequestRow): BudgetReservationRecord {
   };
 }
 
-function eventsWithChainHashes(events: EngineState["events"]): Array<{
+type EventWithChainHash = {
   readonly event: EngineState["events"][number];
   readonly chainHash: string;
-}> {
-  let chainHash = EMPTY_EVENT_CHAIN_HASH;
+};
+
+function eventsWithChainHashesFrom(
+  events: EngineState["events"],
+  initialChainHash: string,
+): EventWithChainHash[] {
+  let chainHash = initialChainHash;
   return events.map((event) => {
     chainHash = nextEventChainHash(chainHash, event as unknown as CanonicalJsonValue);
     return { event, chainHash };
   });
+}
+
+export function eventsWithChainHashes(events: EngineState["events"]): EventWithChainHash[] {
+  return eventsWithChainHashesFrom(events, EMPTY_EVENT_CHAIN_HASH);
 }
 
 function timelineId(runId: string, generation: number): string {
@@ -2989,7 +2998,6 @@ export class GameDatabase {
   }
 
   commitState(runId: string, state: EngineState, oldEventCount: number, oldMemoryCount: number, options: CommitStateOptions = {}): void {
-    const newEventRows = eventsWithChainHashes(state.events).slice(oldEventCount);
     const transaction = this.raw.transaction(() => {
       if (options.semanticRepair !== undefined) {
         this.recordSemanticRepair(
@@ -3007,6 +3015,41 @@ export class GameDatabase {
         timeline_id: string;
       } | undefined;
       const previousState = previous === undefined ? undefined : JSON.parse(previous.state_json) as EngineState;
+      const storedPrefix = this.raw.prepare(`
+        WITH run_events AS (
+          SELECT seq, chain_hash FROM events WHERE run_id = ?
+        )
+        SELECT
+          COUNT(*) AS event_count,
+          (SELECT seq FROM run_events ORDER BY seq DESC LIMIT 1) AS last_seq,
+          (SELECT chain_hash FROM run_events ORDER BY seq DESC LIMIT 1) AS chain_hash
+        FROM run_events
+      `).get(runId) as {
+        event_count: number;
+        last_seq: number | null;
+        chain_hash: string | null;
+      };
+      const previousLastEvent = previousState?.events.at(-1);
+      const prefixIsCurrent =
+        Number.isInteger(oldEventCount) &&
+        oldEventCount >= 0 &&
+        oldEventCount <= state.events.length &&
+        previousState !== undefined &&
+        previousState.events.length === oldEventCount &&
+        storedPrefix.event_count === oldEventCount &&
+        (oldEventCount === 0
+          ? storedPrefix.last_seq === null &&
+            storedPrefix.chain_hash === null &&
+            previousState.eventChainHead === EMPTY_EVENT_CHAIN_HASH
+          : storedPrefix.last_seq === previousLastEvent?.seq &&
+            storedPrefix.chain_hash !== null &&
+            storedPrefix.chain_hash === previousState.eventChainHead);
+      const newEventRows = prefixIsCurrent
+        ? eventsWithChainHashesFrom(
+            state.events.slice(oldEventCount),
+            storedPrefix.chain_hash ?? EMPTY_EVENT_CHAIN_HASH,
+          )
+        : eventsWithChainHashes(state.events).slice(oldEventCount);
       const unrecordedWorldBatch = options.writerEvidence === undefined &&
         previous?.writer_evidence_json !== null &&
         previousState !== undefined &&
