@@ -4,10 +4,19 @@ import formatsModule from "ajv-formats";
 import contractSchema from "./generated/cog-contracts.v1.schema.json" with { type: "json" };
 import type {
   ActionProposal,
+  AmbientLine,
   CommitResult,
   DecisionContext,
   ErrorResponse,
   ModelOutput,
+  OpeningHook,
+  OpeningHookMystery,
+  PersonaLevel,
+  PersonaPack,
+  PersonaParams,
+  PersonaSetup,
+  ReactionLibrary,
+  ReactionLine,
   SaveSnapshot,
 } from "./generated/contract-types.js";
 
@@ -53,3 +62,13 @@ export const actionProposalValidator = validatorFor<ActionProposal>("ActionPropo
 export const commitResultValidator = validatorFor<CommitResult>("CommitResult");
 export const errorResponseValidator = validatorFor<ErrorResponse>("ErrorResponse");
 export const saveSnapshotValidator = validatorFor<SaveSnapshot>("SaveSnapshot");
+export const personaLevelValidator = validatorFor<PersonaLevel>("PersonaLevel");
+export const personaParamsValidator = validatorFor<PersonaParams>("PersonaParams");
+export const reactionLineValidator = validatorFor<ReactionLine>("ReactionLine");
+export const reactionLibraryValidator = validatorFor<ReactionLibrary>("ReactionLibrary");
+export const personaPackValidator = validatorFor<PersonaPack>("PersonaPack");
+export const personaSetupValidator = validatorFor<PersonaSetup>("PersonaSetup");
+export const openingHookValidator = validatorFor<OpeningHook>("OpeningHook");
+export const openingHookMysteryValidator =
+  validatorFor<OpeningHookMystery>("OpeningHookMystery");
+export const ambientLineValidator = validatorFor<AmbientLine>("AmbientLine");

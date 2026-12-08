@@ -1,0 +1,284 @@
+{
+  "schema_version": "cog.v1",
+  "save_id": "sav_persona1201",
+  "run_id": "run_persona1201",
+  "created_at": "2026-12-08T12:00:00Z",
+  "label": "1.2 個性包範例",
+  "versions": {
+    "engine_version": "0.3.0",
+    "ruleset_version": "rs_m7.1",
+    "content_version": "story.3",
+    "prompt_template_version": "pt_char_action.1",
+    "log_template_version": "lt_zh_tw.1",
+    "contract_revision": "1.2",
+    "scene_template_version": "apt4.1",
+    "profile_versions": {
+      "chr_xiaoqing": 2,
+      "chr_azhe": 1,
+      "chr_wenwen": 1
+    },
+    "persona_setup_hash": "sha256:db972c363a77e5a5d440d4afce1af60dc642bde9306f0198514f87526d6d8133"
+  },
+  "seed": "0123456789abcdef",
+  "world_config": {
+    "schema_version": "cog.v1",
+    "world_id": "wld_persona_lab",
+    "content_version": "story.3",
+    "scene_template_version": "apt4.1",
+    "title": "個性契約測試屋",
+    "setting_summary": "供 cog.v1 1.2 個性契約測試使用。",
+    "world_rules": [],
+    "scene": {
+      "scene_id": "scn_persona_lab",
+      "grid": {
+        "width": 4,
+        "height": 4,
+        "blocked_tiles": []
+      },
+      "locations": [
+        {
+          "location_id": "loc_living",
+          "name": "客廳",
+          "bounds": { "x": 0, "y": 0, "w": 4, "h": 4 },
+          "connects_to": [],
+          "room_kind": "shared"
+        }
+      ],
+      "objects": []
+    },
+    "items": [],
+    "time": { "start_tick": 0, "ticks_per_tile": 1 },
+    "opening_situation": "三人在客廳開始新的一天。",
+    "initial_relationships": [],
+    "event_deck": [
+      {
+        "template_id": "env_package_arrives",
+        "label": "管理員通知有包裹",
+        "weight": 20,
+        "cooldown_ticks": 720,
+        "location_id": "loc_living"
+      }
+    ]
+  },
+  "profiles": [
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_xiaoqing",
+      "profile_version": 2,
+      "name": "小晴",
+      "summary": "內建角色小晴",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "xiaoqing",
+      "locked": true
+    },
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_azhe",
+      "profile_version": 1,
+      "name": "阿哲",
+      "summary": "內建角色阿哲",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "azhe",
+      "locked": true
+    },
+    {
+      "schema_version": "cog.v1",
+      "character_id": "chr_wenwen",
+      "profile_version": 1,
+      "name": "文文",
+      "summary": "內建角色文文",
+      "traits": [],
+      "speech_style": "簡潔",
+      "backstory_facts": [],
+      "long_term_goals": [],
+      "hard_limits": [],
+      "secrets": [],
+      "likes": [],
+      "dislikes": [],
+      "sprite_key": "wenwen",
+      "locked": true
+    }
+  ],
+  "state": {
+    "schema_version": "cog.v1",
+    "run_id": "run_persona1201",
+    "state_version": 0,
+    "sim_tick": 0,
+    "last_event_seq": 0,
+    "rng_state": "0123456789abcdef0123456789abcdef",
+    "characters": [
+      {
+        "character_id": "chr_xiaoqing",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_living",
+        "position": { "x": 0, "y": 0 },
+        "current_action": null,
+        "needs": { "hunger": 20, "energy": 20, "social": 20, "fun": 20 },
+        "mood": { "valence": 0, "arousal": 20, "label": "calm" },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      },
+      {
+        "character_id": "chr_azhe",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_living",
+        "position": { "x": 1, "y": 0 },
+        "current_action": null,
+        "needs": { "hunger": 20, "energy": 20, "social": 20, "fun": 20 },
+        "mood": { "valence": 0, "arousal": 20, "label": "calm" },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      },
+      {
+        "character_id": "chr_wenwen",
+        "entity_version": 1,
+        "status": "active",
+        "location_id": "loc_living",
+        "position": { "x": 2, "y": 0 },
+        "current_action": null,
+        "needs": { "hunger": 20, "energy": 20, "social": 20, "fun": 20 },
+        "mood": { "valence": 0, "arousal": 20, "label": "calm" },
+        "inventory": [],
+        "short_term_intent": null,
+        "conversation_id": null
+      }
+    ],
+    "relationships": [],
+    "objects": [],
+    "items": [],
+    "conversations": [],
+    "threads": [],
+    "knowledge": [],
+    "environment": { "weather": "clear", "flags": {}, "next_director_tick": 30 },
+    "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af"
+  },
+  "memories": [],
+  "events": [],
+  "event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "persona_setup": {
+    "setup_version": "persona_setup.v1",
+    "packs": [
+      {
+        "character_id": "chr_xiaoqing",
+        "pack_id": "pp_xiaoqing_v1",
+        "pack_version": 1,
+        "for_profile_version": 2,
+        "params": {
+          "schedule_shift": 1,
+          "need_weight": { "hunger": 0, "energy": 1, "social": -1, "fun": 1 },
+          "entertainment_pref": { "watch_tv": 1, "desk_work": 0, "watch_rain": 2 },
+          "sociability": -1,
+          "boredom_rate": -1,
+          "greeting_style": "nod"
+        },
+        "reactions": {
+          "brush_past_stranger": [{ "line_id": "rl_xq_01", "text": "看了{name}一眼" }, { "line_id": "rl_xq_02", "text": "朝{name}讓了讓" }, { "line_id": "rl_xq_03", "text": "與{name}擦身而過" }],
+          "brush_past_familiar": [{ "line_id": "rl_xq_04", "text": "向{name}點點頭" }, { "line_id": "rl_xq_05", "text": "對{name}笑了一下" }, { "line_id": "rl_xq_06", "text": "輕拍{name}的肩" }],
+          "same_table_stranger": [{ "line_id": "rl_xq_07", "text": "替{name}挪出位置" }, { "line_id": "rl_xq_08", "text": "朝{name}微微頷首" }, { "line_id": "rl_xq_09", "text": "與{name}保持距離" }],
+          "same_table_familiar": [{ "line_id": "rl_xq_10", "text": "把點心推向{name}" }, { "line_id": "rl_xq_11", "text": "靠近{name}坐下" }, { "line_id": "rl_xq_12", "text": "替{name}整理桌面" }],
+          "greeted_stranger": [{ "line_id": "rl_xq_13", "text": "朝{name}禮貌點頭" }, { "line_id": "rl_xq_14", "text": "向{name}揮了揮手" }, { "line_id": "rl_xq_15", "text": "看向{name}回應" }],
+          "greeted_familiar": [{ "line_id": "rl_xq_16", "text": "笑著回應{name}" }, { "line_id": "rl_xq_17", "text": "朝{name}快步走去" }, { "line_id": "rl_xq_18", "text": "向{name}輕輕揮手" }],
+          "someone_left": [{ "line_id": "rl_xq_19", "text": "目送{name}離開" }, { "line_id": "rl_xq_20", "text": "朝{name}揮手道別" }, { "line_id": "rl_xq_21", "text": "替{name}收好椅子" }],
+          "came_home": [{ "line_id": "rl_xq_22", "text": "迎向剛回來的{name}" }, { "line_id": "rl_xq_23", "text": "替{name}拉開門" }, { "line_id": "rl_xq_24", "text": "向{name}點頭致意" }],
+          "alone": [{ "line_id": "rl_xq_25", "text": "輕輕整理衣袖" }, { "line_id": "rl_xq_26", "text": "望著窗外出神" }, { "line_id": "rl_xq_27", "text": "慢慢伸了個懶腰" }, { "line_id": "rl_xq_28", "text": "把桌面擦乾淨" }, { "line_id": "rl_xq_29", "text": "安靜地翻著書" }, { "line_id": "rl_xq_30", "text": "低頭整理物品" }]
+        }
+      },
+      {
+        "character_id": "chr_azhe",
+        "pack_id": "pp_azhe_v1",
+        "pack_version": 1,
+        "for_profile_version": 1,
+        "params": {
+          "schedule_shift": -1,
+          "need_weight": { "hunger": 1, "energy": 0, "social": 1, "fun": 0 },
+          "entertainment_pref": { "watch_tv": 0, "desk_work": 2, "watch_rain": -1 },
+          "sociability": 1,
+          "boredom_rate": 0,
+          "greeting_style": "verbal"
+        },
+        "reactions": {
+          "brush_past_stranger": [{ "line_id": "rl_az_01", "text": "側身讓{name}先過" }, { "line_id": "rl_az_02", "text": "朝{name}簡短點頭" }, { "line_id": "rl_az_03", "text": "替{name}讓出走道" }],
+          "brush_past_familiar": [{ "line_id": "rl_az_04", "text": "拍了拍{name}的背" }, { "line_id": "rl_az_05", "text": "朝{name}揚了揚手" }, { "line_id": "rl_az_06", "text": "對{name}咧嘴一笑" }],
+          "same_table_stranger": [{ "line_id": "rl_az_07", "text": "替{name}推開椅子" }, { "line_id": "rl_az_08", "text": "向{name}示意空位" }, { "line_id": "rl_az_09", "text": "朝{name}友善點頭" }],
+          "same_table_familiar": [{ "line_id": "rl_az_10", "text": "把杯子遞給{name}" }, { "line_id": "rl_az_11", "text": "朝{name}靠近一些" }, { "line_id": "rl_az_12", "text": "替{name}留了位置" }],
+          "greeted_stranger": [{ "line_id": "rl_az_13", "text": "抬手回應{name}" }, { "line_id": "rl_az_14", "text": "朝{name}露出笑容" }, { "line_id": "rl_az_15", "text": "轉身看向{name}" }],
+          "greeted_familiar": [{ "line_id": "rl_az_16", "text": "快步迎向{name}" }, { "line_id": "rl_az_17", "text": "朝{name}用力揮手" }, { "line_id": "rl_az_18", "text": "笑著拍拍{name}" }],
+          "someone_left": [{ "line_id": "rl_az_19", "text": "送{name}走到門口" }, { "line_id": "rl_az_20", "text": "朝{name}揮手告別" }, { "line_id": "rl_az_21", "text": "目送{name}走遠" }],
+          "came_home": [{ "line_id": "rl_az_22", "text": "替{name}接過東西" }, { "line_id": "rl_az_23", "text": "迎上前看向{name}" }, { "line_id": "rl_az_24", "text": "朝{name}招了招手" }],
+          "alone": [{ "line_id": "rl_az_25", "text": "敲著桌面想事情" }, { "line_id": "rl_az_26", "text": "把椅背扶正" }, { "line_id": "rl_az_27", "text": "活動了一下肩膀" }, { "line_id": "rl_az_28", "text": "低頭檢查隨身物" }, { "line_id": "rl_az_29", "text": "望著門口發呆" }, { "line_id": "rl_az_30", "text": "順手收拾桌面" }]
+        }
+      },
+      {
+        "character_id": "chr_wenwen",
+        "pack_id": "pp_wenwen_v1",
+        "pack_version": 1,
+        "for_profile_version": 1,
+        "params": {
+          "schedule_shift": 0,
+          "need_weight": { "hunger": -1, "energy": 0, "social": 2, "fun": 1 },
+          "entertainment_pref": { "watch_tv": -1, "desk_work": 1, "watch_rain": 2 },
+          "sociability": 2,
+          "boredom_rate": 1,
+          "greeting_style": "wave"
+        },
+        "reactions": {
+          "brush_past_stranger": [{ "line_id": "rl_ww_01", "text": "向{name}輕輕點頭" }, { "line_id": "rl_ww_02", "text": "替{name}側身讓路" }, { "line_id": "rl_ww_03", "text": "朝{name}靦腆一笑" }],
+          "brush_past_familiar": [{ "line_id": "rl_ww_04", "text": "挽了一下{name}" }, { "line_id": "rl_ww_05", "text": "靠近{name}笑了笑" }, { "line_id": "rl_ww_06", "text": "向{name}小幅揮手" }],
+          "same_table_stranger": [{ "line_id": "rl_ww_07", "text": "替{name}整理餐具" }, { "line_id": "rl_ww_08", "text": "朝{name}點頭示意" }, { "line_id": "rl_ww_09", "text": "為{name}留出空位" }],
+          "same_table_familiar": [{ "line_id": "rl_ww_10", "text": "把茶推到{name}面前" }, { "line_id": "rl_ww_11", "text": "靠著{name}坐下" }, { "line_id": "rl_ww_12", "text": "替{name}拿來杯子" }],
+          "greeted_stranger": [{ "line_id": "rl_ww_13", "text": "微笑回應{name}" }, { "line_id": "rl_ww_14", "text": "朝{name}輕輕揮手" }, { "line_id": "rl_ww_15", "text": "抬頭看向{name}" }],
+          "greeted_familiar": [{ "line_id": "rl_ww_16", "text": "開心迎向{name}" }, { "line_id": "rl_ww_17", "text": "拉住{name}的手" }, { "line_id": "rl_ww_18", "text": "朝{name}笑彎了眼" }],
+          "someone_left": [{ "line_id": "rl_ww_19", "text": "跟著{name}走到門邊" }, { "line_id": "rl_ww_20", "text": "向{name}揮手道別" }, { "line_id": "rl_ww_21", "text": "望著{name}離去" }],
+          "came_home": [{ "line_id": "rl_ww_22", "text": "跑去迎接{name}" }, { "line_id": "rl_ww_23", "text": "替{name}拿來拖鞋" }, { "line_id": "rl_ww_24", "text": "開心看向{name}" }],
+          "alone": [{ "line_id": "rl_ww_25", "text": "哼著不成調的旋律" }, { "line_id": "rl_ww_26", "text": "把抱枕拍鬆" }, { "line_id": "rl_ww_27", "text": "趴在桌邊發呆" }, { "line_id": "rl_ww_28", "text": "慢慢翻著筆記" }, { "line_id": "rl_ww_29", "text": "對著窗外眨眼" }, { "line_id": "rl_ww_30", "text": "輕輕晃著腳尖" }]
+        }
+      }
+    ],
+    "opening_hook": { "template_id": "env_package_arrives", "due_within_ticks": 30 },
+    "content_hash": "sha256:db972c363a77e5a5d440d4afce1af60dc642bde9306f0198514f87526d6d8133"
+  },
+  "initial_starts": [
+    { "character_id": "chr_xiaoqing", "location_id": "loc_living", "position": { "x": 0, "y": 0 } },
+    { "character_id": "chr_azhe", "location_id": "loc_living", "position": { "x": 1, "y": 0 } },
+    { "character_id": "chr_wenwen", "location_id": "loc_living", "position": { "x": 2, "y": 0 } }
+  ],
+  "resume_evidence": {
+    "state_version": 0,
+    "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af",
+    "event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "pending_decisions": [],
+    "awaiting_reply": [],
+    "in_flight": [],
+    "item_owners": [],
+    "fact_texts": {}
+  },
+  "decision_records": [],
+  "replay_trace": {
+    "origin_run_id": "run_persona1201",
+    "initial_state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af",
+    "origin_event_chain_head": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "order_high_water": 0,
+    "steps": [],
+    "checks": [
+      { "state_version": 0, "state_hash": "sha256:98875b14ce7e8d47204c7aa085ebd8b5f87689553cb0b515f7026bd2fa28b5af" }
+    ]
+  }
+}

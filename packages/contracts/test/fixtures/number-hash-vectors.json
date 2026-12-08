@@ -27,6 +27,11 @@
       "value": { "𐀀": 1, "😀": 2, "": 3 },
       "canonical": "{\"𐀀\":1,\"😀\":2,\"\":3}",
       "sha256": "sha256:da7371e814a506d3033e86aeaf595ce34a6170d04d4e0348206b1534812dfb72"
+    },
+    {
+      "value": { "lone": "\ud800" },
+      "canonical": "{\"lone\":\"\\ud800\"}",
+      "sha256": "sha256:dfde59801b80547e9ca56bd2fa7199b73366ccdaee9b5bcbb935a057e9fe80c2"
     }
   ],
   "price_table": {

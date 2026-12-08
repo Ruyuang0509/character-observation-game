@@ -1,0 +1,13 @@
+{
+  "action_type": "wait",
+  "target_id": "self",
+  "wait_minutes": 5,
+  "end_tick": 17,
+  "path": [],
+  "reserved_object_ids": [],
+  "ambient_line": {
+    "line_id": "rl_xq_25",
+    "slot": "alone",
+    "text": "{name}輕輕整理衣袖"
+  }
+}

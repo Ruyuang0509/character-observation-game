@@ -1,0 +1,11 @@
+{
+  "brush_past_stranger": [{ "line_id": "rl_a01", "text": "動" }, { "line_id": "rl_a02", "text": "動" }],
+  "brush_past_familiar": [{ "line_id": "rl_a03", "text": "動" }, { "line_id": "rl_a04", "text": "動" }, { "line_id": "rl_a05", "text": "動" }],
+  "same_table_stranger": [{ "line_id": "rl_a06", "text": "動" }, { "line_id": "rl_a07", "text": "動" }, { "line_id": "rl_a08", "text": "動" }],
+  "same_table_familiar": [{ "line_id": "rl_a09", "text": "動" }, { "line_id": "rl_a10", "text": "動" }, { "line_id": "rl_a11", "text": "動" }],
+  "greeted_stranger": [{ "line_id": "rl_a12", "text": "動" }, { "line_id": "rl_a13", "text": "動" }, { "line_id": "rl_a14", "text": "動" }],
+  "greeted_familiar": [{ "line_id": "rl_a15", "text": "動" }, { "line_id": "rl_a16", "text": "動" }, { "line_id": "rl_a17", "text": "動" }],
+  "someone_left": [{ "line_id": "rl_a18", "text": "動" }, { "line_id": "rl_a19", "text": "動" }, { "line_id": "rl_a20", "text": "動" }],
+  "came_home": [{ "line_id": "rl_a21", "text": "動" }, { "line_id": "rl_a22", "text": "動" }, { "line_id": "rl_a23", "text": "動" }],
+  "alone": [{ "line_id": "rl_a24", "text": "動" }, { "line_id": "rl_a25", "text": "動" }, { "line_id": "rl_a26", "text": "動" }, { "line_id": "rl_a27", "text": "動" }, { "line_id": "rl_a28", "text": "動" }, { "line_id": "rl_a29", "text": "動" }]
+}

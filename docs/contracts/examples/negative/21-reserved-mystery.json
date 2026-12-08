@@ -1,0 +1,15 @@
+{
+  "setup_version": "persona_setup.v1",
+  "packs": [],
+  "opening_hook": {
+    "template_id": "env_package_arrives",
+    "due_within_ticks": 30,
+    "mystery": {
+      "seed_id": "seed_package_owner",
+      "answer_token": { "kind": "owner", "value": "chr_test" },
+      "reveal_template_id": "env_package_reveal",
+      "dry_run": { "reachable_by_tick": 30 }
+    }
+  },
+  "content_hash": "sha256:e108498e7a15d22b69fcc90ae5c98afbf3013c262d0464fc9744f319bff29fde"
+}

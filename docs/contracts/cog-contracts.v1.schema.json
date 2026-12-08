@@ -78,6 +78,375 @@
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
+    "PersonaLevel": {
+      "type": "integer",
+      "minimum": -2,
+      "maximum": 2
+    },
+    "PersonaParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schedule_shift",
+        "need_weight",
+        "entertainment_pref",
+        "sociability",
+        "boredom_rate",
+        "greeting_style"
+      ],
+      "properties": {
+        "schedule_shift": {
+          "$ref": "#/$defs/PersonaLevel"
+        },
+        "need_weight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hunger",
+            "energy",
+            "social",
+            "fun"
+          ],
+          "properties": {
+            "hunger": {
+              "$ref": "#/$defs/PersonaLevel"
+            },
+            "energy": {
+              "$ref": "#/$defs/PersonaLevel"
+            },
+            "social": {
+              "$ref": "#/$defs/PersonaLevel"
+            },
+            "fun": {
+              "$ref": "#/$defs/PersonaLevel"
+            }
+          }
+        },
+        "entertainment_pref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "watch_tv",
+            "desk_work",
+            "watch_rain"
+          ],
+          "properties": {
+            "watch_tv": {
+              "$ref": "#/$defs/PersonaLevel"
+            },
+            "desk_work": {
+              "$ref": "#/$defs/PersonaLevel"
+            },
+            "watch_rain": {
+              "$ref": "#/$defs/PersonaLevel"
+            }
+          }
+        },
+        "sociability": {
+          "$ref": "#/$defs/PersonaLevel"
+        },
+        "boredom_rate": {
+          "$ref": "#/$defs/PersonaLevel"
+        },
+        "greeting_style": {
+          "type": "string",
+          "enum": [
+            "nod",
+            "wave",
+            "verbal",
+            "glance",
+            "none"
+          ]
+        }
+      }
+    },
+    "ReactionLine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line_id",
+        "text"
+      ],
+      "properties": {
+        "line_id": {
+          "type": "string",
+          "pattern": "^rl_[a-z0-9_]{1,40}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      }
+    },
+    "ReactionLibrary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "brush_past_stranger",
+        "brush_past_familiar",
+        "same_table_stranger",
+        "same_table_familiar",
+        "greeted_stranger",
+        "greeted_familiar",
+        "someone_left",
+        "came_home",
+        "alone"
+      ],
+      "properties": {
+        "brush_past_stranger": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "brush_past_familiar": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "same_table_stranger": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "same_table_familiar": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "greeted_stranger": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "greeted_familiar": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "someone_left": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "came_home": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "alone": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReactionLine"
+          },
+          "minItems": 6,
+          "maxItems": 6
+        }
+      }
+    },
+    "PersonaPack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "character_id",
+        "pack_id",
+        "pack_version",
+        "for_profile_version",
+        "params",
+        "reactions"
+      ],
+      "properties": {
+        "character_id": {
+          "$ref": "#/$defs/CharacterId"
+        },
+        "pack_id": {
+          "type": "string",
+          "pattern": "^pp_[a-z0-9_]{1,40}$"
+        },
+        "pack_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "for_profile_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "params": {
+          "$ref": "#/$defs/PersonaParams"
+        },
+        "reactions": {
+          "$ref": "#/$defs/ReactionLibrary"
+        }
+      }
+    },
+    "OpeningHookMystery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Reserved extension point. Revision 1.2 writers must not emit this field.",
+      "required": [
+        "seed_id",
+        "answer_token",
+        "reveal_template_id",
+        "dry_run"
+      ],
+      "properties": {
+        "seed_id": {
+          "type": "string",
+          "pattern": "^seed_[a-z0-9_]{1,40}$"
+        },
+        "answer_token": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "owner"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/CharacterId"
+            }
+          }
+        },
+        "reveal_template_id": {
+          "type": "string",
+          "pattern": "^env_[a-z0-9_]{1,40}$"
+        },
+        "dry_run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reachable_by_tick"
+          ],
+          "properties": {
+            "reachable_by_tick": {
+              "$ref": "#/$defs/Tick"
+            }
+          }
+        }
+      }
+    },
+    "OpeningHook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template_id",
+        "due_within_ticks"
+      ],
+      "properties": {
+        "template_id": {
+          "type": "string",
+          "pattern": "^env_[a-z0-9_]{1,40}$"
+        },
+        "due_within_ticks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "mystery": {
+          "$ref": "#/$defs/OpeningHookMystery"
+        }
+      }
+    },
+    "PersonaSetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "setup_version",
+        "packs",
+        "opening_hook",
+        "content_hash"
+      ],
+      "properties": {
+        "setup_version": {
+          "const": "persona_setup.v1"
+        },
+        "packs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PersonaPack"
+          },
+          "maxItems": 8
+        },
+        "opening_hook": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/OpeningHook"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content_hash": {
+          "$ref": "#/$defs/Sha256"
+        }
+      }
+    },
+    "AmbientLine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line_id",
+        "slot",
+        "text"
+      ],
+      "properties": {
+        "line_id": {
+          "type": "string",
+          "pattern": "^rl_[a-z0-9_]{1,40}$"
+        },
+        "slot": {
+          "type": "string",
+          "enum": [
+            "brush_past_stranger",
+            "brush_past_familiar",
+            "same_table_stranger",
+            "same_table_familiar",
+            "greeted_stranger",
+            "greeted_familiar",
+            "someone_left",
+            "came_home",
+            "alone"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        }
+      }
+    },
     "RulesetVersionKey": {
       "type": "string",
       "pattern": "^rs_[a-z0-9_.]{1,40}$"
@@ -2453,6 +2822,9 @@
         "animation_key": {
           "type": "string",
           "pattern": "^[a-z0-9_]{1,40}$"
+        },
+        "ambient_line": {
+          "$ref": "#/$defs/AmbientLine"
         }
       }
     },
@@ -3378,7 +3750,10 @@
               "pattern": "^lt_[a-z0-9_.]{1,40}$"
             },
             "contract_revision": {
-              "const": "1.1"
+              "enum": [
+                "1.1",
+                "1.2"
+              ]
             },
             "scene_template_version": {
               "$ref": "#/$defs/ContentVersionKey"
@@ -3392,6 +3767,9 @@
                 "type": "integer",
                 "minimum": 1
               }
+            },
+            "persona_setup_hash": {
+              "$ref": "#/$defs/Sha256"
             }
           }
         },
@@ -3429,6 +3807,9 @@
         "event_chain_head": {
           "$ref": "#/$defs/Sha256",
           "description": "Hash chain over canonical events: h_n = sha256(h_{n-1} || canonical(event_n))."
+        },
+        "persona_setup": {
+          "$ref": "#/$defs/PersonaSetup"
         },
         "initial_starts": {
           "type": "array",
@@ -3472,7 +3853,10 @@
                 ],
                 "properties": {
                   "contract_revision": {
-                    "const": "1.1"
+                    "enum": [
+                      "1.1",
+                      "1.2"
+                    ]
                   }
                 }
               }
@@ -3555,6 +3939,81 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "persona_setup"
+                ],
+                "properties": {
+                  "persona_setup": true
+                }
+              },
+              {
+                "required": [
+                  "versions"
+                ],
+                "properties": {
+                  "versions": {
+                    "type": "object",
+                    "required": [
+                      "persona_setup_hash"
+                    ],
+                    "properties": {
+                      "persona_setup_hash": true
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "events"
+                ],
+                "properties": {
+                  "events": {
+                    "type": "array",
+                    "contains": {
+                      "type": "object",
+                      "required": [
+                        "payload"
+                      ],
+                      "properties": {
+                        "payload": {
+                          "type": "object",
+                          "required": [
+                            "ambient_line"
+                          ],
+                          "properties": {
+                            "ambient_line": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "versions"
+            ],
+            "properties": {
+              "versions": {
+                "type": "object",
+                "required": [
+                  "contract_revision"
+                ],
+                "properties": {
+                  "contract_revision": {
+                    "const": "1.2"
+                  }
+                }
+              }
+            }
+          }
         }
       ]
     },
@@ -3573,7 +4032,10 @@
       ],
       "properties": {
         "contract_revision": {
-          "const": "1.1"
+          "enum": [
+            "1.1",
+            "1.2"
+          ]
         },
         "prefix_through_seq": {
           "type": "integer",
