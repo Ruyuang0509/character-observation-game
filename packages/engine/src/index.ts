@@ -27,6 +27,7 @@ export {
   NEUTRAL_PERSONA_PARAMS,
   createPersonaSetup,
   neutralPersonaSetup,
+  openingHookForWorld,
   personaContentHash,
   personaSetupForProfiles,
 } from "./persona-content.js";

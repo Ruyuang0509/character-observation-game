@@ -66,7 +66,7 @@ export function activitySegmentsForWindow(
       const boundary = Math.min(end, Math.max(start, requestedBoundary));
       if (boundary <= cursor) return;
       if (active !== undefined) {
-        const activeEnd = Math.min(boundary, active.rawEnd);
+        const activeEnd = Math.max(cursor, Math.min(boundary, active.rawEnd));
         push(
           cursor,
           activeEnd,

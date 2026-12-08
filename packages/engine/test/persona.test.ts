@@ -32,6 +32,10 @@ function withoutStateVersion(events: readonly CommittedEvent[]): unknown[] {
   return events.map(({ state_version: _stateVersion, ...event }) => event);
 }
 
+function cloneFixture<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 function personaState(
   setup: PersonaSetup = BUILT_IN_PERSONA_SETUP,
   tick = 1_080,
@@ -159,6 +163,42 @@ describe("rs_m7.1 persona setup and legacy isolation", () => {
       "chr_wenwen",
     ]);
     expect(custom.personaSetup?.opening_hook).toBeNull();
+  });
+
+  it("keeps the built-in opening hook when a fourth valid character joins the roster", () => {
+    const source = createBuiltInSample("built-in-fourth-character", "rs_m6.3");
+    const guestProfile = {
+      ...cloneFixture(source.profiles[2]!),
+      character_id: "chr_guest",
+      name: "訪客",
+    };
+    const guestCharacter = {
+      ...cloneFixture(source.world.characters[2]!),
+      character_id: "chr_guest",
+      position: { x: 13, y: 4 },
+      inventory: [],
+    };
+    const state = createEngineState({
+      worldConfig: source.worldConfig,
+      profiles: [...source.profiles, guestProfile],
+      runId: "run_builtinwithguest",
+      seed: "built-in-fourth-character",
+      characters: [...source.world.characters, guestCharacter] as WorldState["characters"],
+      itemHolders: Object.fromEntries(source.world.items.map((item) => [item.item_id, item.holder])),
+      rulesetVersion: "rs_m7.1",
+    });
+
+    expect(state.personaSetup?.packs.map((pack) => pack.character_id)).toEqual([
+      "chr_xiaoqing",
+      "chr_azhe",
+      "chr_wenwen",
+    ]);
+    expect(state.personaSetup?.opening_hook).toEqual(BUILT_IN_PERSONA_SETUP.opening_hook);
+    const progressed = advance(state, 30, new SeededRng(state.world.rng_state)).newState;
+    expect(progressed.events.filter((event) =>
+      event.type === "environment_event" &&
+      event.payload["template_id"] === "env_package_arrives" &&
+      event.payload["phase"] === undefined)).toHaveLength(1);
   });
 });
 

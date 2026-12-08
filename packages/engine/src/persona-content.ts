@@ -4,6 +4,7 @@ import type {
   PersonaPack,
   PersonaParams,
   PersonaSetup,
+  WorldConfig,
 } from "@cog/contracts";
 
 import { canonicalJson, sha256, type CanonicalJsonValue } from "./hash.js";
@@ -551,6 +552,15 @@ export const BUILT_IN_OPENING_HOOK = Object.freeze<OpeningHook>({
   template_id: "env_package_arrives",
   due_within_ticks: 30,
 });
+
+export function openingHookForWorld(
+  worldConfig: Pick<WorldConfig, "world_id" | "scene">,
+): OpeningHook | null {
+  return worldConfig.world_id === "wld_taipei_apartment" &&
+      worldConfig.scene.scene_id === "scn_apartment"
+    ? clone(BUILT_IN_OPENING_HOOK)
+    : null;
+}
 
 export function personaContentHash(
   content: Pick<PersonaSetup, "packs" | "opening_hook">,

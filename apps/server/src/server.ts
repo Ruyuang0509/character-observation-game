@@ -218,6 +218,8 @@ export interface ServerOptions {
   readonly maxModelCalls?: number;
   /** Present only while the paid-dispatch capability is negotiated for newly issued leases. */
   readonly semanticAttemptLimit?: number;
+  /** Test-only determinism seam; production callers normally use secure random ids. */
+  readonly idFactory?: (prefix: "run" | "dec" | "prp" | "sav" | "req" | "ply" | "ses") => string;
   readonly budgetLimits?: {
     readonly maxCalls?: number;
     readonly maxUsd?: number;
@@ -377,7 +379,7 @@ const HISTORICAL_PRICE_TABLES: Readonly<Record<string, Readonly<Record<string, {
   },
 };
 
-function id(prefix: "run" | "dec" | "prp" | "sav" | "req" | "ply" | "ses"): string {
+function randomId(prefix: "run" | "dec" | "prp" | "sav" | "req" | "ply" | "ses"): string {
   return prefix + "_" + randomBytes(10).toString("hex");
 }
 
@@ -1038,6 +1040,7 @@ function createLegacyInitialState(
       ? personaSetup ?? personaSetupForProfiles(body.profiles, BUILT_IN_OPENING_HOOK)
       : undefined;
     const sample = createBuiltInSample(seed, rulesetVersion, {
+      startTick: body.world_config.time.start_tick,
       ...(sealedSetup === undefined ? {} : { personaSetup: sealedSetup }),
     });
     return withStateHash({
@@ -1477,13 +1480,11 @@ function assertPersonaSnapshot(snapshot: SaveSnapshot): void {
   const personaRevision = snapshot.versions.contract_revision === "1.2";
   const hasPersonaFields = snapshot.persona_setup !== undefined ||
     snapshot.versions.persona_setup_hash !== undefined;
-  if (!personaRules && !personaRevision && !hasPersonaFields) {
-    return;
-  }
+  if (!personaRules && !hasPersonaFields) return;
   if (personaRules && !personaRevision) {
     versionMismatch("/versions/contract_revision", "rs_m7.1 存檔必須標記契約修訂 1.2。");
   }
-  if (!personaRules && !personaRevision) {
+  if (!personaRevision) {
     versionMismatch("/versions/contract_revision", "persona 封存欄位必須標記契約修訂 1.2。");
   }
   const setup = snapshot.persona_setup;
@@ -3310,6 +3311,14 @@ function validateVersionedReplay(snapshot: SaveSnapshot): ValidatedPortableRepla
 
 function validateRestoreReplay(envelope: RestoreWithEvidence): ValidatedPortableReplay {
   const snapshot = envelope.snapshot;
+  if (snapshot.versions.contract_revision === "1.2") {
+    if (!canonicalEqual(snapshot.initial_starts, envelope.initial_starts) ||
+        !canonicalEqual(snapshot.replay_trace, envelope.replay_trace) ||
+        !canonicalEqual(snapshot.replay_segments ?? [], envelope.replay_segments ?? [])) {
+      replayMismatch("inner and outer versioned replay evidence mismatch");
+    }
+    return validateVersionedReplay(snapshot);
+  }
   const ruleset = snapshot.versions.ruleset_version;
   if (!isRulesetVersion(ruleset)) throw new AppError("VERSION_UNSUPPORTED");
   const traces = [envelope.replay_trace, ...(envelope.replay_segments ?? [])]
@@ -3322,21 +3331,14 @@ function validateRestoreReplay(envelope: RestoreWithEvidence): ValidatedPortable
   );
   const state = replayTraceChain(initial, traces, envelope.replay_trace.decision_records !== undefined);
   assertReplayMatchesSnapshot(state, snapshot);
-  const versionedEvidence = snapshot.versions.contract_revision === "1.2";
   return {
     state,
-    evidence: versionedEvidence
-      ? {
-          kind: "1.1",
-          replayTrace: traces[0] as ReplayTrace,
-          replaySegments: traces.slice(1),
-        }
-      : {
-          kind: "restore",
-          initialStarts: envelope.initial_starts,
-          replayTrace: traces[0] as ReplayTrace,
-          replaySegments: traces.slice(1),
-        },
+    evidence: {
+      kind: "restore",
+      initialStarts: envelope.initial_starts,
+      replayTrace: traces[0] as ReplayTrace,
+      replaySegments: traces.slice(1),
+    },
     initialStarts: envelope.initial_starts,
   };
 }
@@ -3465,6 +3467,7 @@ function printChainEndReasons(state: Pick<EngineState, "runtime">): void {
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<CogServer> {
+  const id = options.idFactory ?? randomId;
   const maxBudgetCalls = options.budgetLimits?.maxCalls ?? DEFAULT_BUDGET_MAX_CALLS;
   const maxBudgetUsd = options.budgetLimits?.maxUsd ?? DEFAULT_BUDGET_MAX_USD;
   const maxBudgetTokens = options.budgetLimits?.maxTokens ?? DEFAULT_BUDGET_MAX_TOKENS;

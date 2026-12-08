@@ -206,6 +206,59 @@ describe("persona JS gate helpers", () => {
       expect(Object.values(minutes[actorId] ?? {}).reduce((sum, value) => sum + value, 0)).toBe(120);
     }
   });
+
+  it("never moves the accounting cursor before the clipped window when an action already ended", () => {
+    const first = {
+      event_id: "evt_000001",
+      run_id: "run_cursorclamp",
+      seq: 1,
+      state_version: 1,
+      tick: 0,
+      type: "action_started",
+      actor_id: "chr_xiaoqing",
+      payload: {
+        action_type: "interact_with",
+        target_id: "obj_tv",
+        affordance_id: "aff_watch_tv",
+        end_tick: 9,
+        path: [],
+        reserved_object_ids: [],
+      },
+      source: "rule",
+      decision_id: null,
+      proposal_id: null,
+      cause_event_ids: [],
+      perceived_by: [],
+      log_text: "先前行動。",
+    } as CommittedEvent;
+    const next = {
+      ...first,
+      event_id: "evt_000002",
+      seq: 2,
+      state_version: 2,
+      tick: 11,
+      payload: {
+        ...first.payload,
+        target_id: "obj_work_xiaoqing",
+        affordance_id: "aff_work_xiaoqing",
+        end_tick: 15,
+      },
+      log_text: "下一個行動。",
+    } as CommittedEvent;
+    const state = {
+      events: [first, next],
+      profiles: ACTORS.map((character_id) => ({ character_id })) as EngineState["profiles"],
+    };
+
+    const segments = activitySegmentsForWindow(state, 10, 20)
+      .filter((segment) => segment.actorId === "chr_xiaoqing");
+    expect(segments).toEqual([
+      { actorId: "chr_xiaoqing", from: 10, to: 11, category: "idle", startedEventId: null },
+      { actorId: "chr_xiaoqing", from: 11, to: 15, category: "desk", startedEventId: "evt_000002" },
+      { actorId: "chr_xiaoqing", from: 15, to: 20, category: "idle", startedEventId: null },
+    ]);
+    expect(segments.reduce((sum, segment) => sum + segment.to - segment.from, 0)).toBe(10);
+  });
 });
 
 describe("authored persona JS gate", () => {
