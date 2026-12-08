@@ -17,6 +17,15 @@ const MIN_TICK_ADVANCE = Math.max(1, Math.floor(1_500 * progressScale));
 const MIN_COMMITTED_EVENTS = Math.max(1, Math.floor(100 * progressScale));
 const MIN_PROVIDER_CALLS = Math.max(1, Math.floor(10 * progressScale));
 const MIN_DRAMATIC_REQUESTS = Math.max(1, Math.floor(10 * progressScale));
+// Save, reload and replay take longer as the history grows: the server rereads and rehashes it
+// and the page renders every event (measured 2026-12-08: about 0.25 ms per event for a browser
+// reload at 10.6k events). Runs longer than the default scale these waits with the committed
+// event count, with about four times headroom. The default run keeps Playwright's waits, and no
+// pass/fail threshold changes.
+const HISTORY_SCALED_WAITS = RUN_DURATION_MS > DEFAULT_DURATION_MS;
+function historyWait(defaultMs: number, eventCount: number, perEventMs: number): number {
+  return HISTORY_SCALED_WAITS ? Math.max(defaultMs, Math.ceil(eventCount * perEventMs)) : defaultMs;
+}
 const DRAMATIC_REASONS = new Set(["addressed", "interrupted", "perceived_event", "thread_beat", "plan_complete"]);
 const DECISIONS_PATH = /^\/v1\/runs\/[^/]+\/decisions$/u;
 const PROPOSAL_PATH = /^\/v1\/runs\/[^/]+\/decisions\/([^/]+)\/proposals$/u;
@@ -399,12 +408,14 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   expect(dramaticWithCommittedSource).toBeGreaterThanOrEqual(MIN_DRAMATIC_REQUESTS);
 
   await page.getByRole("button", { name: "儲存" }).click();
-  await expect(page.getByText("已儲存目前進度。")).toBeVisible();
+  await expect(page.getByText("已儲存目前進度。"))
+    .toBeVisible({ timeout: historyWait(5_000, events.length, 1) });
   const snapshot = await page.evaluate(() => window.__cog?.lastExport ?? null);
   expect(snapshot).not.toBeNull();
 
   await page.getByRole("button", { name: "讀檔" }).click();
-  await expect(page.getByText("已讀取存檔。")).toBeVisible();
+  await expect(page.getByText("已讀取存檔。"))
+    .toBeVisible({ timeout: historyWait(5_000, events.length, 1) });
   const loaded = await runSummary(page);
   const saved = snapshot as SnapshotShape;
   expect(loaded.state_hash).toBe(saved.state.state_hash);
@@ -419,7 +430,7 @@ test("驗收 1：離線以真實排程器跑完整存讀檔與回放循環", asy
   await page.waitForTimeout(3_000);
   await page.getByRole("button", { name: "跳到結尾" }).click();
   await expect(page.getByText("回放完成，所有狀態雜湊都一致。"))
-    .toBeVisible({ timeout: 60_000 });
+    .toBeVisible({ timeout: historyWait(60_000, events.length, 5) });
 
   const replay = await page.evaluate(() => ({
     matches: window.__cog?.replayHashMatches ?? null,

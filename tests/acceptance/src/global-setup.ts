@@ -59,6 +59,10 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const accessLogPath = path.join(artifactsPath, "playwright-access.log");
   const applicationLogPath = path.join(artifactsPath, "playwright-application.log");
   const generatedFiles = [...databaseFiles, accessLogPath, applicationLogPath];
+  // Long runs set COG_ACCEPTANCE_KEEP_LOGS=1 so the access and application logs survive teardown
+  // for diagnosis; they are still cleared at the start of the next run.
+  const keepLogs = process.env["COG_ACCEPTANCE_KEEP_LOGS"] === "1";
+  const teardownFiles = keepLogs ? databaseFiles : generatedFiles;
   await Promise.all(generatedFiles.map(async (file) => { await rm(file, { force: true }); }));
   await mkdir(artifactsPath, { recursive: true });
   await Promise.all([accessLogPath, applicationLogPath].map(async (file) => {
@@ -107,7 +111,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
         await game.close();
       } finally {
         restoreApplicationLogCapture();
-        await Promise.all(generatedFiles.map(async (file) => { await rm(file, { force: true }); }));
+        await Promise.all(teardownFiles.map(async (file) => { await rm(file, { force: true }); }));
       }
     };
   } catch (error) {
