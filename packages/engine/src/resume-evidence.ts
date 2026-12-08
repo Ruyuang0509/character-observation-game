@@ -420,6 +420,12 @@ export function stateFromSnapshotAndResumeEvidence(
   }
 
   return {
+    ...(options.rulesetVersion === "rs_m7.1" && snapshot.persona_setup !== undefined
+      ? {
+          personaSetup: clone(snapshot.persona_setup),
+          personaSeed: snapshot.seed,
+        }
+      : {}),
     worldConfig,
     profiles: clone(snapshot.profiles),
     world: clone(snapshot.state),
@@ -436,7 +442,12 @@ export function stateFromSnapshotAndResumeEvidence(
       ])),
       factTexts: { ...evidence.fact_texts },
       lastModelDecisionTick,
-      entertainmentTolerance: rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+      entertainmentTolerance: rebuildEntertainmentTolerance(
+        events,
+        snapshot.state.sim_tick,
+        snapshot.persona_setup,
+        options.rulesetVersion,
+      ),
       rulesetVersion: options.rulesetVersion,
       planCompleteChains: replay.state,
       ...(replay.budget === undefined ? {} : { planCompleteBudget: replay.budget }),

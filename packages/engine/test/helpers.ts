@@ -19,7 +19,7 @@ import {
 let sequence = 0;
 
 export function kitchenState(): EngineState {
-  const base = createBuiltInSample("test-seed");
+  const base = createBuiltInSample("test-seed", "rs_m6.3");
   const positions: Record<string, { x: number; y: number }> = {
     chr_xiaoqing: { x: 7, y: 9 },
     chr_azhe: { x: 9, y: 9 },

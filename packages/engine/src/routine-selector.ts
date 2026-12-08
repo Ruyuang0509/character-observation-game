@@ -22,6 +22,13 @@ import {
   staticGridFor,
 } from "./movement.js";
 import { findPath } from "./pathfinding.js";
+import {
+  isAwake,
+  personaEnabled,
+  personaLevelMultiplier,
+  personaParamsFor,
+  personaScheduleShiftMinutes,
+} from "./persona.js";
 import { SeededRng } from "./rng.js";
 import { characterById } from "./state.js";
 import type { EngineState } from "./types.js";
@@ -230,19 +237,57 @@ function normalScore(
   actor: CharacterState,
   candidate: ActivityCandidate,
 ): number {
+  const hasPersona = personaEnabled(state);
+  const params = personaParamsFor(state, actor.character_id);
+  const scoringTick = hasPersona
+    ? state.world.sim_tick - personaScheduleShiftMinutes(params.schedule_shift)
+    : state.world.sim_tick;
   let score = 0;
   for (const need of NEED_NAMES) {
     const before = actor.needs[need];
     const after = clampNeed(before + (candidate.affordance.effects[need] ?? 0));
     const actualChange = after - before;
-    const weight = scheduleWeight(candidate, need, state.world.sim_tick);
+    let weight = scheduleWeight(candidate, need, scoringTick);
+    if (hasPersona) {
+      weight = Math.trunc(weight * personaLevelMultiplier(params.need_weight[need]));
+      if (need === "fun" &&
+          (candidate.entertainmentKind === "watch_tv" ||
+           candidate.entertainmentKind === "desk_work" ||
+           candidate.entertainmentKind === "watch_rain")) {
+        weight = Math.trunc(
+          weight * personaLevelMultiplier(params.entertainment_pref[candidate.entertainmentKind]),
+        );
+      }
+    }
     if (actualChange < 0) score += before * -actualChange * weight;
     else if (actualChange > 0) score -= Math.max(1, before) * actualChange * weight;
   }
   const personal = candidate.object.object_id.endsWith(
     actor.character_id.replace(/^chr_/u, ""),
   );
-  return personal ? Math.trunc(score * 1.25) : score;
+  if (personal) score = Math.trunc(score * 1.25);
+  if (hasPersona && state.world.characters.some((other) =>
+    other.character_id !== actor.character_id &&
+    isAwake(other) &&
+    other.location_id === candidate.object.location_id)) {
+    score = Math.trunc(score * personaLevelMultiplier(params.sociability));
+  }
+  return score;
+}
+
+/** Inspectable score helper used by the fixed persona selector unit cases. */
+export function routineScoreForTesting(
+  state: EngineState,
+  actorId: string,
+  objectId: string,
+  affordanceId: string,
+): number | undefined {
+  const actor = characterById(state, actorId);
+  if (actor === undefined) return undefined;
+  const candidate = feasibleActivities(state, actor).find((entry) =>
+    entry.object.object_id === objectId &&
+    entry.affordance.affordance_id === affordanceId);
+  return candidate === undefined ? undefined : normalScore(state, actor, candidate);
 }
 
 function actualReduction(

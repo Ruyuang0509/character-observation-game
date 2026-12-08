@@ -249,7 +249,7 @@ describe("M6-E rules-only routine selection", () => {
   });
 
   it("crosses the former 30-minute boundaries using rules and creates no idle work", () => {
-    const base = createBuiltInSample("m6e-no-idle");
+    const base = createBuiltInSample("m6e-no-idle", "rs_m6.3");
     const progressed = advance(base, 61, new SeededRng(base.world.rng_state));
 
     expect(progressed.events.some((event) => event.type === "action_started" && event.source === "rule"))
@@ -264,7 +264,7 @@ describe("M6-E rules-only routine selection", () => {
   });
 
   it("reaches a witnessed, cause-backed dramatic trigger within 600 ticks", () => {
-    let state = createBuiltInSample();
+    let state = createBuiltInSample(undefined, "rs_m6.3");
     const initialTick = state.world.sim_tick;
     const triggers = new Map<string, typeof state.pendingDecisions[number]>();
     let firstPackageTrigger: typeof state.pendingDecisions[number] | undefined;
@@ -333,7 +333,7 @@ describe("M6-E rules-only routine selection", () => {
   });
 
   it("keeps one unwitnessed package across multiple cooldowns without dramatic work", () => {
-    const base = createBuiltInSample("m6e-empty-genkan");
+    const base = createBuiltInSample("m6e-empty-genkan", "rs_m6.3");
     const packageTemplate = base.worldConfig.event_deck.find((entry) =>
       entry.template_id === "env_package_arrives");
     expect(packageTemplate).toBeDefined();
@@ -383,7 +383,7 @@ describe("M6-E rules-only routine selection", () => {
   });
 
   it("lets reply deadlines and urgent needs outrank waiting for a co-witness", () => {
-    const base = createBuiltInSample("m6e-package-priority");
+    const base = createBuiltInSample("m6e-package-priority", "rs_m6.3");
     const allAway = withStateHash({
       ...base,
       world: {
@@ -824,7 +824,7 @@ describe("M6-E nod and deterministic stepping", () => {
   });
 
   it("keeps events and world content equivalent across whole, split, and save/load advances", () => {
-    const initial = createBuiltInSample("m6e-split-advance");
+    const initial = createBuiltInSample("m6e-split-advance", "rs_m6.3");
     const prepared = withCommittedDramaticTrigger(initial, "chr_xiaoqing");
     const base = prepared.state;
     expect(base.world.state_version).toBe(initial.world.state_version + 1);
@@ -920,7 +920,7 @@ describe("M6-E nod and deterministic stepping", () => {
   });
 
   it("moves a fresh sample identically in one 240-tick batch and 240 single ticks", () => {
-    const initial = createBuiltInSample();
+    const initial = createBuiltInSample(undefined, "rs_m6.3");
     const startingPositions = Object.fromEntries(initial.world.characters.map((actor) => [
       actor.character_id,
       actor.position,

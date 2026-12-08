@@ -13,11 +13,54 @@ export {
   ENTERTAINMENT_GAIN_PER_FUN_POINT,
   ENTERTAINMENT_RESTORE_THRESHOLD,
   ENTERTAINMENT_TOLERANCE_SCALE,
+  entertainmentToleranceGain,
   entertainmentKindForAffordance,
   entertainmentToleranceFor,
   rebuildEntertainmentTolerance,
   type EntertainmentKind,
 } from "./entertainment.js";
+export {
+  BUILT_IN_OPENING_HOOK,
+  BUILT_IN_PERSONA_PACKS,
+  BUILT_IN_PERSONA_PACKS_BY_KEY,
+  BUILT_IN_PERSONA_SETUP,
+  NEUTRAL_PERSONA_PARAMS,
+  createPersonaSetup,
+  neutralPersonaSetup,
+  personaContentHash,
+  personaSetupForProfiles,
+} from "./persona-content.js";
+export {
+  brushPastCharacter,
+  greetingStyleTail,
+  isAwake,
+  personaEnabled,
+  personaLevelMultiplier,
+  personaPackFor,
+  personaParamsFor,
+  personaScheduleShiftMinutes,
+  personaSetupIssues,
+  selectAmbientLine,
+  type AmbientSelectionInput,
+  type AmbientSlot,
+  type PersonaSetupIssue,
+} from "./persona.js";
+export {
+  activityMinutesForWindow,
+  activitySegmentsForWindow,
+  jensenShannonDivergence,
+  personaActivityCategory,
+  type ActivityDistribution,
+  type ActivityMinutes,
+  type ActivitySegment,
+} from "./persona-js-gate.js";
+export {
+  exportPersonaBlindTranscript,
+  type BlindTranscriptEntry,
+  type BlindTranscriptTrack,
+  type PersonaBlindTranscript,
+  type PersonaBlindTranscriptOptions,
+} from "./persona-transcript.js";
 export {
   buildDecisionContext,
   issueDecision,
@@ -99,6 +142,7 @@ export {
   isRulesetVersion,
   rulesetParameters,
   type PlanCompleteRules,
+  type PersonaRules,
   type RulesetParameters,
   type RulesetVersion,
 } from "./rulesets.js";
@@ -115,6 +159,7 @@ export {
 } from "./mutations.js";
 export {
   selectRoutine,
+  routineScoreForTesting,
   type ProtectedRoutine,
   type RoutineSelection,
   type RoutineSelectionOptions,
@@ -204,6 +249,9 @@ export type {
   ModelOutput,
   ObjectState,
   PendingDecision,
+  PersonaPack,
+  PersonaParams,
+  PersonaSetup,
   Position,
   Relationship,
   ViolationCode,

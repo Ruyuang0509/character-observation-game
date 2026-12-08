@@ -8,6 +8,7 @@ import type {
   Memory,
   ModelOutput,
   PendingDecision,
+  PersonaSetup,
   Position,
   ViolationCode,
   WorldConfig,
@@ -148,6 +149,10 @@ export interface AwaitingReply {
 }
 
 export interface EngineState {
+  /** Sealed run content. Present only for rs_m7.1 states. */
+  readonly personaSetup?: PersonaSetup;
+  /** Original seed used only by deterministic persona-line hashing. */
+  readonly personaSeed?: string;
   readonly worldConfig: WorldConfig;
   readonly profiles: CharacterProfile[];
   readonly world: WorldState;
@@ -204,6 +209,7 @@ export interface CreateStateOptions {
   readonly itemOwners?: Readonly<Record<string, string | null>>;
   readonly weather?: WorldState["environment"]["weather"];
   readonly rulesetVersion?: RulesetVersion;
+  readonly personaSetup?: PersonaSetup;
 }
 
 export type ProposalInput = ActionProposal | unknown;

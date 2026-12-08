@@ -45,6 +45,12 @@ import {
   runtimeWithPlanCompleteSourceOwner,
 } from "./plan-chain.js";
 import {
+  brushPastCharacter,
+  greetingStyleTail,
+  personaPackFor,
+  selectAmbientLine,
+} from "./persona.js";
+import {
   addPending,
   beginBatch,
   clearAwaitingReply,
@@ -781,9 +787,10 @@ function routineLogText(
   draft: EngineState,
   actorId: string,
   selected: SelectedRoutine,
+  hasBrushAmbient: boolean,
 ): string {
   const actor = characterById(draft, actorId);
-  const nodTarget = selected.path.length <= 1 || actor === undefined
+  const legacyNodTarget = selected.path.length <= 1 || actor === undefined
     ? undefined
     : draft.world.characters
         .filter((character) =>
@@ -807,9 +814,15 @@ function routineLogText(
       (selected.path.length <= 1 ? "" : "前往") +
       (sharedMealCompanions.length === 0 ? "吃東西" : "一起吃東西") +
       "，目標是" + selected.targetLabel + "。";
-  return nodTarget === undefined
-    ? activity
-    : activity + "途中向" + profileName(draft, nodTarget.character_id) + "點了點頭。";
+  if (draft.runtime.rulesetVersion !== "rs_m7.1" ||
+      personaPackFor(draft, actorId) === undefined) {
+    return legacyNodTarget === undefined
+      ? activity
+      : activity + "途中向" + profileName(draft, legacyNodTarget.character_id) + "點了點頭。";
+  }
+  const brushTarget = brushPastCharacter(draft, actorId, selected.path);
+  if (brushTarget === undefined || hasBrushAmbient) return activity;
+  return activity + greetingStyleTail(draft, actorId, brushTarget.character_id);
 }
 
 function startSelectedRoutine(
@@ -834,6 +847,13 @@ function startSelectedRoutine(
           : object),
     };
   }
+  const ambientLine = selectAmbientLine(draft, {
+    actorId,
+    path: selected.path,
+    output: selected.output,
+    routine: true,
+    pendingSeq: draft.world.last_event_seq + 1,
+  });
   const started = emit(draft, {
     type: "action_started",
     actorId,
@@ -852,10 +872,17 @@ function startSelectedRoutine(
       ...(selected.animationKey === undefined
         ? {}
         : { animation_key: selected.animationKey }),
+      ...(ambientLine === undefined ? {} : { ambient_line: ambientLine }),
     },
     source: "rule",
     perceivedBy: charactersInLocation(draft, actor.location_id),
-    logText: routineLogText(draft, actorId, selected),
+    logText: routineLogText(
+      draft,
+      actorId,
+      selected,
+      ambientLine?.slot === "brush_past_stranger" ||
+        ambientLine?.slot === "brush_past_familiar",
+    ),
   });
   if (selected.path.length > 1) {
     emit(draft, {
@@ -995,9 +1022,24 @@ function emitPackagePerceivedTriggers(
  */
 function dealDuePackageEvent(draft: MutableEngineState): void {
   if (typeof draft.world.environment.flags["package_waiting_event_id"] === "string") return;
-  if (draft.world.sim_tick < draft.world.environment.next_director_tick) return;
+  const openingHook = draft.runtime.rulesetVersion === "rs_m7.1"
+    ? draft.personaSetup?.opening_hook
+    : null;
+  const openingHookFired = openingHook === null || openingHook === undefined
+    ? true
+    : draft.events.some((event) =>
+        event.type === "environment_event" &&
+        event.payload["template_id"] === openingHook.template_id);
+  const openingPending = openingHook !== null &&
+    openingHook !== undefined &&
+    !openingHookFired;
+  if (!openingPending &&
+      draft.world.sim_tick < draft.world.environment.next_director_tick) return;
+  const templateId = openingPending
+    ? openingHook.template_id
+    : "env_package_arrives";
   const template = draft.worldConfig.event_deck.find((entry) =>
-    entry.template_id === "env_package_arrives");
+    entry.template_id === templateId);
   if (template === undefined || template.location_id === undefined) return;
 
   const witnesses = charactersInLocation(draft, template.location_id)

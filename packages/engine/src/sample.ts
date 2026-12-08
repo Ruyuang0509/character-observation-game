@@ -1,5 +1,6 @@
-import type { CharacterProfile, WorldConfig, WorldState } from "@cog/contracts";
+import type { CharacterProfile, PersonaSetup, WorldConfig, WorldState } from "@cog/contracts";
 
+import { BUILT_IN_PERSONA_SETUP } from "./persona-content.js";
 import { CURRENT_RULESET_VERSION, type RulesetVersion } from "./rulesets.js";
 import { createEngineState, withStateHash } from "./state.js";
 import type { EngineState } from "./types.js";
@@ -200,9 +201,19 @@ const BUILT_IN_CHARACTERS = [
 export function createBuiltInSample(
   seed = "5f2c9a7e13b40d68",
   rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  options: {
+    readonly startTick?: number;
+    readonly personaSetup?: PersonaSetup;
+  } = {},
 ): EngineState {
+  const worldConfig = options.startTick === undefined
+    ? BUILT_IN_WORLD_CONFIG
+    : {
+        ...BUILT_IN_WORLD_CONFIG,
+        time: { ...BUILT_IN_WORLD_CONFIG.time, start_tick: options.startTick },
+      };
   const base = createEngineState({
-    worldConfig: BUILT_IN_WORLD_CONFIG,
+    worldConfig,
     profiles: BUILT_IN_PROFILES,
     runId: "run_builtinsample",
     seed,
@@ -214,6 +225,9 @@ export function createBuiltInSample(
     itemOwners: { itm_pudding: "chr_wenwen", itm_umbrella: "chr_azhe" },
     weather: "rain",
     rulesetVersion,
+    ...(rulesetVersion === "rs_m7.1"
+      ? { personaSetup: options.personaSetup ?? BUILT_IN_PERSONA_SETUP }
+      : {}),
   });
   const objects = base.world.objects.map((object) =>
     object.object_id === "obj_fridge"

@@ -165,7 +165,7 @@ async function startServer(options: Omit<ServerOptions, "databasePath"> = {}, da
     ? await mkdtemp(join(tmpdir(), "cog-server-"))
     : resolve(databasePath, "..");
   const path = databasePath ?? join(directory, "game.sqlite");
-  const app = await createServer({ ...options, databasePath: path });
+  const app = await createServer({ defaultRulesetVersion: "rs_m6.3", ...options, databasePath: path });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("Expected a TCP listener.");

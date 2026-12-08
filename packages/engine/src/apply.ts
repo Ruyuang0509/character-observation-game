@@ -33,6 +33,7 @@ import {
 } from "./movement.js";
 import { SeededRng } from "./rng.js";
 import { runtimeWithCommittedPlanComplete } from "./plan-chain.js";
+import { selectAmbientLine } from "./persona.js";
 import { characterById, locationAt, profileName } from "./state.js";
 import type {
   ApplyResult,
@@ -422,6 +423,18 @@ export function apply(
   const itemOwnerAtStart = output.item_id === "none"
     ? null
     : draft.runtime.items[output.item_id]?.ownerId ?? null;
+  const causeEventIds = draft.runtime.rulesetVersion === "rs_core.1" ||
+      validated.decision.trigger.source_event_id === null
+    ? []
+    : [validated.decision.trigger.source_event_id];
+  const ambientLine = selectAmbientLine(draft, {
+    actorId,
+    path: validated.path,
+    output,
+    causeEventIds,
+    routine: false,
+    pendingSeq: draft.world.last_event_seq + 1,
+  });
   const started = emit(draft, {
     type: "action_started",
     actorId,
@@ -435,14 +448,12 @@ export function apply(
       path: validated.path,
       reserved_object_ids: validated.reservedObjectIds,
       ...(validated.affordance === undefined ? {} : { animation_key: validated.affordance.animation_key }),
+      ...(ambientLine === undefined ? {} : { ambient_line: ambientLine }),
     },
     source,
     decisionId: validated.proposal.decision_id,
     proposalId: committedProposalId,
-    causeEventIds: draft.runtime.rulesetVersion === "rs_core.1" ||
-        validated.decision.trigger.source_event_id === null
-      ? []
-      : [validated.decision.trigger.source_event_id],
+    causeEventIds,
     perceivedBy,
     logText: legacyCore
       ? profileName(draft, actorId) + "開始" + output.action_type + "。"

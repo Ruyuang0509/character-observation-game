@@ -1,6 +1,8 @@
-import type { Affordance, CommittedEvent } from "@cog/contracts";
+import type { Affordance, CommittedEvent, PersonaSetup } from "@cog/contracts";
 
 import type { MutableEngineState } from "./mutations.js";
+import { personaLevelMultiplier, personaPackFor } from "./persona.js";
+import type { RulesetVersion } from "./rulesets.js";
 import type {
   EngineState,
   EntertainmentToleranceEntry,
@@ -24,6 +26,17 @@ function withHysteresis(valueFixed: number, wasExcluded: boolean): boolean {
   if (valueFixed > ENTERTAINMENT_EXCLUDE_THRESHOLD) return true;
   if (valueFixed < ENTERTAINMENT_RESTORE_THRESHOLD) return false;
   return wasExcluded;
+}
+
+export function entertainmentToleranceGain(
+  actualFunReduction: number,
+  boredomRate = 0,
+): number {
+  return Math.trunc(
+    Math.max(0, Math.round(actualFunReduction)) *
+      ENTERTAINMENT_GAIN_PER_FUN_POINT *
+      personaLevelMultiplier(boredomRate),
+  );
 }
 
 function decayEntry(
@@ -78,6 +91,8 @@ export function entertainmentKindForAffordance(
 export function rebuildEntertainmentTolerance(
   events: readonly CommittedEvent[],
   throughTick: number,
+  personaSetup?: PersonaSetup,
+  rulesetVersion?: RulesetVersion,
 ): EntertainmentToleranceState {
   let result: EntertainmentToleranceState = {};
   const completions = [...events]
@@ -103,10 +118,12 @@ export function rebuildEntertainmentTolerance(
       },
       event.tick,
     );
+    const boredomRate = rulesetVersion === "rs_m7.1"
+      ? personaSetup?.packs.find((pack) => pack.character_id === actorId)?.params.boredom_rate ?? 0
+      : 0;
     const valueFixed = Math.min(
       ENTERTAINMENT_TOLERANCE_SCALE,
-      current.valueFixed +
-        Math.max(0, Math.round(actualFunReduction)) * ENTERTAINMENT_GAIN_PER_FUN_POINT,
+      current.valueFixed + entertainmentToleranceGain(actualFunReduction, boredomRate),
     );
     result = {
       ...result,
@@ -140,6 +157,8 @@ export function ensureEntertainmentTolerance(state: EngineState): EngineState {
       entertainmentTolerance: rebuildEntertainmentTolerance(
         state.events,
         state.world.sim_tick,
+        state.personaSetup,
+        state.runtime.rulesetVersion,
       ),
     },
   };
@@ -153,7 +172,12 @@ export function entertainmentToleranceFor(
   const stored = state.runtime.entertainmentTolerance?.[actorId]?.[kind];
   if (stored !== undefined) return decayEntry(stored, state.world.sim_tick);
   const rebuilt = state.runtime.entertainmentTolerance === undefined
-    ? rebuildEntertainmentTolerance(state.events, state.world.sim_tick)[actorId]?.[kind]
+    ? rebuildEntertainmentTolerance(
+        state.events,
+        state.world.sim_tick,
+        state.personaSetup,
+        state.runtime.rulesetVersion,
+      )[actorId]?.[kind]
     : undefined;
   return rebuilt ?? { valueFixed: 0, excluded: false, updatedTick: state.world.sim_tick };
 }
@@ -163,7 +187,12 @@ export function decayEntertainmentTolerance(
   throughTick: number,
 ): void {
   const current = draft.runtime.entertainmentTolerance ??
-    rebuildEntertainmentTolerance(draft.events, throughTick);
+    rebuildEntertainmentTolerance(
+      draft.events,
+      throughTick,
+      draft.personaSetup,
+      draft.runtime.rulesetVersion,
+    );
   const decayed = Object.fromEntries(Object.entries(current).map(([actorId, kinds]) => [
     actorId,
     Object.fromEntries(Object.entries(kinds).map(([kind, entry]) => [
@@ -184,7 +213,12 @@ export function recordEntertainmentCompletion(
   actualFunReduction: number,
 ): void {
   const tolerance = draft.runtime.entertainmentTolerance ??
-    rebuildEntertainmentTolerance(draft.events, draft.world.sim_tick);
+    rebuildEntertainmentTolerance(
+      draft.events,
+      draft.world.sim_tick,
+      draft.personaSetup,
+      draft.runtime.rulesetVersion,
+    );
   const current = decayEntry(
     tolerance[actorId]?.[kind] ?? {
       valueFixed: 0,
@@ -195,8 +229,10 @@ export function recordEntertainmentCompletion(
   );
   const valueFixed = Math.min(
     ENTERTAINMENT_TOLERANCE_SCALE,
-    current.valueFixed +
-      Math.max(0, Math.round(actualFunReduction)) * ENTERTAINMENT_GAIN_PER_FUN_POINT,
+    current.valueFixed + entertainmentToleranceGain(
+      actualFunReduction,
+      personaPackFor(draft, actorId)?.params.boredom_rate ?? 0,
+    ),
   );
   draft.runtime = {
     ...draft.runtime,

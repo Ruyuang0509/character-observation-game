@@ -59,6 +59,7 @@ import {
 } from "@cog/contracts";
 import {
   BUILT_IN_PROFILES,
+  BUILT_IN_OPENING_HOOK,
   BUILT_IN_WORLD_CONFIG,
   CURRENT_RULESET_VERSION,
   EMPTY_EVENT_CHAIN_HASH,
@@ -86,6 +87,8 @@ import {
   isRulesetVersion,
   nextEventChainHash,
   planCompletePendingAllowed,
+  personaSetupIssues,
+  personaSetupForProfiles,
   readyPendingDecisions,
   replayOpenLeases,
   replayOrderHighWater,
@@ -208,6 +211,8 @@ export interface ServerClock {
 
 export interface ServerOptions {
   readonly databasePath?: string;
+  /** Overrides the ruleset used for newly created runs; omitted in production. */
+  readonly defaultRulesetVersion?: RulesetVersion;
   readonly databaseMigrationHooks?: DatabaseMigrationHooks;
   readonly clock?: ServerClock;
   readonly leaseSeconds?: number;
@@ -1028,9 +1033,15 @@ function createLegacyInitialState(
   runId: string,
   seed: string,
   rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  personaSetup?: NonNullable<EngineState["personaSetup"]>,
 ): EngineState {
   if (usesBuiltInInitializer(body)) {
-    const sample = createBuiltInSample(seed, rulesetVersion);
+    const sealedSetup = rulesetVersion === "rs_m7.1"
+      ? personaSetup ?? personaSetupForProfiles(body.profiles, BUILT_IN_OPENING_HOOK)
+      : undefined;
+    const sample = createBuiltInSample(seed, rulesetVersion, {
+      ...(sealedSetup === undefined ? {} : { personaSetup: sealedSetup }),
+    });
     return withStateHash({
       ...sample,
       worldConfig: body.world_config,
@@ -1073,6 +1084,7 @@ function createLegacyInitialState(
       { kind: "location" as const, id: firstLocation.location_id },
     ])),
     rulesetVersion,
+    ...(personaSetup === undefined ? {} : { personaSetup }),
   });
 }
 
@@ -1086,16 +1098,17 @@ function createInitialState(
   runId: string,
   seed: string,
   rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+  personaSetup?: NonNullable<EngineState["personaSetup"]>,
 ): InitialRunState {
   validateRunProfileReferences(body.world_config, body.profiles);
   if (body.starts === undefined) {
-    const state = createLegacyInitialState(body, runId, seed, rulesetVersion);
+    const state = createLegacyInitialState(body, runId, seed, rulesetVersion, personaSetup);
     return { state, initialStarts: resolvedStartsFromState(state.world.characters) };
   }
 
   const builtIn = usesBuiltInInitializer(body);
   const builtInState = builtIn
-    ? createLegacyInitialState(body, runId, seed, rulesetVersion)
+    ? createLegacyInitialState(body, runId, seed, rulesetVersion, personaSetup)
     : undefined;
   const resolved = builtInState === undefined
     ? resolveInitialStarts(body.world_config, body.profiles, body.starts)
@@ -1154,6 +1167,7 @@ function createInitialState(
         { kind: "location" as const, id: firstLocation.location_id },
       ])),
       rulesetVersion,
+      ...(personaSetup === undefined ? {} : { personaSetup }),
     }),
     initialStarts: resolved,
   };
@@ -1316,9 +1330,26 @@ function storedDecisionHasCause(state: EngineState, decision: StoredDecision): b
 }
 
 function publishedPendingDecisions(state: EngineState): PendingDecision[] {
-  return state.runtime.rulesetVersion === "rs_core.1"
-    ? state.pendingDecisions
-    : readyPendingDecisions(state);
+  if (state.runtime.rulesetVersion === "rs_core.1") return state.pendingDecisions;
+  const ready = readyPendingDecisions(state);
+  // rs_m7.1 idle work is resolved entirely by the rule scheduler. Publishing
+  // it as leaseable work would make a client ask /decisions for a trigger the
+  // server intentionally cannot lease, producing a spurious 204. Publish the
+  // highest-priority dramatic turn only; its commit publishes the next one,
+  // so one actor cannot invalidate a concurrently advertised fresh context.
+  if (state.runtime.rulesetVersion !== "rs_m7.1") return ready;
+  const actorIds = [...new Set(
+    ready.filter(isDramaticPendingDecision).map((pending) => pending.actor_id),
+  )];
+  const published = actorIds.flatMap((actorId) => {
+    const trigger = nextDramaticTrigger(state, actorId);
+    return trigger === undefined ? [] : [trigger];
+  }).sort((left, right) =>
+    PENDING_PRIORITY[right.reason] - PENDING_PRIORITY[left.reason] ||
+    left.not_before_tick - right.not_before_tick ||
+    left.actor_id.localeCompare(right.actor_id))
+    .slice(0, 1);
+  return published;
 }
 
 function storedDecisionCauseIsPending(state: EngineState, decision: StoredDecision): boolean {
@@ -1413,10 +1444,64 @@ function snapshotHistoryIsValid(snapshot: SaveSnapshot): boolean {
     stateHash(snapshot.state) === snapshot.state.state_hash;
 }
 
-function runVersionsForCreate(body: CreateRunBody): KnownRunVersions {
+function isVersionedRevision(
+  revision: SaveSnapshot["versions"]["contract_revision"],
+): revision is "1.1" | "1.2" {
+  return revision === "1.1" || revision === "1.2";
+}
+
+function assertPersonaSnapshot(snapshot: SaveSnapshot): void {
+  const personaRules = snapshot.versions.ruleset_version === "rs_m7.1";
+  if (!personaRules) {
+    if (snapshot.versions.contract_revision === "1.2" ||
+        snapshot.persona_setup !== undefined ||
+        snapshot.versions.persona_setup_hash !== undefined) {
+      versionMismatch("/versions/contract_revision", "舊規則版本不可攜帶 persona 1.2 封存。");
+    }
+    return;
+  }
+  if (snapshot.versions.contract_revision !== "1.2") {
+    versionMismatch("/versions/contract_revision", "rs_m7.1 存檔必須標記契約修訂 1.2。");
+  }
+  const setup = snapshot.persona_setup;
+  if (setup === undefined) {
+    versionMismatch("/persona_setup", "rs_m7.1 存檔缺少 persona 封存。");
+  }
+  if (snapshot.versions.persona_setup_hash !== setup.content_hash) {
+    versionMismatch("/versions/persona_setup_hash", "persona 封存雜湊索引不一致。");
+  }
+  const issues = personaSetupIssues(setup, {
+    profiles: snapshot.profiles,
+    worldConfig: snapshot.world_config,
+  });
+  for (const [index, event] of snapshot.events.entries()) {
+    if (event.type !== "action_started") continue;
+    const ambient = event.payload["ambient_line"] as { text?: unknown } | undefined;
+    if (typeof ambient?.text === "string" && ambient.text.includes("{")) {
+      issues.push({
+        path: "/events/" + String(index) + "/payload/ambient_line/text",
+        detail: "ambient line contains an unresolved placeholder",
+      });
+    }
+  }
+  if (issues.length > 0) {
+    throw new AppError("SCHEMA_INVALID", {
+      violations: issues.slice(0, 20).map((issue) => ({
+        code: "FIELD_COMBINATION" as const,
+        path: issue.path,
+        detail: issue.detail,
+      })),
+    });
+  }
+}
+
+function runVersionsForCreate(
+  body: CreateRunBody,
+  rulesetVersion: RulesetVersion = CURRENT_RULESET_VERSION,
+): KnownRunVersions {
   return {
     engine_version: ENGINE_VERSION,
-    ruleset_version: CURRENT_RULESET_VERSION,
+    ruleset_version: rulesetVersion,
     content_version: body.world_config.content_version,
     scene_template_version: body.world_config.scene_template_version ?? body.world_config.content_version,
     profile_versions: Object.fromEntries(body.profiles.map((profile) => [
@@ -1435,6 +1520,7 @@ function versionMismatch(path: string, detail: string): never {
 }
 
 function versionsFromSnapshot(snapshot: SaveSnapshot): KnownRunVersions {
+  assertPersonaSnapshot(snapshot);
   if (snapshot.versions.content_version !== snapshot.world_config.content_version) {
     versionMismatch("/versions/content_version", "存檔的世界內容版本互相矛盾。");
   }
@@ -1442,13 +1528,13 @@ function versionsFromSnapshot(snapshot: SaveSnapshot): KnownRunVersions {
     profile.character_id,
     profile.profile_version,
   ]));
-  const sceneTemplateVersion = snapshot.versions.contract_revision === "1.1"
+  const sceneTemplateVersion = isVersionedRevision(snapshot.versions.contract_revision)
     ? snapshot.versions.scene_template_version
     : snapshot.versions.content_version;
   if (sceneTemplateVersion === undefined) {
     versionMismatch("/versions/scene_template_version", "存檔缺少場景範本版本。");
   }
-  if (snapshot.versions.contract_revision === "1.1") {
+  if (isVersionedRevision(snapshot.versions.contract_revision)) {
     if (Object.keys(profileVersions).length !== snapshot.profiles.length) {
       versionMismatch("/profiles", "存檔包含重複的角色識別碼。");
     }
@@ -1531,7 +1617,7 @@ function assertStoredVersionsMatchSnapshot(snapshot: SaveSnapshot, versions: Run
 }
 
 function validateSnapshotInitialStarts(snapshot: SaveSnapshot): void {
-  if (snapshot.versions.contract_revision !== "1.1") return;
+  if (!isVersionedRevision(snapshot.versions.contract_revision)) return;
   try {
     validateResolvedStarts(snapshot.world_config, snapshot.profiles, snapshot.initial_starts ?? []);
   } catch (error) {
@@ -1543,7 +1629,7 @@ function validateSnapshotInitialStarts(snapshot: SaveSnapshot): void {
           world_config: snapshot.world_config,
           profiles: snapshot.profiles,
           seed: snapshot.seed,
-        } as CreateRunBody, trace.origin_run_id, snapshot.seed, ruleset);
+        } as CreateRunBody, trace.origin_run_id, snapshot.seed, ruleset, snapshot.persona_setup);
         if (canonicalJson(legacy.initialStarts as unknown as CanonicalJsonValue) ===
             canonicalJson((snapshot.initial_starts ?? []) as unknown as CanonicalJsonValue) &&
             legacy.state.world.state_hash === trace.initial_state_hash) {
@@ -1668,6 +1754,11 @@ function outputDecisionRecords(evidence: WriterEvidence, runId: string): Dramati
 function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: string): SaveSnapshot {
   ensureSupportedRunVersions(run.versions);
   const versioned = run.writerEvidence?.kind === "1.1";
+  const personaVersioned = run.versions.ruleset_version === "rs_m7.1";
+  const personaSetup = run.state.personaSetup;
+  if (personaVersioned && (!versioned || personaSetup === undefined)) {
+    throw new AppError("INTERNAL");
+  }
   const replayTrace = versioned
     ? traceForOutput(run.writerEvidence.replayTrace, run.runId)
     : undefined;
@@ -1688,9 +1779,12 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
       log_template_version: run.versions.log_template_version,
       ...(versioned
         ? {
-            contract_revision: "1.1" as const,
+            contract_revision: personaVersioned ? "1.2" as const : "1.1" as const,
             scene_template_version: run.versions.scene_template_version,
             profile_versions: run.versions.profile_versions,
+            ...(personaVersioned
+              ? { persona_setup_hash: personaSetup!.content_hash }
+              : {}),
           }
         : {}),
     },
@@ -1706,6 +1800,9 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
     memories: run.state.memories,
     events: run.state.events,
     event_chain_head: run.state.eventChainHead,
+    ...(personaVersioned
+      ? { persona_setup: personaSetup! }
+      : {}),
     ...(versioned
       ? {
           initial_starts: run.initialStarts as NonNullable<SaveSnapshot["initial_starts"]>,
@@ -1716,6 +1813,7 @@ function snapshotFor(run: StoredRun, saveId: string, label: string, createdAt: s
         }
       : {}),
   };
+  assertPersonaSnapshot(snapshot);
   if (!saveSnapshotValidator(snapshot)) throw selfCheckFailure("saveSnapshotValidator", saveSnapshotValidator.errors);
   return snapshot;
 }
@@ -2606,6 +2704,12 @@ function stateFromSnapshot(
       snapshot.versions.content_version,
   };
   const restored: EngineState = {
+    ...(rules.rulesetVersion === "rs_m7.1" && snapshot.persona_setup !== undefined
+      ? {
+          personaSetup: structuredClone(snapshot.persona_setup),
+          personaSeed: snapshot.seed,
+        }
+      : {}),
     worldConfig: restoredWorldConfig,
     profiles: snapshot.profiles,
     world: { ...snapshot.state, run_id: runId },
@@ -2620,7 +2724,12 @@ function stateFromSnapshot(
       factTexts,
       lastModelDecisionTick: privateState?.runtime.lastModelDecisionTick ?? lastModelDecisionTick,
       entertainmentTolerance: privateState?.runtime.entertainmentTolerance ??
-        rebuildEntertainmentTolerance(events, snapshot.state.sim_tick),
+        rebuildEntertainmentTolerance(
+          events,
+          snapshot.state.sim_tick,
+          snapshot.persona_setup,
+          rules.rulesetVersion,
+        ),
       rulesetVersion: rules.rulesetVersion,
       // Private saves persist the cache, but both same-run load and portable
       // import deliberately verify it from committed action causes in order.
@@ -2698,17 +2807,23 @@ function attachVersionedEvidence(
   if (evidence.kind !== "1.1") return snapshot;
   const replaySegments = evidence.replaySegments.map((trace) =>
     traceForOutput(trace, snapshot.run_id));
+  const personaVersioned = state.runtime.rulesetVersion === "rs_m7.1";
+  const personaSetup = state.personaSetup;
+  if (personaVersioned && personaSetup === undefined) throw new AppError("INTERNAL");
   return {
     ...snapshot,
     versions: {
       ...snapshot.versions,
-      contract_revision: "1.1",
+      contract_revision: personaVersioned ? "1.2" : "1.1",
       scene_template_version: snapshot.world_config.scene_template_version ??
         snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
       profile_versions: Object.fromEntries(snapshot.profiles.map((profile) => [
         profile.character_id,
         profile.profile_version,
       ])),
+      ...(personaVersioned
+        ? { persona_setup_hash: personaSetup!.content_hash }
+        : {}),
     },
     world_config: {
       ...snapshot.world_config,
@@ -2716,6 +2831,7 @@ function attachVersionedEvidence(
         snapshot.versions.scene_template_version ?? snapshot.versions.content_version,
     },
     initial_starts: initialStarts as NonNullable<SaveSnapshot["initial_starts"]>,
+    ...(personaVersioned ? { persona_setup: personaSetup! } : {}),
     resume_evidence: resumeEvidenceFromState(state),
     decision_records: outputDecisionRecords(evidence, snapshot.run_id),
     replay_trace: traceForOutput(evidence.replayTrace, snapshot.run_id),
@@ -2792,6 +2908,11 @@ function replayEvidenceForPortable(
 
 function canonicalEqual(left: unknown, right: unknown): boolean {
   return canonicalJson(left as CanonicalJsonValue) === canonicalJson(right as CanonicalJsonValue);
+}
+
+function canonicalEqualOptional(left: unknown, right: unknown): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return canonicalEqual(left, right);
 }
 
 function replayMismatch(detail: string): never {
@@ -3041,7 +3162,7 @@ function replayTraceChain(
 }
 
 function assertReplayMatchesSnapshot(state: EngineState, snapshot: SaveSnapshot): void {
-  const stateWorldConfig = snapshot.versions.contract_revision === "1.1"
+  const stateWorldConfig = isVersionedRevision(snapshot.versions.contract_revision)
     ? state.worldConfig
     : unmarkedWorldConfig(state.worldConfig);
   if (state.world.run_id !== snapshot.run_id ||
@@ -3050,6 +3171,7 @@ function assertReplayMatchesSnapshot(state: EngineState, snapshot: SaveSnapshot)
       !canonicalEqual(state.world, snapshot.state) ||
       !canonicalEqual(state.memories, snapshot.memories) ||
       !canonicalEqual(state.events, snapshot.events) ||
+      !canonicalEqualOptional(state.personaSetup, snapshot.persona_setup) ||
       state.eventChainHead !== snapshot.event_chain_head) {
     replayMismatch("replayed terminal snapshot mismatch");
   }
@@ -3072,7 +3194,13 @@ function replayInitialState(
   } as unknown as CreateRunBody;
   let initialized: InitialRunState | undefined;
   try {
-    const explicit = createInitialState(explicitBody, originRunId, snapshot.seed, rulesetVersion);
+    const explicit = createInitialState(
+      explicitBody,
+      originRunId,
+      snapshot.seed,
+      rulesetVersion,
+      snapshot.persona_setup,
+    );
     if (canonicalEqual(explicit.initialStarts, initialStarts)) initialized = explicit;
   } catch {
     // An omitted starts field intentionally uses the pinned legacy initializer.
@@ -3083,14 +3211,20 @@ function replayInitialState(
         world_config: snapshot.world_config,
         profiles: snapshot.profiles,
         seed: snapshot.seed,
-      } as CreateRunBody, originRunId, snapshot.seed, rulesetVersion);
+      } as CreateRunBody, originRunId, snapshot.seed, rulesetVersion, snapshot.persona_setup);
       if (canonicalEqual(legacy.initialStarts, initialStarts)) initialized = legacy;
     } catch {
       // Report one stable replay-evidence diagnostic below.
     }
   }
   if (initialized === undefined) replayMismatch("initial_starts do not reproduce the pinned initializer");
-  return initialized.state;
+  return rulesetVersion === "rs_m7.1" && snapshot.persona_setup !== undefined
+    ? {
+        ...initialized.state,
+        personaSetup: structuredClone(snapshot.persona_setup),
+        personaSeed: snapshot.seed,
+      }
+    : initialized.state;
 }
 
 interface ValidatedPortableReplay {
@@ -3307,6 +3441,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
   const graceTicks = options.decisionGraceTicks ?? 5;
   const maxModelCalls = options.maxModelCalls ?? 3;
   const semanticAttemptLimit = options.semanticAttemptLimit ?? 3;
+  const defaultRulesetVersion = options.defaultRulesetVersion ?? CURRENT_RULESET_VERSION;
   if (!Number.isInteger(semanticAttemptLimit) ||
       semanticAttemptLimit < 1 || semanticAttemptLimit > 3) {
     throw new RangeError("Invalid semantic attempt limit.");
@@ -3648,12 +3783,12 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
     const seed = body.seed ?? DEFAULT_SEED;
     const initialized = (() => {
       try {
-        return createInitialState(body, runId, seed);
+        return createInitialState(body, runId, seed, defaultRulesetVersion);
       } catch (error) {
         return createRunFieldError(error);
       }
     })();
-    const versions = runVersionsForCreate(body);
+    const versions = runVersionsForCreate(body, defaultRulesetVersion);
     const writerEvidence: WriterEvidence = {
       kind: "1.1",
       replayTrace: createReplayTrace(initialized.state),
@@ -3856,7 +3991,9 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       if (!run.state.world.characters.some((character) => character.character_id === body.actor_id)) {
         throw new AppError("DECISION_NOT_FOUND", { details: { run_id: run.runId } });
       }
-      if (body.kind !== "character_action") return reply.status(204).send();
+      if (body.kind !== "character_action") {
+        return reply.status(204).send();
+      }
       const paidDispatchRequested = request.headers["x-cog-paid-dispatch"] === "1";
       let paidDispatchState = run.paidDispatchState;
       if (run.schedulerMode === "paid" &&
@@ -4433,7 +4570,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
       const savedState = database.getSaveState(request.params.saveId, ownerId);
       const storedEvidence = database.getSaveResumeEvidence(request.params.saveId, ownerId);
       let writerEvidence = database.getSaveWriterEvidence(request.params.saveId, ownerId);
-      if (writerEvidence === undefined && snapshot.versions.contract_revision === "1.1") {
+      if (writerEvidence === undefined && isVersionedRevision(snapshot.versions.contract_revision)) {
         writerEvidence = validateVersionedReplay(snapshot).evidence;
       }
       const savePointWriterEvidence = writerEvidence;
@@ -4536,7 +4673,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         replayMismatch("inner and outer replay_trace mismatch");
       }
       restored = validateRestoreReplay(restore);
-    } else if (snapshot.versions.contract_revision === "1.1") {
+    } else if (isVersionedRevision(snapshot.versions.contract_revision)) {
       restored = validateVersionedReplay(snapshot);
     } else {
       refuseLossyRestore(legacyRestoreIssues(snapshot));

@@ -8,6 +8,7 @@ import type {
 } from "@cog/contracts";
 
 import { canonicalJson, EMPTY_EVENT_CHAIN_HASH, sha256, type CanonicalJsonValue } from "./hash.js";
+import { createPersonaSetup } from "./persona-content.js";
 import { initialPlanCompleteBudget } from "./plan-chain.js";
 import { SeededRng } from "./rng.js";
 import { CURRENT_RULESET_VERSION, rulesetParameters } from "./rulesets.js";
@@ -30,6 +31,11 @@ export function withStateHash(state: EngineState): EngineState {
 
 export function createEngineState(options: CreateStateOptions): EngineState {
   const rulesetVersion = options.rulesetVersion ?? CURRENT_RULESET_VERSION;
+  const personaSetup = rulesetVersion === "rs_m7.1"
+    ? JSON.parse(JSON.stringify(
+        options.personaSetup ?? createPersonaSetup([], null),
+      )) as NonNullable<EngineState["personaSetup"]>
+    : undefined;
   const rng = new SeededRng(options.seed);
   const relationships = options.worldConfig.initial_relationships.map((entry) => ({ ...entry })) as Relationship[];
   const objects = options.worldConfig.scene.objects.map((object) => ({
@@ -74,7 +80,8 @@ export function createEngineState(options: CreateStateOptions): EngineState {
     environment: {
       weather: options.weather ?? "clear",
       flags: {},
-      next_director_tick: options.worldConfig.time.start_tick + 120,
+      next_director_tick: options.worldConfig.time.start_tick +
+        (personaSetup?.opening_hook === null || personaSetup?.opening_hook === undefined ? 120 : 1),
     },
     state_hash: "sha256:" + "00".repeat(32),
   };
@@ -83,6 +90,9 @@ export function createEngineState(options: CreateStateOptions): EngineState {
     ...profile.secrets.map((fact) => [fact.fact_id, fact.text] as const),
   ]));
   const state: EngineState = {
+    ...(personaSetup === undefined
+      ? {}
+      : { personaSetup, personaSeed: options.seed }),
     worldConfig: options.worldConfig,
     profiles: options.profiles,
     world,
