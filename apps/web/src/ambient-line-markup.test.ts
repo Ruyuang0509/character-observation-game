@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -23,7 +24,11 @@ vi.mock("pixi.js", () => ({
   Text: class {},
 }));
 
-import { SceneAmbientOverlay } from "./scene.js";
+import {
+  SceneAmbientOverlay,
+  resolveSceneAmbientLinePlacement,
+  sameAmbientOverlayActorPositions,
+} from "./scene.js";
 import { loadSceneArtForWorld } from "./scene-art.js";
 
 function event(withAmbientLine: boolean): CommittedEvent {
@@ -63,7 +68,7 @@ describe("ambient-line React markup", () => {
       shownAtMs: 1_000,
     };
 
-    const markup = renderToStaticMarkup(SceneAmbientOverlay({
+    const markup = renderToStaticMarkup(createElement(SceneAmbientOverlay, {
       art,
       projection,
       ambientLines: [ambient],
@@ -73,7 +78,7 @@ describe("ambient-line React markup", () => {
     expect(markup).toContain("輕輕整理衣袖");
     expect(markup).not.toContain("blockquote");
 
-    const emptyMarkup = renderToStaticMarkup(SceneAmbientOverlay({
+    const emptyMarkup = renderToStaticMarkup(createElement(SceneAmbientOverlay, {
       art,
       projection,
       ambientLines: [],
@@ -82,7 +87,67 @@ describe("ambient-line React markup", () => {
     expect(emptyMarkup).not.toContain("輕輕整理衣袖");
   });
 
-  it("places ambient text outside speech bounds and flips it at the map edge", () => {
+  it("recompares rendered positions only while the ambient overlay is non-empty", () => {
+    const ambientEvent = event(true);
+    const before = { chr_xiaoqing: { x: 3, y: 4 } };
+    const after = { chr_xiaoqing: { x: 10, y: 4 } };
+
+    expect(sameAmbientOverlayActorPositions([ambientEvent], before, after)).toBe(false);
+    expect(sameAmbientOverlayActorPositions([], before, after)).toBe(true);
+  });
+
+  it("uses measured line width to choose right, left, then an in-stage vertical placement", () => {
+    const right = resolveSceneAmbientLinePlacement({
+      anchorX: 40,
+      anchorY: 100,
+      stageWidth: 320,
+      stageHeight: 192,
+      lineWidth: 80,
+      lineHeight: 24,
+      gap: 8,
+      blockingRect: { left: 32, right: 48, top: 80, bottom: 112 },
+      preferBelow: false,
+    });
+    expect(right.mode).toBe("right");
+
+    const left = resolveSceneAmbientLinePlacement({
+      anchorX: 280,
+      anchorY: 100,
+      stageWidth: 320,
+      stageHeight: 192,
+      lineWidth: 80,
+      lineHeight: 24,
+      gap: 8,
+      blockingRect: { left: 272, right: 288, top: 80, bottom: 112 },
+      preferBelow: false,
+    });
+    expect(left.mode).toBe("left");
+
+    const speech = { left: 93, right: 227, top: 48, bottom: 112 };
+    const vertical = resolveSceneAmbientLinePlacement({
+      anchorX: 160,
+      anchorY: 112,
+      stageWidth: 320,
+      stageHeight: 192,
+      lineWidth: 252,
+      lineHeight: 24,
+      gap: 8,
+      blockingRect: speech,
+      preferBelow: true,
+    });
+    expect(vertical.mode).toBe("below");
+    expect(vertical.left).toBeGreaterThanOrEqual(0);
+    expect(vertical.left + 252).toBeLessThanOrEqual(320);
+    expect(vertical.top).toBeGreaterThanOrEqual(0);
+    expect(vertical.top + 24).toBeLessThanOrEqual(192);
+    expect(vertical.top).toBeGreaterThanOrEqual(speech.bottom);
+
+    const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    expect(styles).toMatch(/\.scene-ambient-line\s*\{[\s\S]*?max-width:\s*calc\(100% -/u);
+    expect(styles).not.toMatch(/\.scene-ambient-line-flip/u);
+  });
+
+  it("renders the edge actor's ambient line with measurable placement metadata", () => {
     const art = loadSceneArtForWorld(BUILT_IN_WORLD_CONFIG);
     const baseProjection = projectDisplayState(createBuiltInSample().world, []);
     const projection = {
@@ -92,7 +157,7 @@ describe("ambient-line React markup", () => {
         chr_xiaoqing: { x: art.grid.width - 1, y: 1 },
       },
     };
-    const markup = renderToStaticMarkup(SceneAmbientOverlay({
+    const markup = renderToStaticMarkup(createElement(SceneAmbientOverlay, {
       art,
       projection,
       ambientLines: [{
@@ -103,14 +168,8 @@ describe("ambient-line React markup", () => {
       }],
     }));
 
-    expect(markup).toContain("scene-ambient-line-flip");
-    const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-    expect(styles).toMatch(
-      /\.scene-ambient-line\s*\{[\s\S]*?translate\(\s*calc\(var\(--scene-bubble-width\) \/ 2 \+ var\(--space-2\)\)/u,
-    );
-    expect(styles).toMatch(
-      /\.scene-ambient-line-flip[\s\S]*?calc\(-100% - var\(--scene-bubble-width\) \/ 2 - var\(--space-2\)\)/u,
-    );
+    expect(markup).toContain('data-positioned="false"');
+    expect(markup).toContain('data-scene-actor-id="chr_xiaoqing"');
   });
 
   it("appends ambient text readably on its existing event row", () => {

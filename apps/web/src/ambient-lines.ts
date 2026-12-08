@@ -63,16 +63,27 @@ function commonEventPrefixLength(
   if (sharedLength === 0) return 0;
   const previousBoundary = previous[sharedLength - 1];
   const nextBoundary = next[sharedLength - 1];
-  if (previousBoundary?.event_id === nextBoundary?.event_id
-      && previous[0]?.event_id === next[0]?.event_id) {
+  if (sameEventIdentity(previousBoundary, nextBoundary)
+      && sameEventIdentity(previous[0], next[0])) {
     return sharedLength;
   }
   let commonLength = 0;
   while (commonLength < sharedLength
-      && previous[commonLength]?.event_id === next[commonLength]?.event_id) {
+      && sameEventIdentity(previous[commonLength], next[commonLength])) {
     commonLength += 1;
   }
   return commonLength;
+}
+
+function sameEventIdentity(
+  left: CommittedEvent | undefined,
+  right: CommittedEvent | undefined,
+): boolean {
+  return left !== undefined
+    && right !== undefined
+    && left.run_id === right.run_id
+    && left.event_id === right.event_id
+    && left.seq === right.seq;
 }
 
 interface IndexedAmbientEvent {
@@ -103,8 +114,7 @@ export class AmbientLinePrefixTracker {
       displayedEvents,
       nextPrefixLength,
     );
-    let nextIndexed = this.#indexedAmbientEvents;
-    let changed = false;
+    let nextIndexed: IndexedAmbientEvent[] | null = null;
 
     if (commonLength < this.#prefixLength) {
       const retained = this.#indexedAmbientEvents.filter(
@@ -112,7 +122,6 @@ export class AmbientLinePrefixTracker {
       );
       if (retained.length !== this.#indexedAmbientEvents.length) {
         nextIndexed = retained;
-        changed = true;
       }
     }
 
@@ -121,14 +130,13 @@ export class AmbientLinePrefixTracker {
       if (event === undefined || event.actor_id === null || ambientLineText(event) === null) {
         continue;
       }
-      if (!changed) nextIndexed = [...nextIndexed];
-      nextIndexed = [...nextIndexed, { event, prefixIndex: index }];
-      changed = true;
+      if (nextIndexed === null) nextIndexed = [...this.#indexedAmbientEvents];
+      nextIndexed.push({ event, prefixIndex: index });
     }
 
     this.#prefixEvents = displayedEvents;
     this.#prefixLength = nextPrefixLength;
-    if (changed) {
+    if (nextIndexed !== null) {
       this.#indexedAmbientEvents = nextIndexed;
       this.#ambientEvents = nextIndexed.length === 0
         ? this.#emptyAmbientEvents

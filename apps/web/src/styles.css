@@ -287,7 +287,8 @@ h3 {
   position: absolute;
   top: var(--scene-ambient-top);
   left: var(--scene-ambient-left);
-  max-width: var(--scene-bubble-width);
+  width: max-content;
+  max-width: calc(100% - var(--space-4));
   overflow: hidden;
   border-radius: var(--radius-control);
   background: var(--color-surface-deep);
@@ -296,32 +297,11 @@ h3 {
   font-size: var(--font-small);
   pointer-events: none;
   text-overflow: ellipsis;
-  transform: translate(
-    calc(var(--scene-bubble-width) / 2 + var(--space-2)),
-    calc(-100% - var(--space-3))
-  );
   white-space: nowrap;
 }
 
-.scene-ambient-line-below {
-  transform: translate(
-    calc(var(--scene-bubble-width) / 2 + var(--space-2)),
-    var(--space-4)
-  );
-}
-
-.scene-ambient-line-flip {
-  transform: translate(
-    calc(-100% - var(--scene-bubble-width) / 2 - var(--space-2)),
-    calc(-100% - var(--space-3))
-  );
-}
-
-.scene-ambient-line-flip.scene-ambient-line-below {
-  transform: translate(
-    calc(-100% - var(--scene-bubble-width) / 2 - var(--space-2)),
-    var(--space-4)
-  );
+.scene-ambient-line[data-positioned="false"] {
+  visibility: hidden;
 }
 
 .scene-event-marker {

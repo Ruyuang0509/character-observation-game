@@ -1,6 +1,6 @@
 /// <reference types="node" />
 
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -192,6 +192,13 @@ describe("blind-match export", () => {
       location_id: "loc_kitchen",
       name: "冰箱",
     } as { object_id: string; location_id: string; name: string });
+    Object.assign(fixture.world_config, {
+      event_templates: [{
+        template_id: "env_package_arrives",
+        location_id: "loc_kitchen",
+        label: "管理員通知有包裹",
+      }],
+    });
     fixture.events[2]!.log_text = "文文從 loc_kitchen 回來。";
     await writeFile(inputPath, JSON.stringify(fixture), "utf8");
 
@@ -207,6 +214,32 @@ describe("blind-match export", () => {
     const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
     expect(viewer).toContain("從 廚房 回來");
     expect(viewer).not.toContain("從 冰箱 回來");
+    expect(viewer).not.toContain("從 管理員通知有包裹 回來");
+  });
+
+  it("preserves punctuation after contract-shaped ID tokens", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    const fixture = fixtureSave();
+    fixture.world_config.scene.locations.push({
+      location_id: "loc_kitchen",
+      name: "廚房",
+    });
+    fixture.events[0]!.log_text = "Went to loc_kitchen. Then chr_xiaoqing.";
+    await writeFile(inputPath, JSON.stringify(fixture), "utf8");
+
+    await exportBlindMatch({
+      inputPath,
+      outputDirectory: output,
+      fromTick: 100,
+      hours: 1,
+      viewers: 1,
+      seed: "punctuation-seed",
+    });
+
+    const viewer = await readFile(join(output, "viewer-01.md"), "utf8");
+    expect(viewer).toMatch(/Went to 廚房\. Then [甲乙丙]\./u);
   });
 
   it("removes identities, varies seeded permutations, and reproduces the same files", async () => {
@@ -286,6 +319,42 @@ describe("blind-match export", () => {
     expect(await readFile(join(output, "viewer-02.md"), "utf8")).toContain("匿名日常紀錄");
   });
 
+  it("serializes overlapping exports with an exclusive output-directory lock", async () => {
+    const root = await temporaryDirectory();
+    const inputPath = join(root, "save.json");
+    const output = join(root, "output");
+    await writeFile(inputPath, JSON.stringify(fixtureSave()), "utf8");
+
+    const results = await Promise.allSettled([
+      exportBlindMatch({
+        inputPath,
+        outputDirectory: output,
+        fromTick: 100,
+        hours: 1,
+        viewers: 1,
+        seed: "overlap-one",
+      }),
+      exportBlindMatch({
+        inputPath,
+        outputDirectory: output,
+        fromTick: 100,
+        hours: 1,
+        viewers: 2,
+        seed: "overlap-two",
+      }),
+    ]);
+
+    expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(results.filter(({ status }) => status === "rejected")).toHaveLength(1);
+    const answer = JSON.parse(await readFile(join(output, "answer-key.json"), "utf8"));
+    const files = await readdir(output);
+    const exportedViewerCount = Object.keys(answer.viewers).length;
+    expect(files.filter((filename) => /^viewer-\d{2}\.md$/u.test(filename))).toHaveLength(
+      exportedViewerCount,
+    );
+    expect(files).not.toContain(".blind-match-export.lock");
+  });
+
   it("exempts only answer-key mapping values from identity checks", () => {
     const profiles = fixtureSave().profiles;
     const answerKey = {
@@ -306,5 +375,36 @@ describe("blind-match export", () => {
       new Map([["answer-key.json", JSON.stringify(answerKey)]]),
       profiles,
     )).toThrow(/answer-key\.json.*chr_xiaoqing/u);
+  });
+
+  it("masks validated answer mappings before both name and ID leak checks", () => {
+    const profiles = structuredClone(fixtureSave().profiles);
+    profiles[0]!.name = "xiaoqing";
+    const answerKey = {
+      format_version: "blind-match.v1",
+      input_file_hash: "sha256:test",
+      window: { from_tick: 100, to_tick_exclusive: 160, hours: 1 },
+      seed: "safe-seed",
+      viewers: {
+        "viewer-01": {
+          甲: "chr_xiaoqing",
+          乙: "chr_azhe",
+          丙: "chr_wenwen",
+        },
+      },
+    };
+
+    expect(() => assertNoIdentityLeaks(
+      new Map([["answer-key.json", JSON.stringify(answerKey)]]),
+      profiles,
+    )).not.toThrow();
+
+    expect(() => assertNoIdentityLeaks(
+      new Map([[
+        "answer-key.json",
+        JSON.stringify({ ...answerKey, seed: "xiaoqing" }),
+      ]]),
+      profiles,
+    )).toThrow(/answer-key\.json.*xiaoqing/u);
   });
 });

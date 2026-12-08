@@ -10,6 +10,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1605,35 +1606,256 @@ function speakerColor(art: SceneArtV1, actorId: string): string {
   return art.palette.wenwen;
 }
 
+export interface SceneAmbientBlockingRect {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+export interface SceneAmbientLinePlacement {
+  readonly mode: "right" | "left" | "above" | "below";
+  readonly left: number;
+  readonly top: number;
+}
+
+export interface SceneAmbientLinePlacementInput {
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly stageWidth: number;
+  readonly stageHeight: number;
+  readonly lineWidth: number;
+  readonly lineHeight: number;
+  readonly gap: number;
+  readonly blockingRect: SceneAmbientBlockingRect;
+  readonly preferBelow: boolean;
+}
+
+function clampLayoutValue(value: number, minimum: number, maximum: number): number {
+  return Math.max(minimum, Math.min(Math.max(minimum, maximum), value));
+}
+
+export function resolveSceneAmbientLinePlacement({
+  anchorX,
+  anchorY,
+  stageWidth,
+  stageHeight,
+  lineWidth,
+  lineHeight,
+  gap,
+  blockingRect,
+  preferBelow,
+}: SceneAmbientLinePlacementInput): SceneAmbientLinePlacement {
+  const boundedStageWidth = Math.max(0, stageWidth);
+  const boundedStageHeight = Math.max(0, stageHeight);
+  const boundedLineWidth = Math.min(Math.max(0, lineWidth), boundedStageWidth);
+  const boundedLineHeight = Math.min(Math.max(0, lineHeight), boundedStageHeight);
+  const boundedGap = Math.max(0, gap);
+  const blocking = {
+    left: Math.min(anchorX, blockingRect.left),
+    right: Math.max(anchorX, blockingRect.right),
+    top: Math.min(anchorY, blockingRect.top),
+    bottom: Math.max(anchorY, blockingRect.bottom),
+  };
+  const alignedTop = clampLayoutValue(
+    anchorY - boundedLineHeight / 2,
+    0,
+    boundedStageHeight - boundedLineHeight,
+  );
+  const right = blocking.right + boundedGap;
+  if (right + boundedLineWidth <= boundedStageWidth) {
+    return { mode: "right", left: right, top: alignedTop };
+  }
+  const left = blocking.left - boundedGap - boundedLineWidth;
+  if (left >= 0) return { mode: "left", left, top: alignedTop };
+
+  const centeredLeft = clampLayoutValue(
+    anchorX - boundedLineWidth / 2,
+    0,
+    boundedStageWidth - boundedLineWidth,
+  );
+  const aboveCandidate = {
+    mode: "above" as const,
+    top: blocking.top - boundedGap - boundedLineHeight,
+  };
+  const belowCandidate = {
+    mode: "below" as const,
+    top: blocking.bottom + boundedGap,
+  };
+  const verticalCandidates = preferBelow
+    ? [belowCandidate, aboveCandidate] as const
+    : [aboveCandidate, belowCandidate] as const;
+  const fitting = verticalCandidates.find(({ top }) => (
+    top >= 0 && top + boundedLineHeight <= boundedStageHeight
+  ));
+  if (fitting !== undefined) {
+    return { mode: fitting.mode, left: centeredLeft, top: fitting.top };
+  }
+
+  const first = verticalCandidates[0];
+  const second = verticalCandidates[1];
+  const firstTop = clampLayoutValue(
+    first.top,
+    0,
+    boundedStageHeight - boundedLineHeight,
+  );
+  const secondTop = clampLayoutValue(
+    second.top,
+    0,
+    boundedStageHeight - boundedLineHeight,
+  );
+  const fallback = Math.abs(first.top - firstTop) <= Math.abs(second.top - secondTop)
+    ? { mode: first.mode, top: firstTop }
+    : { mode: second.mode, top: secondTop };
+  return { mode: fallback.mode, left: centeredLeft, top: fallback.top };
+}
+
+export function sameAmbientOverlayActorPositions(
+  ambientEvents: readonly CommittedEvent[],
+  previousPositions: Readonly<Record<string, Position | undefined>>,
+  nextPositions: Readonly<Record<string, Position | undefined>>,
+): boolean {
+  if (ambientEvents.length === 0) return true;
+  for (const event of ambientEvents) {
+    if (event.actor_id === null) continue;
+    const previous = previousPositions[event.actor_id];
+    const next = nextPositions[event.actor_id];
+    if (previous?.x !== next?.x || previous?.y !== next?.y) return false;
+  }
+  return true;
+}
+
+function sameAmbientPlacements(
+  previous: ReadonlyMap<string, SceneAmbientLinePlacement>,
+  next: ReadonlyMap<string, SceneAmbientLinePlacement>,
+): boolean {
+  if (previous.size !== next.size) return false;
+  for (const [eventId, placement] of previous) {
+    const candidate = next.get(eventId);
+    if (candidate?.mode !== placement.mode
+        || candidate.left !== placement.left
+        || candidate.top !== placement.top) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function SceneAmbientOverlay({
   art,
   projection,
   ambientLines,
+  stageWidth,
 }: {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly ambientLines: readonly VisibleSceneAmbientLine[];
+  readonly stageWidth?: number;
 }): React.JSX.Element {
+  const elementByEventId = useRef(new Map<string, HTMLSpanElement>());
+  const [measuredPlacements, setMeasuredPlacements] = useState<
+    ReadonlyMap<string, SceneAmbientLinePlacement>
+  >(new Map());
+
+  useLayoutEffect(() => {
+    if (ambientLines.length === 0) {
+      setMeasuredPlacements((current) => current.size === 0 ? current : new Map());
+      return;
+    }
+    const firstElement = elementByEventId.current.get(ambientLines[0]?.eventId ?? "");
+    const stageElement = firstElement?.parentElement;
+    if (stageElement === null || stageElement === undefined) return;
+    const stageRect = stageElement.getBoundingClientRect();
+    if (stageRect.width <= 0 || stageRect.height <= 0) return;
+    const speechBubbles = Array.from(
+      stageElement.querySelectorAll<HTMLElement>(".scene-speech-bubble"),
+    );
+    const nextPlacements = new Map<string, SceneAmbientLinePlacement>();
+
+    for (const ambientLine of ambientLines) {
+      const element = elementByEventId.current.get(ambientLine.eventId);
+      const position = projection.renderedPositions[ambientLine.actorId];
+      if (element === undefined || position === undefined) continue;
+      const anchor = sceneBubblePosition(art, position);
+      const anchorX = stageRect.width * anchor.leftPercent / 100;
+      const anchorY = stageRect.height * anchor.topPercent / 100;
+      const lineRect = element.getBoundingClientRect();
+      const computedStyle = getComputedStyle(element);
+      const measuredGap = Number.parseFloat(computedStyle.paddingLeft);
+      const gap = Number.isFinite(measuredGap) ? measuredGap : 0;
+      const actorRadius = Math.max(lineRect.height / 2, gap);
+      let blockingRect: SceneAmbientBlockingRect = {
+        left: anchorX - actorRadius,
+        right: anchorX + actorRadius,
+        top: anchorY - actorRadius,
+        bottom: anchorY + actorRadius,
+      };
+      let preferBelow = anchor.below;
+      const speechBubble = speechBubbles.find(
+        (candidate) => candidate.dataset["sceneActorId"] === ambientLine.actorId,
+      );
+      if (speechBubble !== undefined) {
+        const speechRect = speechBubble.getBoundingClientRect();
+        const relativeSpeechRect = {
+          left: speechRect.left - stageRect.left,
+          right: speechRect.right - stageRect.left,
+          top: speechRect.top - stageRect.top,
+          bottom: speechRect.bottom - stageRect.top,
+        };
+        blockingRect = {
+          left: Math.min(blockingRect.left, relativeSpeechRect.left),
+          right: Math.max(blockingRect.right, relativeSpeechRect.right),
+          top: Math.min(blockingRect.top, relativeSpeechRect.top),
+          bottom: Math.max(blockingRect.bottom, relativeSpeechRect.bottom),
+        };
+        if (relativeSpeechRect.bottom <= anchorY) preferBelow = true;
+        else if (relativeSpeechRect.top >= anchorY) preferBelow = false;
+      }
+      nextPlacements.set(ambientLine.eventId, resolveSceneAmbientLinePlacement({
+        anchorX,
+        anchorY,
+        stageWidth: stageRect.width,
+        stageHeight: stageRect.height,
+        lineWidth: lineRect.width,
+        lineHeight: lineRect.height,
+        gap,
+        blockingRect,
+        preferBelow,
+      }));
+    }
+
+    setMeasuredPlacements((current) => (
+      sameAmbientPlacements(current, nextPlacements) ? current : nextPlacements
+    ));
+  }, [ambientLines, art, projection.renderedPositions, stageWidth]);
+
   return (
     <>
       {ambientLines.flatMap((ambientLine) => {
         const position = projection.renderedPositions[ambientLine.actorId];
         if (position === undefined) return [];
-        const placement = sceneBubblePosition(art, position);
+        const anchor = sceneBubblePosition(art, position);
+        const placement = measuredPlacements.get(ambientLine.eventId);
         const style = {
-          "--scene-ambient-left": String(placement.leftPercent) + "%",
-          "--scene-ambient-top": String(placement.topPercent) + "%",
+          "--scene-ambient-left": placement === undefined
+            ? String(anchor.leftPercent) + "%"
+            : String(placement.left) + "px",
+          "--scene-ambient-top": placement === undefined
+            ? String(anchor.topPercent) + "%"
+            : String(placement.top) + "px",
         } as CSSProperties;
-        const className = [
-          "scene-ambient-line",
-          placement.below ? "scene-ambient-line-below" : "",
-          placement.leftPercent >= 50 ? "scene-ambient-line-flip" : "",
-        ].filter(Boolean).join(" ");
         return [(
           <span
             key={ambientLine.eventId}
-            className={className}
+            ref={(element) => {
+              if (element === null) elementByEventId.current.delete(ambientLine.eventId);
+              else elementByEventId.current.set(ambientLine.eventId, element);
+            }}
+            className="scene-ambient-line"
             style={style}
+            data-positioned={placement !== undefined}
+            data-placement={placement?.mode ?? "pending"}
+            data-scene-actor-id={ambientLine.actorId}
             aria-hidden="true"
           >
             {ambientLine.text}
@@ -1648,12 +1870,14 @@ interface TrackedSceneAmbientOverlayProps {
   readonly art: SceneArtV1;
   readonly projection: DisplayProjection;
   readonly ambientEvents: readonly CommittedEvent[];
+  readonly stageWidth: number;
 }
 
 const TrackedSceneAmbientOverlay = memo(function TrackedSceneAmbientOverlay({
   art,
   projection,
   ambientEvents,
+  stageWidth,
 }: TrackedSceneAmbientOverlayProps): React.JSX.Element {
   const timelineRef = useRef<SceneAmbientLineTimeline | null>(null);
   const [expiryRevision, setExpiryRevision] = useState(0);
@@ -1680,9 +1904,24 @@ const TrackedSceneAmbientOverlay = memo(function TrackedSceneAmbientOverlay({
   }, [ambientEvents, expiryRevision, timeline]);
 
   return (
-    <SceneAmbientOverlay art={art} projection={projection} ambientLines={timeline.lines} />
+    <SceneAmbientOverlay
+      art={art}
+      projection={projection}
+      ambientLines={timeline.lines}
+      stageWidth={stageWidth}
+    />
   );
-}, (previous, next) => previous.ambientEvents === next.ambientEvents);
+}, (previous, next) => {
+  if (previous.ambientEvents !== next.ambientEvents) return false;
+  if (next.ambientEvents.length === 0) return true;
+  return previous.art === next.art
+    && previous.stageWidth === next.stageWidth
+    && sameAmbientOverlayActorPositions(
+      next.ambientEvents,
+      previous.projection.renderedPositions,
+      next.projection.renderedPositions,
+    );
+});
 
 function BubbleOverlay({
   art,
@@ -1736,6 +1975,7 @@ function BubbleOverlay({
         art={art}
         projection={projection}
         ambientEvents={ambientEvents}
+        stageWidth={stageWidth}
       />
       {visibleUtterances.map(({ utterance }) => {
         const placement = placementByEvent.get(utterance.eventId);
@@ -1751,6 +1991,7 @@ function BubbleOverlay({
               key={utterance.eventId}
               className="scene-event-marker"
               style={style}
+              data-scene-actor-id={utterance.actorId}
               {...sceneEventReferenceAttributes(utterance.eventId)}
               aria-hidden="true"
             />
@@ -1765,6 +2006,7 @@ function BubbleOverlay({
             key={utterance.eventId}
             className={className}
             style={style}
+            data-scene-actor-id={utterance.actorId}
             {...sceneEventReferenceAttributes(utterance.eventId)}
           >
             <blockquote>{utterance.text}</blockquote>

@@ -74,6 +74,74 @@ describe("map ambient-line selection", () => {
     expect(indexedReads).toBeLessThan(10);
   });
 
+  it("resets reused event IDs across run histories and only preserves exact event identities", () => {
+    const original = event(1, 10, "chr_xiaoqing", "舊歷史的反應");
+    const replacement = {
+      ...original,
+      run_id: "run_replacement_history",
+      payload: {
+        ambient_line: { line_id: "rl_replacement", slot: "alone", text: "新歷史的反應" },
+      },
+    } as CommittedEvent;
+    const replacementWithoutAmbient = {
+      ...replacement,
+      payload: {},
+    } as CommittedEvent;
+    const tracker = new AmbientLinePrefixTracker();
+
+    expect(tracker.update([original], 10)).toEqual([original]);
+    expect(tracker.update([replacementWithoutAmbient], 10)).toEqual([]);
+
+    const timeline = new SceneAmbientLineTimeline();
+    expect(timeline.update([original], 1_000)).toBe(true);
+    expect(timeline.lines[0]?.shownAtMs).toBe(1_000);
+    expect(timeline.update([replacement], 2_000)).toBe(true);
+    expect(timeline.lines).toEqual([{
+      eventId: replacement.event_id,
+      actorId: "chr_xiaoqing",
+      text: "新歷史的反應",
+      shownAtMs: 2_000,
+    }]);
+
+    const changedSequence = { ...replacement, seq: replacement.seq + 1 } as CommittedEvent;
+    expect(timeline.update([changedSequence], 3_000)).toBe(true);
+    expect(timeline.lines[0]?.shownAtMs).toBe(3_000);
+  });
+
+  it("restores a long ambient history with linear buffer work", () => {
+    const history = Array.from({ length: 2_000 }, (_, index) => (
+      event(index + 1, index + 1, "chr_xiaoqing", "反應 " + String(index + 1))
+    ));
+    const tracker = new AmbientLinePrefixTracker();
+    const iteratorDescriptor = Object.getOwnPropertyDescriptor(
+      Array.prototype,
+      Symbol.iterator,
+    );
+    if (iteratorDescriptor === undefined) throw new Error("Array iterator descriptor missing");
+    const originalIterator = Array.prototype[Symbol.iterator];
+    let iteratedEntries = 0;
+
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      ...iteratorDescriptor,
+      value: function trackedArrayIterator(this: unknown[]) {
+        const iterator = originalIterator.call(this);
+        return (function* countEntries() {
+          for (const value of iterator) {
+            iteratedEntries += 1;
+            yield value;
+          }
+        })();
+      },
+    });
+    try {
+      expect(tracker.update(history, history.length)).toHaveLength(history.length);
+    } finally {
+      Object.defineProperty(Array.prototype, Symbol.iterator, iteratorDescriptor);
+    }
+
+    expect(iteratedEntries).toBeLessThan(history.length * 2);
+  });
+
   it("uses only the displayed prefix and keeps the newest line per character", () => {
     const earlier = event(1, 10, "chr_xiaoqing", "整理衣袖");
     const otherCharacter = event(2, 12, "chr_azhe", "扶正椅背");

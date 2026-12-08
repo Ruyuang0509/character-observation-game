@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -14,34 +14,51 @@ const CONTRACT_ID_PREFIXES = [
   "itm", "loc", "lt", "mem", "obj", "pp", "prp", "pt", "req", "rl",
   "rr", "rs", "rule", "run", "sav", "scn", "sec", "seed", "thr", "wld",
 ];
-const CONTRACT_ID_PREFIX_PATTERN = CONTRACT_ID_PREFIXES.join("|");
+const OPAQUE_ID_PREFIXES = new Set(["dec", "prp", "req", "run", "sav"]);
+const NUMERIC_ID_PREFIXES = new Set(["evt"]);
+const VERSIONED_ID_PREFIXES = new Set(["lt", "pt", "rs"]);
+const CONTRACT_ID_TOKEN_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => (
+  prefix + "_" + (OPAQUE_ID_PREFIXES.has(prefix)
+    ? "[0-9a-z]{10,32}"
+    : NUMERIC_ID_PREFIXES.has(prefix)
+      ? "[0-9]{6,12}"
+      : VERSIONED_ID_PREFIXES.has(prefix)
+        ? "[a-z0-9_]+(?:\\.[a-z0-9_]+)*"
+        : "[a-z0-9_]{1,40}")
+)).join("|");
+const SHAPED_ID_TOKEN_PATTERN = CONTRACT_ID_PREFIXES.map((prefix) => (
+  prefix + "_[\\p{L}\\p{N}_]+(?:\\.[\\p{L}\\p{N}_]+)*"
+)).join("|");
 const INTERNAL_ID_VALUE_PATTERN = new RegExp(
-  `^(?:${CONTRACT_ID_PREFIX_PATTERN})_[a-z0-9_.-]+$`,
+  "^(?:" + CONTRACT_ID_TOKEN_PATTERN + ")$",
   "iu",
 );
 const INTERNAL_ID_TOKEN_PATTERN = new RegExp(
-  `(?<![a-z0-9_])(?:${CONTRACT_ID_PREFIX_PATTERN})_[a-z0-9_.-]+(?![a-z0-9_.-])`,
+  "(?<![a-z0-9_])(?:" + CONTRACT_ID_TOKEN_PATTERN + ")(?![a-z0-9_])",
   "giu",
 );
 const ID_SHAPED_PATTERN = new RegExp(
-  `(?<![a-z0-9_])(?:${CONTRACT_ID_PREFIX_PATTERN})_[\\p{L}\\p{N}_.-]+`,
+  "(?<![\\p{L}\\p{N}_])(?:" + SHAPED_ID_TOKEN_PATTERN
+    + ")(?![\\p{L}\\p{N}_])",
   "giu",
 );
-const PRIMARY_ENTITY_ID_KEYS = [
-  "entity_id",
-  "character_id",
-  "item_id",
-  "object_id",
-  "location_id",
-  "goal_id",
-  "fact_id",
-  "conversation_id",
-  "proposal_id",
-  "decision_id",
-  "event_id",
-  "run_id",
-];
+const ENTITY_COLLECTION_ID_KEYS = new Map([
+  ["entities", "entity_id"],
+  ["profiles", "character_id"],
+  ["characters", "character_id"],
+  ["items", "item_id"],
+  ["objects", "object_id"],
+  ["locations", "location_id"],
+  ["goals", "goal_id"],
+  ["facts", "fact_id"],
+  ["conversations", "conversation_id"],
+  ["proposals", "proposal_id"],
+  ["decisions", "decision_id"],
+  ["events", "event_id"],
+  ["runs", "run_id"],
+]);
 const GENERATED_EXPORT_FILENAME_PATTERN = /^(?:answer-key\.json|cards\.md|viewer-\d{2}(?:-masked)?\.md)$/u;
+const EXPORT_LOCK_FILENAME = ".blind-match-export.lock";
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -127,25 +144,22 @@ function collectSaveIds(value, result = new Set()) {
   return result;
 }
 
-function primaryEntityId(value) {
-  for (const key of PRIMARY_ENTITY_ID_KEYS) {
-    if (typeof value[key] === "string") return value[key];
-  }
-  return null;
-}
-
 function collectEntityNames(value, result = new Map()) {
   if (Array.isArray(value)) {
     for (const entry of value) collectEntityNames(entry, result);
     return result;
   }
   if (!isRecord(value)) return result;
-  const displayName = typeof value.name === "string"
-    ? value.name
-    : typeof value.label === "string" ? value.label : null;
-  if (displayName !== null) {
-    const entityId = primaryEntityId(value);
-    if (entityId !== null) result.set(entityId, displayName);
+  for (const [collectionName, idKey] of ENTITY_COLLECTION_ID_KEYS) {
+    const collection = value[collectionName];
+    if (!Array.isArray(collection)) continue;
+    for (const entity of collection) {
+      if (!isRecord(entity) || typeof entity[idKey] !== "string") continue;
+      const displayName = typeof entity.name === "string"
+        ? entity.name
+        : typeof entity.label === "string" ? entity.label : null;
+      if (displayName !== null) result.set(entity[idKey], displayName);
+    }
   }
   for (const entry of Object.values(value)) collectEntityNames(entry, result);
   return result;
@@ -307,12 +321,6 @@ function cardsDocument(profiles, entityNames, saveIds) {
 
 export function assertNoIdentityLeaks(files, profiles) {
   for (const [filename, content] of files) {
-    for (const profile of profiles) {
-      if (content.includes(profile.name)) {
-        throw new Error(`${filename} 洩漏角色名稱：${profile.name}`);
-      }
-    }
-
     let scanned = content;
     if (filename === "answer-key.json") {
       let answerKey;
@@ -336,6 +344,11 @@ export function assertNoIdentityLeaks(files, profiles) {
         }
       }
       scanned = JSON.stringify(answerKey);
+    }
+    for (const profile of profiles) {
+      if (scanned.includes(profile.name)) {
+        throw new Error(`${filename} 洩漏角色名稱：${profile.name}`);
+      }
     }
     for (const profile of profiles) {
       if (scanned.includes(profile.character_id)) {
@@ -362,6 +375,34 @@ async function assertOutputDirectoryHasNoExport(outputDirectory) {
   ));
   if (existingExportFile !== undefined) {
     throw new Error(`輸出資料夾已包含先前的盲配匯出：${existingExportFile}`);
+  }
+}
+
+async function acquireOutputDirectoryLock(outputDirectory) {
+  await mkdir(outputDirectory, { recursive: true });
+  const lockPath = resolve(outputDirectory, EXPORT_LOCK_FILENAME);
+  try {
+    return {
+      handle: await open(lockPath, "wx"),
+      path: lockPath,
+    };
+  } catch (error) {
+    if (isRecord(error) && error.code === "EEXIST") {
+      throw new Error("輸出資料夾正由另一個盲配匯出鎖定。");
+    }
+    throw error;
+  }
+}
+
+async function releaseOutputDirectoryLock(lock) {
+  try {
+    await lock.handle.close();
+  } finally {
+    try {
+      await unlink(lock.path);
+    } catch (error) {
+      if (!isRecord(error) || error.code !== "ENOENT") throw error;
+    }
   }
 }
 
@@ -450,26 +491,30 @@ export async function exportBlindMatch({
   outputs.set("answer-key.json", `${JSON.stringify(answerKey, null, 2)}\n`);
 
   assertNoIdentityLeaks(outputs, profiles);
-  await assertOutputDirectoryHasNoExport(resolvedOutputDirectory);
-  await mkdir(resolvedOutputDirectory, { recursive: true });
-  for (const [filename, content] of outputs) {
-    await writeFile(resolve(resolvedOutputDirectory, filename), content, "utf8");
-  }
+  const outputLock = await acquireOutputDirectoryLock(resolvedOutputDirectory);
+  try {
+    await assertOutputDirectoryHasNoExport(resolvedOutputDirectory);
+    for (const [filename, content] of outputs) {
+      await writeFile(resolve(resolvedOutputDirectory, filename), content, "utf8");
+    }
 
-  const writtenFiles = new Map();
-  for (const filename of outputs.keys()) {
-    writtenFiles.set(
-      filename,
-      await readFile(resolve(resolvedOutputDirectory, filename), "utf8"),
-    );
-  }
-  assertNoIdentityLeaks(writtenFiles, profiles);
+    const writtenFiles = new Map();
+    for (const filename of outputs.keys()) {
+      writtenFiles.set(
+        filename,
+        await readFile(resolve(resolvedOutputDirectory, filename), "utf8"),
+      );
+    }
+    assertNoIdentityLeaks(writtenFiles, profiles);
 
-  return {
-    outputDirectory: resolvedOutputDirectory,
-    files: [...outputs.keys()],
-    answerKey,
-  };
+    return {
+      outputDirectory: resolvedOutputDirectory,
+      files: [...outputs.keys()],
+      answerKey,
+    };
+  } finally {
+    await releaseOutputDirectoryLock(outputLock);
+  }
 }
 
 const HELP_TEXT = `用法：
