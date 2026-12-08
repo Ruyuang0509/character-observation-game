@@ -135,8 +135,8 @@ function credentialProperties(root: JsonObject): string[] {
 }
 
 describe("cog.v1 revision 1.1 bundle", () => {
-  it("strictly compiles every one of the 125 named definitions", () => {
-    expect(contractDefinitionNames).toHaveLength(125);
+  it("strictly compiles every named definition in the 1.2 reader bundle", () => {
+    expect(contractDefinitionNames).toHaveLength(134);
     for (const definitionName of contractDefinitionNames) {
       expect(() => validatorFor(definitionName)).not.toThrow();
     }

@@ -1,0 +1,8 @@
+{
+  "schedule_shift": 3,
+  "need_weight": { "hunger": 0, "energy": 0, "social": 0, "fun": 0 },
+  "entertainment_pref": { "watch_tv": 0, "desk_work": 0, "watch_rain": 0 },
+  "sociability": 0,
+  "boredom_rate": 0,
+  "greeting_style": "nod"
+}

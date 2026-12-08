@@ -1947,6 +1947,182 @@
         "pointer": "/resume_start/unverified_state_versions/to"
       },
       "first_semantic_error": "UNVERIFIED_VERSION_TO_MISMATCH"
+    },
+    {
+      "path": "21-persona-setup.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": [],
+      "evidence_paths": ["/persona_setup", "/versions/persona_setup_hash", "/world_config/event_deck"],
+      "run": "persona-setup",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "pass", "category": "accepted", "code": null }
+    },
+    {
+      "path": "negative/21-template-too-long.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_TOO_LONG" },
+      "first_semantic_error": "PERSONA_TEMPLATE_TOO_LONG"
+    },
+    {
+      "path": "negative/21-extra-placeholder.json",
+      "definition": "ReactionLine",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/text"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_TEMPLATE_INVALID" },
+      "first_semantic_error": "PERSONA_TEMPLATE_INVALID"
+    },
+    {
+      "path": "negative/21-persona-level-three.json",
+      "definition": "PersonaParams",
+      "schema_expectation": { "result": "invalid", "error_location": "/schedule_shift" },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/schedule_shift"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "PERSONA_LEVEL_OUT_OF_RANGE" }
+    },
+    {
+      "path": "negative/21-reaction-slot-two-lines.json",
+      "definition": "ReactionLibrary",
+      "schema_expectation": { "result": "invalid", "error_location": "/brush_past_stranger" },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/brush_past_stranger"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "shape-rejection", "code": "REACTION_SLOT_SIZE" }
+    },
+    {
+      "path": "negative/21-duplicate-line-id.json",
+      "definition": "PersonaPack",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/reactions"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_LINE_ID_DUPLICATE" },
+      "first_semantic_error": "PERSONA_LINE_ID_DUPLICATE"
+    },
+    {
+      "path": "negative/21-duplicate-character-pack.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/packs"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PACK_DUPLICATE" },
+      "first_semantic_error": "PERSONA_PACK_DUPLICATE"
+    },
+    {
+      "path": "negative/21-unknown-pack-character.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/packs/0/character_id", "/profiles"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PACK_CHARACTER_UNKNOWN" },
+      "first_semantic_error": "PERSONA_PACK_CHARACTER_UNKNOWN"
+    },
+    {
+      "path": "negative/21-profile-version-mismatch.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/packs/0/for_profile_version", "/profiles/0/profile_version"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_PROFILE_VERSION_MISMATCH" },
+      "first_semantic_error": "PERSONA_PROFILE_VERSION_MISMATCH"
+    },
+    {
+      "path": "negative/21-persona-hash-pair.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup", "/versions"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_SETUP_HASH_PAIR_MISMATCH" },
+      "first_semantic_error": "PERSONA_SETUP_HASH_PAIR_MISMATCH"
+    },
+    {
+      "path": "negative/21-content-hash-mismatch.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/content_hash"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "PERSONA_CONTENT_HASH_MISMATCH" },
+      "first_semantic_error": "PERSONA_CONTENT_HASH_MISMATCH"
+    },
+    {
+      "path": "negative/21-unknown-opening-hook.json",
+      "definition": "SaveSnapshot",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/persona_setup/opening_hook/template_id", "/world_config/event_deck"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_TEMPLATE_UNKNOWN" },
+      "first_semantic_error": "OPENING_HOOK_TEMPLATE_UNKNOWN"
+    },
+    {
+      "path": "negative/21-reserved-mystery.json",
+      "definition": "PersonaSetup",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/opening_hook/mystery"],
+      "run": "persona-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "OPENING_HOOK_MYSTERY_RESERVED" },
+      "first_semantic_error": "OPENING_HOOK_MYSTERY_RESERVED"
+    },
+    {
+      "path": "22-action-started-ambient.json",
+      "definition": "CommittedEvent",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["21-persona-setup.json"],
+      "evidence_paths": ["/payload/ambient_line"],
+      "run": "ambient-line",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "pass", "category": "accepted", "code": null }
+    },
+    {
+      "path": "negative/22-ambient-unresolved-placeholder.json",
+      "definition": "CommittedEvent",
+      "schema_expectation": { "result": "valid", "error_location": null },
+      "precondition_paths": ["22-action-started-ambient.json"],
+      "evidence_paths": ["/payload/ambient_line/text"],
+      "run": "ambient-negative",
+      "operation_order": 1,
+      "http_expectation": { "status": null, "body": "not-applicable" },
+      "semantic_expectation": { "result": "reject", "category": "semantic-rejection", "code": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER" },
+      "first_semantic_error": "AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"
     }
   ]
 }

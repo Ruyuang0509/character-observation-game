@@ -96,6 +96,11 @@ export type StateVersion = number;
 export type Sha256 = string;
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PersonaLevel".
+ */
+export type PersonaLevel = number;
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
  * via the `definition` "RulesetVersionKey".
  */
 export type RulesetVersionKey = string;
@@ -312,11 +317,12 @@ export type SaveSnapshot = {
     content_version: string;
     prompt_template_version: string;
     log_template_version: string;
-    contract_revision?: "1.1";
+    contract_revision?: "1.1" | "1.2";
     scene_template_version?: ContentVersionKey;
     profile_versions?: {
       [k: string]: number;
     };
+    persona_setup_hash?: Sha256;
   };
   seed: string;
   world_config: WorldConfig;
@@ -367,6 +373,7 @@ export type SaveSnapshot = {
    * Hash chain over canonical events: h_n = sha256(h_{n-1} || canonical(event_n)).
    */
   event_chain_head: string;
+  persona_setup?: PersonaSetup;
   /**
    * @minItems 1
    * @maxItems 8
@@ -619,6 +626,173 @@ export type BudgetSettlementRequest =
  */
 export interface CharacterObservationGameDataContractsV1 {
   [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PersonaParams".
+ */
+export interface PersonaParams {
+  schedule_shift: PersonaLevel;
+  need_weight: {
+    hunger: PersonaLevel;
+    energy: PersonaLevel;
+    social: PersonaLevel;
+    fun: PersonaLevel;
+  };
+  entertainment_pref: {
+    watch_tv: PersonaLevel;
+    desk_work: PersonaLevel;
+    watch_rain: PersonaLevel;
+  };
+  sociability: PersonaLevel;
+  boredom_rate: PersonaLevel;
+  greeting_style: "nod" | "wave" | "verbal" | "glance" | "none";
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ReactionLine".
+ */
+export interface ReactionLine {
+  line_id: string;
+  text: string;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "ReactionLibrary".
+ */
+export interface ReactionLibrary {
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  brush_past_stranger: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  brush_past_familiar: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  same_table_stranger: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  same_table_familiar: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  greeted_stranger: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  greeted_familiar: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  someone_left: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  came_home: [ReactionLine, ReactionLine, ReactionLine];
+  /**
+   * @minItems 6
+   * @maxItems 6
+   */
+  alone: [ReactionLine, ReactionLine, ReactionLine, ReactionLine, ReactionLine, ReactionLine];
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PersonaPack".
+ */
+export interface PersonaPack {
+  character_id: CharacterId;
+  pack_id: string;
+  pack_version: number;
+  for_profile_version: number;
+  params: PersonaParams;
+  reactions: ReactionLibrary;
+}
+/**
+ * Reserved extension point. Revision 1.2 writers must not emit this field.
+ *
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "OpeningHookMystery".
+ */
+export interface OpeningHookMystery {
+  seed_id: string;
+  answer_token: {
+    kind: "owner";
+    value: CharacterId;
+  };
+  reveal_template_id: string;
+  dry_run: {
+    reachable_by_tick: Tick;
+  };
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "OpeningHook".
+ */
+export interface OpeningHook {
+  template_id: string;
+  due_within_ticks: number;
+  mystery?: OpeningHookMystery;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "PersonaSetup".
+ */
+export interface PersonaSetup {
+  setup_version: "persona_setup.v1";
+  /**
+   * @maxItems 8
+   */
+  packs:
+    | []
+    | [PersonaPack]
+    | [PersonaPack, PersonaPack]
+    | [PersonaPack, PersonaPack, PersonaPack]
+    | [PersonaPack, PersonaPack, PersonaPack, PersonaPack]
+    | [PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack]
+    | [PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack]
+    | [PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack, PersonaPack]
+    | [
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+        PersonaPack,
+      ];
+  opening_hook: OpeningHook | null;
+  content_hash: Sha256;
+}
+/**
+ * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
+ * via the `definition` "AmbientLine".
+ */
+export interface AmbientLine {
+  line_id: string;
+  slot:
+    | "brush_past_stranger"
+    | "brush_past_familiar"
+    | "same_table_stranger"
+    | "same_table_familiar"
+    | "greeted_stranger"
+    | "greeted_familiar"
+    | "someone_left"
+    | "came_home"
+    | "alone";
+  text: string;
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
@@ -5641,6 +5815,7 @@ export interface PayloadActionStarted {
   path: Position[];
   reserved_object_ids: ObjectId[];
   animation_key?: string;
+  ambient_line?: AmbientLine;
 }
 /**
  * This interface was referenced by `CharacterObservationGameDataContractsV1`'s JSON-Schema
@@ -8305,7 +8480,7 @@ export interface ReplayTrace {
  * via the `definition` "ResumeStart".
  */
 export interface ResumeStart {
-  contract_revision: "1.1";
+  contract_revision: "1.1" | "1.2";
   prefix_through_seq: number;
   prefix_state_version: StateVersion;
   prefix_sim_tick: Tick;

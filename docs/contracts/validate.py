@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
@@ -224,7 +225,7 @@ mut = copy.deepcopy(commit); mut["events"][1]["payload"]["text"] = ""
 check(bool(errors("CommitResult", mut)), "control: utterance payload accepted empty text")
 
 # ---------------------------------------------------------------- 1.1 manifest and reader compatibility
-check(len(bundle["$defs"]) == 125, f"expected 125 named definitions, got {len(bundle['$defs'])}")
+check(len(bundle["$defs"]) == 134, f"expected 134 named definitions, got {len(bundle['$defs'])}")
 check(len(original_bundle["$defs"]) == 66, f"original fixture definition count changed: {len(original_bundle['$defs'])}")
 check(manifest.get("manifest_version") == "cog-contract-examples.v1", "manifest version mismatch")
 rows = manifest.get("rows", [])
@@ -449,7 +450,7 @@ ids_profiles = {p["character_id"] for p in save["profiles"]}
 ids_state = {c["character_id"] for c in save["state"]["characters"]}
 check(ids_profiles == ids_state, "07 profiles and state characters differ")
 
-# ---------------------------------------------------------------- 7. 1.1 semantic validation helpers
+# ---------------------------------------------------------------- 7. 1.1 and 1.2 semantic validation helpers
 def pos_key(position: dict) -> tuple[int, int]:
     return position["x"], position["y"]
 
@@ -707,10 +708,114 @@ def decision_record_findings(
     return findings
 
 
+REACTION_SLOTS = (
+    "brush_past_stranger",
+    "brush_past_familiar",
+    "same_table_stranger",
+    "same_table_familiar",
+    "greeted_stranger",
+    "greeted_familiar",
+    "someone_left",
+    "came_home",
+    "alone",
+)
+TEMPLATE_QUOTE_CHARACTERS = frozenset(
+    "\"'`«»‹›“”‘’„‟‚‛「」『』〝〞＂＇"
+)
+
+
+def reaction_line_issues(line: dict) -> list[str]:
+    issues: list[str] = []
+    text = line["text"]
+    if len(text) > 20:
+        issues.append("PERSONA_TEMPLATE_TOO_LONG")
+    without_allowed_placeholder = text.replace("{name}", "")
+    if (
+        "{" in without_allowed_placeholder
+        or "}" in without_allowed_placeholder
+        or "\n" in text
+        or "\r" in text
+        or any(
+            character in TEMPLATE_QUOTE_CHARACTERS
+            or unicodedata.category(character) in ("Pi", "Pf")
+            for character in text
+        )
+    ):
+        issues.append("PERSONA_TEMPLATE_INVALID")
+    return issues
+
+
+def persona_pack_issues(pack: dict) -> list[str]:
+    issues: list[str] = []
+    line_ids: list[str] = []
+    for slot in REACTION_SLOTS:
+        for line in pack["reactions"][slot]:
+            issues.extend(reaction_line_issues(line))
+            line_ids.append(line["line_id"])
+    if len(line_ids) != len(set(line_ids)):
+        issues.append("PERSONA_LINE_ID_DUPLICATE")
+    return issues
+
+
+def persona_setup_issues(
+    setup: dict,
+    profiles_by_id: dict[str, dict] | None = None,
+    event_template_ids: set[str] | None = None,
+    version_hash: str | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    packs = setup["packs"]
+    for pack in packs:
+        issues.extend(persona_pack_issues(pack))
+
+    character_ids = [pack["character_id"] for pack in packs]
+    if len(character_ids) != len(set(character_ids)):
+        issues.append("PERSONA_PACK_DUPLICATE")
+
+    if profiles_by_id is not None:
+        for pack in packs:
+            profile = profiles_by_id.get(pack["character_id"])
+            if profile is None:
+                issues.append("PERSONA_PACK_CHARACTER_UNKNOWN")
+            elif pack["for_profile_version"] != profile["profile_version"]:
+                issues.append("PERSONA_PROFILE_VERSION_MISMATCH")
+
+    expected_hash = sha(canonical({
+        "packs": packs,
+        "opening_hook": setup["opening_hook"],
+    }))
+    if setup["content_hash"] != expected_hash or (
+        version_hash is not None and version_hash != expected_hash
+    ):
+        issues.append("PERSONA_CONTENT_HASH_MISMATCH")
+
+    opening_hook = setup["opening_hook"]
+    if opening_hook is not None:
+        if event_template_ids is not None and opening_hook["template_id"] not in event_template_ids:
+            issues.append("OPENING_HOOK_TEMPLATE_UNKNOWN")
+        if "mystery" in opening_hook:
+            issues.append("OPENING_HOOK_MYSTERY_RESERVED")
+    return issues
+
+
+def ambient_line_issues(ambient_line: dict) -> list[str]:
+    if "{" in ambient_line["text"]:
+        return ["AMBIENT_LINE_UNRESOLVED_PLACEHOLDER"]
+    return []
+
+
+def committed_event_persona_issues(event: dict) -> list[str]:
+    if event["type"] != "action_started":
+        return []
+    ambient_line = event["payload"].get("ambient_line")
+    return ambient_line_issues(ambient_line) if ambient_line is not None else []
+
+
 def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | None = None) -> list[str]:
     issues: list[str] = []
     versions = snapshot["versions"]
-    if versions.get("contract_revision") != "1.1":
+    contract_revision = versions.get("contract_revision")
+    if contract_revision not in ("1.1", "1.2"):
         return issues
     world = snapshot["world_config"]
     profiles = snapshot["profiles"]
@@ -727,6 +832,23 @@ def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | Non
     for profile in profiles:
         if versions["profile_versions"].get(profile["character_id"]) != profile["profile_version"]:
             issues.append("PROFILE_VERSION_MISMATCH")
+
+    if contract_revision == "1.2":
+        has_setup = "persona_setup" in snapshot
+        has_version_hash = "persona_setup_hash" in versions
+        if has_setup != has_version_hash:
+            issues.append("PERSONA_SETUP_HASH_PAIR_MISMATCH")
+        if has_setup:
+            profiles_by_id = {profile["character_id"]: profile for profile in profiles}
+            event_template_ids = {
+                template["template_id"] for template in world["event_deck"]
+            }
+            issues.extend(persona_setup_issues(
+                snapshot["persona_setup"],
+                profiles_by_id,
+                event_template_ids,
+                versions.get("persona_setup_hash"),
+            ))
 
     state_characters = {character["character_id"]: character for character in snapshot["state"]["characters"]}
     starts = snapshot["initial_starts"]
@@ -806,6 +928,8 @@ def save_semantic_issues(snapshot: dict, initial_state_fixture: list[dict] | Non
         if any(actor not in character_ids for actor in committed["perceived_by"]):
             issues.append("EVENT_CHARACTER_REFERENCE")
         payload = committed["payload"]
+        if contract_revision == "1.2":
+            issues.extend(committed_event_persona_issues(committed))
         if committed["type"] == "environment_event":
             if payload.get("kind", "").startswith("env_"):
                 if payload.get("kind") != payload.get("template_id"):
@@ -1127,6 +1251,16 @@ def settlement_issues(path: str, value: dict, definition: str) -> list[str]:
 def semantic_issues(row: dict, value) -> list[str]:
     path = row["path"]
     definition = row["definition"]
+    if definition == "ReactionLine":
+        return reaction_line_issues(value)
+    if definition == "PersonaPack":
+        return persona_pack_issues(value)
+    if definition == "PersonaSetup":
+        return persona_setup_issues(value)
+    if definition == "AmbientLine":
+        return ambient_line_issues(value)
+    if definition == "CommittedEvent":
+        return committed_event_persona_issues(value)
     if path == "05-rejected-proposal.json":
         return ["ILLEGAL_ACTION"] if legality(ctx, value["output"]) else []
     if definition == "CreateRunRequest":
@@ -1175,7 +1309,11 @@ for row in rows:
     if schema_result == "invalid":
         check(category == "shape-rejection", f"{row['path']}: invalid schema row not classified as shape-rejection")
     elif row["semantic_expectation"]["result"] == "reject":
-        check(category in ("needs-run-data-to-reject", "structurally-valid-but-restore-not-provable"),
+        check(category in (
+            "needs-run-data-to-reject",
+            "structurally-valid-but-restore-not-provable",
+            "semantic-rejection",
+        ),
               f"{row['path']}: semantic rejection category is ambiguous")
 
 for row in rows:
