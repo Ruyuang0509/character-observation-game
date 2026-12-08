@@ -114,6 +114,7 @@ import {
   type BudgetReservationRecord,
   type BudgetStatus,
   type DatabaseMigrationHooks,
+  type DecisionRecordsAppend,
   type KnownRunVersions,
   type RunVersions,
   type SemanticRepairInstruction,
@@ -1575,6 +1576,33 @@ function writerTraces(evidence: WriterEvidence): readonly ReplayTrace[] {
   return evidence.kind === "resumed"
     ? evidence.replaySegments
     : [evidence.replayTrace, ...evidence.replaySegments];
+}
+
+function decisionRecordsAppendForCurrentWriter(
+  run: StoredRun,
+  records: readonly DramaticDecisionRecord[] = [],
+): DecisionRecordsAppend | undefined {
+  if (run.writerEvidence === undefined) return undefined;
+  const segmentIndex = run.writerEvidence.kind === "resumed"
+    ? run.writerEvidence.replaySegments.length - 1
+    : run.writerEvidence.replaySegments.length;
+  if (segmentIndex < 0) return undefined;
+  const trace = run.writerEvidence.replaySegments.at(-1) ??
+    (run.writerEvidence.kind === "resumed" ? undefined : run.writerEvidence.replayTrace);
+  if (trace === undefined) return undefined;
+  const existing = trace.decision_records ?? [];
+  const appendedIds = new Set<string>();
+  let previousOrder = existing.at(-1)?.order ?? Number.NEGATIVE_INFINITY;
+  for (const record of records) {
+    if (appendedIds.has(record.decision_id) || record.order < previousOrder) return undefined;
+    appendedIds.add(record.decision_id);
+    previousOrder = record.order;
+  }
+  return {
+    baseRevision: run.decisionRecordsRevision,
+    segmentIndex,
+    records,
+  };
 }
 
 function replaceLastWriterTrace(evidence: WriterEvidence, trace: ReplayTrace): WriterEvidence {
@@ -3544,6 +3572,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           {
             expiredDecisionIds: [decision.decisionId],
             writerEvidence: recorded,
+            decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
             ...(semanticRepair === undefined ? {} : { semanticRepair }),
           },
         );
@@ -3580,6 +3609,7 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         {
           expiredDecisionIds: [decision.decisionId],
           writerEvidence: recorded,
+          decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
           ...(semanticRepair === undefined ? {} : { semanticRepair }),
         },
       );
@@ -3800,7 +3830,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             reconciledState,
             run.state.events.length,
             run.state.memories.length,
-            { expiredDecisionIds, writerEvidence },
+            {
+              expiredDecisionIds,
+              writerEvidence,
+              decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+            },
           );
         }
         printChainEndReasons(reconciledState);
@@ -3842,7 +3876,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
         advanced.newState,
         run.state.events.length,
         run.state.memories.length,
-        { expiredDecisionIds, writerEvidence },
+        {
+          expiredDecisionIds,
+          writerEvidence,
+          decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+        },
       );
       printChainEndReasons(advanced.newState);
       return response;
@@ -3924,7 +3962,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             revoked,
             run.state.events.length,
             run.state.memories.length,
-            { expiredDecisionIds: [existing.decisionId], writerEvidence },
+            {
+              expiredDecisionIds: [existing.decisionId],
+              writerEvidence,
+              decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+            },
           );
         }
         return reply.status(204).send();
@@ -3964,7 +4006,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           decisionState,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds, writerEvidence },
+          {
+            expiredDecisionIds,
+            writerEvidence,
+            decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+          },
         );
         return reply.status(204).send();
       }
@@ -4025,7 +4071,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
             decisionState,
             run.state.events.length,
             run.state.memories.length,
-            { expiredDecisionIds, writerEvidence },
+            {
+              expiredDecisionIds,
+              writerEvidence,
+              decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+            },
           );
         }
         return reply.status(204).send();
@@ -4086,7 +4136,14 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           max_model_calls: context.max_model_calls,
         }, decisionState, issued.newState);
       }
-      database.insertDecision(run.runId, issued.newState, decision, expiredDecisionIds, writerEvidence);
+      database.insertDecision(
+        run.runId,
+        issued.newState,
+        decision,
+        expiredDecisionIds,
+        writerEvidence,
+        decisionRecordsAppendForCurrentWriter(run),
+      );
       if (context.semantic_attempt_limit !== undefined && negotiatedPaidDispatch) {
         reply.header("X-COG-Paid-Dispatch", "1");
         reply.header("X-COG-Cause-Id", paidDispatchCauseId(database, run, decision));
@@ -4234,6 +4291,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           ? {}
           : { decisionOutcome: { kind: "model", value: record } }),
         writerEvidence,
+        decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(
+          run,
+          record === undefined ? [] : [record],
+        ),
       });
       return result;
     }),
@@ -4279,7 +4340,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           requeued,
           run.state.events.length,
           run.state.memories.length,
-          { expiredDecisionIds: [decision.decisionId], writerEvidence },
+          {
+            expiredDecisionIds: [decision.decisionId],
+            writerEvidence,
+            decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+          },
         );
         return reply.status(204).send();
       }
@@ -4303,7 +4368,11 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           requeued,
           decisionState.events.length,
           decisionState.memories.length,
-          { expiredDecisionIds: [decision.decisionId], writerEvidence },
+          {
+            expiredDecisionIds: [decision.decisionId],
+            writerEvidence,
+            decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(run),
+          },
         );
         return reply.status(204).send();
       }
@@ -4332,6 +4401,10 @@ export async function createServer(options: ServerOptions = {}): Promise<CogServ
           ? {}
           : { decisionOutcome: { kind: "fallback", value: record } }),
         writerEvidence,
+        decisionRecordsAppend: decisionRecordsAppendForCurrentWriter(
+          run,
+          record === undefined ? [] : [record],
+        ),
       });
       return result;
     }),

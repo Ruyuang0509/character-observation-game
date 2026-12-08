@@ -42,6 +42,8 @@ interface RunRow {
   writer_evidence_json: string | null;
   writer_started: number;
   decision_order_high_water: number;
+  decision_records_revision: number;
+  decision_records_integrity: number;
   paid_dispatch_state: PaidDispatchState | null;
   paid_dispatch_cutover_usage_json: string | null;
   paid_dispatch_cutover_decision_order: number | null;
@@ -221,6 +223,7 @@ export interface StoredRun {
   readonly writerEvidence: WriterEvidence | undefined;
   readonly writerStarted: boolean;
   readonly decisionOrderHighWater: number;
+  readonly decisionRecordsRevision: number;
   readonly paidDispatchState: PaidDispatchState;
   readonly paidDispatchCutoverUsage: UsageReport | undefined;
   readonly paidDispatchCutoverDecisionOrder: number | undefined;
@@ -431,6 +434,13 @@ export interface CommitStateOptions {
     readonly value: unknown;
   };
   readonly writerEvidence?: WriterEvidence | undefined;
+  readonly decisionRecordsAppend?: DecisionRecordsAppend | undefined;
+}
+
+export interface DecisionRecordsAppend {
+  readonly baseRevision: number;
+  readonly segmentIndex: number;
+  readonly records: readonly DramaticDecisionRecord[];
 }
 
 const EMPTY_USAGE: UsageReport = {
@@ -659,64 +669,6 @@ function writerEvidenceTraces(evidence: WriterEvidence): readonly ReplayTrace[] 
     : [evidence.replayTrace, ...evidence.replaySegments];
 }
 
-interface AppendedDecisionRecords {
-  readonly segmentIndex: number;
-  readonly records: readonly DramaticDecisionRecord[];
-}
-
-function sameReplaySegment(
-  previous: ReplayTrace,
-  next: ReplayTrace,
-): boolean {
-  const previousFirstCheck = previous.checks[0];
-  const nextFirstCheck = next.checks[0];
-  return previous.origin_run_id === next.origin_run_id &&
-    previous.initial_state_hash === next.initial_state_hash &&
-    previousFirstCheck.state_version === nextFirstCheck.state_version &&
-    previousFirstCheck.state_hash === nextFirstCheck.state_hash;
-}
-
-function appendedDecisionRecords(
-  previousEvidence: WriterEvidence,
-  nextEvidence: WriterEvidence,
-): AppendedDecisionRecords | undefined {
-  if (previousEvidence.kind !== nextEvidence.kind) return undefined;
-  const previousTraces = writerEvidenceTraces(previousEvidence);
-  const nextTraces = writerEvidenceTraces(nextEvidence);
-  if (previousTraces.length === 0 || previousTraces.length !== nextTraces.length) {
-    return undefined;
-  }
-
-  const lastSegmentIndex = previousTraces.length - 1;
-  for (let segmentIndex = 0; segmentIndex < previousTraces.length; segmentIndex += 1) {
-    const previousTrace = previousTraces[segmentIndex];
-    const nextTrace = nextTraces[segmentIndex];
-    if (previousTrace === undefined || nextTrace === undefined ||
-        !sameReplaySegment(previousTrace, nextTrace)) {
-      return undefined;
-    }
-    const previousRecords = previousTrace.decision_records ?? [];
-    const nextRecords = nextTrace.decision_records ?? [];
-    if (segmentIndex === lastSegmentIndex
-      ? nextRecords.length < previousRecords.length
-      : nextRecords.length !== previousRecords.length) {
-      return undefined;
-    }
-    const previousLast = previousRecords.at(-1);
-    if (previousLast !== undefined &&
-        JSON.stringify(previousLast) !== JSON.stringify(nextRecords[previousRecords.length - 1])) {
-      return undefined;
-    }
-  }
-
-  const previousLastRecords = previousTraces[lastSegmentIndex]?.decision_records ?? [];
-  const nextLastRecords = nextTraces[lastSegmentIndex]?.decision_records ?? [];
-  return {
-    segmentIndex: lastSegmentIndex,
-    records: nextLastRecords.slice(previousLastRecords.length),
-  };
-}
-
 function parseRun(row: RunRow): StoredRun {
   const parsedState = JSON.parse(row.state_json) as EngineState;
   const versions = parsedVersions(row.versions_json, parsedState);
@@ -750,6 +702,7 @@ function parseRun(row: RunRow): StoredRun {
     writerEvidence: parsedWriterEvidence(row.writer_evidence_json),
     writerStarted: row.writer_started === 1 || row.writer_evidence_json !== null,
     decisionOrderHighWater: row.decision_order_high_water,
+    decisionRecordsRevision: row.decision_records_revision,
     paidDispatchState: row.paid_dispatch_state ?? "legacy",
     paidDispatchCutoverUsage: row.paid_dispatch_cutover_usage_json === null
       ? undefined
@@ -908,6 +861,8 @@ export class GameDatabase {
         writer_evidence_json TEXT,
         writer_started INTEGER NOT NULL DEFAULT 0,
         decision_order_high_water INTEGER NOT NULL DEFAULT 0,
+        decision_records_revision INTEGER NOT NULL DEFAULT 0,
+        decision_records_integrity INTEGER NOT NULL DEFAULT 0,
         paid_dispatch_state TEXT NOT NULL DEFAULT 'legacy',
         paid_dispatch_cutover_usage_json TEXT,
         paid_dispatch_cutover_decision_order INTEGER,
@@ -1124,6 +1079,26 @@ export class GameDatabase {
     this.ensureColumn("runs", "writer_evidence_json", "TEXT");
     this.ensureColumn("runs", "writer_started", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("runs", "decision_order_high_water", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "decision_records_revision", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("runs", "decision_records_integrity", "INTEGER NOT NULL DEFAULT 0");
+    this.raw.exec(`
+      CREATE TRIGGER IF NOT EXISTS decision_records_invalidate_after_insert
+      AFTER INSERT ON decision_records
+      BEGIN
+        UPDATE runs SET decision_records_integrity = 0 WHERE run_id = NEW.run_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS decision_records_invalidate_after_delete
+      AFTER DELETE ON decision_records
+      BEGIN
+        UPDATE runs SET decision_records_integrity = 0 WHERE run_id = OLD.run_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS decision_records_invalidate_after_update
+      AFTER UPDATE ON decision_records
+      BEGIN
+        UPDATE runs SET decision_records_integrity = 0
+        WHERE run_id = OLD.run_id OR run_id = NEW.run_id;
+      END;
+    `);
     const eventCountAdded = this.ensureColumn("runs", "event_count", "INTEGER NOT NULL DEFAULT 0");
     if (eventCountAdded) {
       this.raw.prepare(`
@@ -1789,75 +1764,79 @@ export class GameDatabase {
 
   private rebuildDecisionRecordsUnsafe(runId: string, evidence: WriterEvidence | undefined): void {
     this.raw.prepare("DELETE FROM decision_records WHERE run_id = ?").run(runId);
-    if (evidence === undefined) return;
-    const insert = this.raw.prepare(`
-      INSERT INTO decision_records(run_id, segment_index, decision_id, record_json)
-      VALUES (?, ?, ?, ?)
-    `);
-    writerEvidenceTraces(evidence).forEach((trace, segmentIndex) => {
-      for (const record of trace.decision_records ?? []) {
-        insert.run(
-          runId,
-          segmentIndex,
-          record.decision_id,
-          JSON.stringify(decisionRecordForRun(record, runId)),
-        );
-      }
-    });
+    if (evidence !== undefined) {
+      const insert = this.raw.prepare(`
+        INSERT INTO decision_records(run_id, segment_index, decision_id, record_json)
+        VALUES (?, ?, ?, ?)
+      `);
+      writerEvidenceTraces(evidence).forEach((trace, segmentIndex) => {
+        for (const record of trace.decision_records ?? []) {
+          insert.run(
+            runId,
+            segmentIndex,
+            record.decision_id,
+            JSON.stringify(decisionRecordForRun(record, runId)),
+          );
+        }
+      });
+    }
+    this.markDecisionRecordsSyncedUnsafe(runId);
   }
 
-  private storedDecisionRecordTailsMatchUnsafe(
+  private markDecisionRecordsSyncedUnsafe(runId: string): void {
+    this.raw.prepare(`
+      UPDATE runs
+      SET decision_records_revision = decision_records_revision + 1,
+          decision_records_integrity = 1
+      WHERE run_id = ?
+    `).run(runId);
+  }
+
+  private decisionRecordsAppendMatchesEvidence(
+    evidence: WriterEvidence,
+    append: DecisionRecordsAppend,
+  ): boolean {
+    const segmentIndex = evidence.kind === "resumed"
+      ? evidence.replaySegments.length - 1
+      : evidence.replaySegments.length;
+    if (append.segmentIndex !== segmentIndex || segmentIndex < 0) return false;
+    const trace = evidence.replaySegments.at(-1) ??
+      (evidence.kind === "resumed" ? undefined : evidence.replayTrace);
+    const evidenceRecords = trace?.decision_records ?? [];
+    if (append.records.length > evidenceRecords.length) return false;
+    const suffixStart = evidenceRecords.length - append.records.length;
+    return append.records.every((record, index) =>
+      JSON.stringify(record) === JSON.stringify(evidenceRecords[suffixStart + index]));
+  }
+
+  private canAppendDecisionRecordsUnsafe(
     runId: string,
     evidence: WriterEvidence,
+    append: DecisionRecordsAppend,
   ): boolean {
-    const traces = writerEvidenceTraces(evidence);
-    const unexpectedSegment = this.raw.prepare(`
-      SELECT segment_index FROM decision_records
-      WHERE run_id = ? AND segment_index >= ?
-      LIMIT 1
-    `).get(runId, traces.length) as { segment_index: number } | undefined;
-    if (unexpectedSegment !== undefined) return false;
-
-    const storedRecord = this.raw.prepare(`
-      SELECT record_json FROM decision_records
-      WHERE run_id = ? AND segment_index = ? AND decision_id = ?
-    `);
-    const anyStoredRecord = this.raw.prepare(`
-      SELECT 1 AS present FROM decision_records
-      WHERE run_id = ? AND segment_index = ?
-      LIMIT 1
-    `);
-    for (let segmentIndex = 0; segmentIndex < traces.length; segmentIndex += 1) {
-      const records = traces[segmentIndex]?.decision_records ?? [];
-      const lastRecord = records.at(-1);
-      if (lastRecord === undefined) {
-        if (anyStoredRecord.get(runId, segmentIndex) !== undefined) return false;
-        continue;
-      }
-      const row = storedRecord.get(
-        runId,
-        segmentIndex,
-        lastRecord.decision_id,
-      ) as { record_json: string } | undefined;
-      if (row?.record_json !== JSON.stringify(decisionRecordForRun(lastRecord, runId))) {
-        return false;
-      }
-    }
-    return true;
+    if (!Number.isSafeInteger(append.baseRevision) || append.baseRevision < 0 ||
+        !this.decisionRecordsAppendMatchesEvidence(evidence, append)) return false;
+    const row = this.raw.prepare(`
+      SELECT decision_records_revision, decision_records_integrity
+      FROM runs WHERE run_id = ?
+    `).get(runId) as {
+      decision_records_revision: number;
+      decision_records_integrity: number;
+    } | undefined;
+    return row?.decision_records_revision === append.baseRevision &&
+      row.decision_records_integrity === 1;
   }
 
   private syncDecisionRecordsUnsafe(
     runId: string,
     evidence: WriterEvidence | undefined,
-    previousEvidence?: WriterEvidence,
+    append?: DecisionRecordsAppend,
   ): void {
-    if (previousEvidence !== undefined && evidence !== undefined) {
-      const appended = appendedDecisionRecords(previousEvidence, evidence);
-      if (appended !== undefined &&
-          this.storedDecisionRecordTailsMatchUnsafe(runId, previousEvidence)) {
-        this.insertDecisionRecordsUnsafe(runId, appended.segmentIndex, appended.records);
-        return;
-      }
+    if (evidence !== undefined && append !== undefined &&
+        this.canAppendDecisionRecordsUnsafe(runId, evidence, append)) {
+      this.insertDecisionRecordsUnsafe(runId, append.segmentIndex, append.records);
+      if (append.records.length > 0) this.markDecisionRecordsSyncedUnsafe(runId);
+      return;
     }
     this.rebuildDecisionRecordsUnsafe(runId, evidence);
   }
@@ -3067,12 +3046,9 @@ export class GameDatabase {
     decision: StoredDecision,
     expiredDecisionIds: readonly string[] = [],
     writerEvidence?: WriterEvidence,
+    decisionRecordsAppend?: DecisionRecordsAppend,
   ): void {
     const transaction = this.raw.transaction(() => {
-      const previous = this.raw.prepare(
-        "SELECT writer_evidence_json FROM runs WHERE run_id = ?",
-      ).get(runId) as { writer_evidence_json: string | null } | undefined;
-      const previousEvidence = parsedWriterEvidence(previous?.writer_evidence_json);
       this.raw.prepare(`
         UPDATE runs SET state_json = ?,
           writer_evidence_json = ?,
@@ -3113,7 +3089,7 @@ export class GameDatabase {
         decision.timelineId,
         decision.sourceEvent === null ? null : JSON.stringify(decision.sourceEvent),
       );
-      this.syncDecisionRecordsUnsafe(runId, writerEvidence, previousEvidence);
+      this.syncDecisionRecordsUnsafe(runId, writerEvidence, decisionRecordsAppend);
     });
     transaction();
   }
@@ -3172,11 +3148,12 @@ export class GameDatabase {
         );
       }
       const previous = this.raw.prepare(
-        "SELECT state_json, writer_evidence_json, timeline_id, event_count " +
+        "SELECT state_json, (writer_evidence_json IS NOT NULL) AS has_writer_evidence, " +
+          "timeline_id, event_count " +
         "FROM runs WHERE run_id = ?",
       ).get(runId) as {
         state_json: string;
-        writer_evidence_json: string | null;
+        has_writer_evidence: number;
         timeline_id: string;
         event_count: number;
       } | undefined;
@@ -3218,7 +3195,7 @@ export class GameDatabase {
         ? incrementalEventRows
         : eventsWithChainHashes(state.events).slice(oldEventCount);
       const unrecordedWorldBatch = options.writerEvidence === undefined &&
-        previous?.writer_evidence_json !== null &&
+        previous?.has_writer_evidence === 1 &&
         previousState !== undefined &&
         (previousState.world.state_version !== state.world.state_version ||
           previousState.world.state_hash !== state.world.state_hash ||
@@ -3286,7 +3263,7 @@ export class GameDatabase {
         this.syncDecisionRecordsUnsafe(
           runId,
           options.writerEvidence,
-          parsedWriterEvidence(previous?.writer_evidence_json),
+          options.decisionRecordsAppend,
         );
       }
     });

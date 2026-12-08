@@ -21,6 +21,7 @@ import {
   type EngineState,
 } from "@cog/engine";
 import {
+  type DecisionRecordsAppend,
   type StoredDecision,
   type WriterEvidence,
 } from "../src/database.js";
@@ -228,6 +229,26 @@ function decisionRows(app: CogServer, runId: string): DecisionRecordRow[] {
   `).all(runId) as DecisionRecordRow[];
 }
 
+function decisionRecordRevision(app: CogServer, runId: string): number {
+  const row = app.gameDatabase.raw.prepare("SELECT * FROM runs WHERE run_id = ?")
+    .get(runId) as Record<string, unknown> | undefined;
+  const revision = row?.["decision_records_revision"];
+  return typeof revision === "number" ? revision : 0;
+}
+
+function decisionRecordsAppend(
+  app: CogServer,
+  runId: string,
+  evidence: WriterEvidence,
+  records: readonly DramaticDecisionRecord[] = [],
+): DecisionRecordsAppend {
+  return {
+    baseRevision: decisionRecordRevision(app, runId),
+    segmentIndex: writerTraces(evidence).length - 1,
+    records,
+  };
+}
+
 function expectRowsMatchOracle(app: CogServer, runId: string): void {
   expect(decisionRows(app, runId)).toEqual(oracleRows(storedEvidence(app, runId), runId));
 }
@@ -281,6 +302,7 @@ function commitEvidence(
   app: CogServer,
   runId: string,
   evidence: WriterEvidence,
+  append?: DecisionRecordsAppend,
 ): void {
   const state = storedState(app, runId);
   app.gameDatabase.commitState(
@@ -288,7 +310,7 @@ function commitEvidence(
     state,
     state.events.length,
     state.memories.length,
-    { writerEvidence: evidence },
+    { writerEvidence: evidence, decisionRecordsAppend: append },
   );
 }
 
@@ -303,6 +325,38 @@ function evidenceWithRecords(
     evidence = appendRecord(evidence, syntheticRecord(template, startingOrder + offset));
   }
   return evidence;
+}
+
+function testDecision(
+  app: CogServer,
+  runId: string,
+  state: EngineState,
+  decisionId: string,
+  order: number,
+): StoredDecision {
+  const timeline = app.gameDatabase.raw.prepare(
+    "SELECT timeline_id FROM runs WHERE run_id = ?",
+  ).get(runId) as { timeline_id: string };
+  return {
+    decisionId,
+    runId,
+    actorId: "chr_xiaoqing",
+    issuedTick: state.world.sim_tick,
+    expiresAtMs: Date.now() + 60_000,
+    maxModelCalls: 3,
+    attemptsUsed: 0,
+    contextDigest: "sha256:" + "0".repeat(64),
+    readSet: {},
+    context: {} as DecisionContext,
+    status: "open",
+    reason: "perceived_event",
+    sourceEventId: null,
+    order,
+    outcome: null,
+    outcomeJson: null,
+    timelineId: timeline.timeline_id,
+    sourceEvent: null,
+  };
 }
 
 describe("incremental decision record persistence", () => {
@@ -385,6 +439,143 @@ describe("incremental decision record persistence", () => {
     );
     expect(loaded.response.status).toBe(200);
     expect(decisionRows(app, run.runId)).toEqual(savedRows);
+    expectRowsMatchOracle(app, run.runId);
+  });
+
+  it("rebuilds when replacement evidence changes only a middle decision record", async () => {
+    const { app, client } = await startServer();
+    const run = await createMockRun(client, "wld_decision_record_middle_replace");
+    const template = await recordTemplate();
+    const initial = storedEvidence(app, run.runId);
+    if (initial === undefined) throw new Error("Mock run has no writer evidence.");
+
+    let evidence = initial;
+    for (let order = 1; order <= 3; order += 1) {
+      evidence = appendRecord(evidence, { ...syntheticRecord(template, order), attempts_used: 1 });
+    }
+    commitEvidence(app, run.runId, evidence);
+
+    const traces = writerTraces(evidence);
+    const lastTrace = traces.at(-1);
+    if (lastTrace === undefined) throw new Error("Expected a replay trace.");
+    const records = lastTrace.decision_records ?? [];
+    const middle = records[1];
+    if (middle === undefined) throw new Error("Expected a middle decision record.");
+    const replacement = withWriterTraces(evidence, [
+      ...traces.slice(0, -1),
+      {
+        ...lastTrace,
+        decision_records: [records[0], { ...middle, attempts_used: 2 }, records[2]],
+      } as ReplayTrace,
+    ]);
+
+    commitEvidence(app, run.runId, replacement);
+
+    expectRowsMatchOracle(app, run.runId);
+    expect(JSON.parse(decisionRows(app, run.runId)[1]?.record_json ?? "null"))
+      .toMatchObject({ attempts_used: 2 });
+  });
+
+  it("restores a missing middle SQLite row even when the stored tail still matches", async () => {
+    const { app, client } = await startServer();
+    const run = await createMockRun(client, "wld_decision_record_missing_middle");
+    const template = await recordTemplate();
+    const initial = storedEvidence(app, run.runId);
+    if (initial === undefined) throw new Error("Mock run has no writer evidence.");
+    const evidence = evidenceWithRecords(initial, template, 3);
+    commitEvidence(app, run.runId, evidence);
+
+    const middle = decisionRows(app, run.runId)[1];
+    if (middle === undefined) throw new Error("Expected a middle decision-record row.");
+    app.gameDatabase.raw.prepare(`
+      DELETE FROM decision_records
+      WHERE run_id = ? AND segment_index = ? AND decision_id = ?
+    `).run(run.runId, middle.segment_index, middle.decision_id);
+    expect(decisionRows(app, run.runId)).toHaveLength(2);
+
+    commitEvidence(app, run.runId, evidence);
+
+    expect(decisionRows(app, run.runId)).toHaveLength(3);
+    expectRowsMatchOracle(app, run.runId);
+
+    const appendedRecord = syntheticRecord(template, 4);
+    const candidate = appendRecord(evidence, appendedRecord);
+    const append = decisionRecordsAppend(app, run.runId, evidence, [appendedRecord]);
+    app.gameDatabase.raw.prepare(`
+      DELETE FROM decision_records
+      WHERE run_id = ? AND segment_index = ? AND decision_id = ?
+    `).run(run.runId, middle.segment_index, middle.decision_id);
+
+    commitEvidence(app, run.runId, candidate, append);
+
+    expect(decisionRows(app, run.runId)).toHaveLength(4);
+    expectRowsMatchOracle(app, run.runId);
+  });
+
+  it("uses verified append metadata without parsing previous evidence on zero-row commits", async () => {
+    const { app, client } = await startServer();
+    const commitRun = await createMockRun(client, "wld_decision_record_no_commit_reparse");
+    const commitEvidenceBefore = storedEvidence(app, commitRun.runId);
+    if (commitEvidenceBefore === undefined) throw new Error("Mock run has no writer evidence.");
+    const commitEvidenceAfter = appendStep(commitEvidenceBefore, { op: "advance", ticks: 0 });
+    const commitAppend = decisionRecordsAppend(app, commitRun.runId, commitEvidenceBefore);
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = '{invalid previous evidence' WHERE run_id = ?",
+    ).run(commitRun.runId);
+    const commitState = storedState(app, commitRun.runId);
+    expect(() => app.gameDatabase.commitState(
+      commitRun.runId,
+      commitState,
+      commitState.events.length,
+      commitState.memories.length,
+      {
+        writerEvidence: commitEvidenceAfter,
+        decisionRecordsAppend: commitAppend,
+      },
+    )).not.toThrow();
+    expectRowsMatchOracle(app, commitRun.runId);
+
+    const issueRun = await createMockRun(client, "wld_decision_record_no_issue_reparse");
+    const issueEvidenceBefore = storedEvidence(app, issueRun.runId);
+    if (issueEvidenceBefore === undefined) throw new Error("Mock run has no writer evidence.");
+    const issueEvidenceAfter = appendStep(issueEvidenceBefore, { op: "advance", ticks: 0 });
+    const issueAppend = decisionRecordsAppend(app, issueRun.runId, issueEvidenceBefore);
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = '{invalid previous evidence' WHERE run_id = ?",
+    ).run(issueRun.runId);
+    const issueState = storedState(app, issueRun.runId);
+    expect(() => app.gameDatabase.insertDecision(
+      issueRun.runId,
+      issueState,
+      testDecision(app, issueRun.runId, issueState, "dec_perf_no_reparse", 10_000),
+      [],
+      issueEvidenceAfter,
+      issueAppend,
+    )).not.toThrow();
+    expectRowsMatchOracle(app, issueRun.runId);
+  });
+
+  it("rebuilds a valid replacement when persisted evidence has an empty checks array", async () => {
+    const { app, client } = await startServer();
+    const run = await createMockRun(client, "wld_decision_record_empty_checks");
+    const template = await recordTemplate();
+    const initial = storedEvidence(app, run.runId);
+    if (initial === undefined) throw new Error("Mock run has no writer evidence.");
+    const valid = evidenceWithRecords(initial, template, 2);
+    commitEvidence(app, run.runId, valid);
+
+    const traces = writerTraces(valid);
+    const first = traces[0];
+    if (first === undefined) throw new Error("Expected a replay trace.");
+    const malformed = withWriterTraces(valid, [
+      { ...first, checks: [] } as unknown as ReplayTrace,
+      ...traces.slice(1),
+    ]);
+    app.gameDatabase.raw.prepare(
+      "UPDATE runs SET writer_evidence_json = ? WHERE run_id = ?",
+    ).run(JSON.stringify(malformed), run.runId);
+
+    expect(() => commitEvidence(app, run.runId, valid)).not.toThrow();
     expectRowsMatchOracle(app, run.runId);
   });
 
@@ -472,20 +663,22 @@ describe("incremental decision record persistence", () => {
     const before = evidenceWithRecords(initial, template, 4);
     commitEvidence(app, run.runId, before);
     const beforeRows = decisionRows(app, run.runId);
-    const candidate = appendRecord(before, syntheticRecord(template, 5));
+    const appendedRecord = syntheticRecord(template, 5);
+    const candidate = appendRecord(before, appendedRecord);
+    const append = decisionRecordsAppend(app, run.runId, before, [appendedRecord]);
 
     app.gameDatabase.raw.exec(`
       CREATE TRIGGER fail_incremental_decision_record_insert
       BEFORE INSERT ON decision_records WHEN NEW.decision_id = 'dec_perf000005'
       BEGIN SELECT RAISE(ABORT, 'forced decision record failure'); END;
     `);
-    expect(() => commitEvidence(app, run.runId, candidate))
+    expect(() => commitEvidence(app, run.runId, candidate, append))
       .toThrow(/forced decision record failure/u);
     expect(storedEvidence(app, run.runId)).toEqual(before);
     expect(decisionRows(app, run.runId)).toEqual(beforeRows);
 
     app.gameDatabase.raw.exec("DROP TRIGGER fail_incremental_decision_record_insert");
-    commitEvidence(app, run.runId, candidate);
+    commitEvidence(app, run.runId, candidate, append);
     expectRowsMatchOracle(app, run.runId);
     expect(decisionRows(app, run.runId).map((row) => row.decision_id))
       .toEqual([...new Set(decisionRows(app, run.runId).map((row) => row.decision_id))]);
@@ -507,8 +700,10 @@ describe("incremental decision record persistence", () => {
       AFTER INSERT ON decision_records
       BEGIN UPDATE decision_record_insert_audit SET insert_count = insert_count + 1; END;
     `);
-    evidence = evidenceWithRecords(evidence, template, 2, 26);
-    commitEvidence(app, run.runId, evidence);
+    const appendedRecords = [syntheticRecord(template, 26), syntheticRecord(template, 27)];
+    const append = decisionRecordsAppend(app, run.runId, evidence, appendedRecords);
+    for (const record of appendedRecords) evidence = appendRecord(evidence, record);
+    commitEvidence(app, run.runId, evidence, append);
     const appendedCount = app.gameDatabase.raw.prepare(
       "SELECT insert_count FROM decision_record_insert_audit",
     ).get() as { insert_count: number };
@@ -520,30 +715,15 @@ describe("incremental decision record persistence", () => {
     ).run();
     const stepOnlyEvidence = appendStep(evidence, { op: "advance", ticks: 0 });
     const state = storedState(app, run.runId);
-    const timeline = app.gameDatabase.raw.prepare(
-      "SELECT timeline_id FROM runs WHERE run_id = ?",
-    ).get(run.runId) as { timeline_id: string };
-    const decision: StoredDecision = {
-      decisionId: "dec_perf_step_only",
-      runId: run.runId,
-      actorId: "chr_xiaoqing",
-      issuedTick: state.world.sim_tick,
-      expiresAtMs: Date.now() + 60_000,
-      maxModelCalls: 3,
-      attemptsUsed: 0,
-      contextDigest: "sha256:" + "0".repeat(64),
-      readSet: {},
-      context: {} as DecisionContext,
-      status: "open",
-      reason: "perceived_event",
-      sourceEventId: null,
-      order: 1_000,
-      outcome: null,
-      outcomeJson: null,
-      timelineId: timeline.timeline_id,
-      sourceEvent: null,
-    };
-    app.gameDatabase.insertDecision(run.runId, state, decision, [], stepOnlyEvidence);
+    const decision = testDecision(app, run.runId, state, "dec_perf_step_only", 1_000);
+    app.gameDatabase.insertDecision(
+      run.runId,
+      state,
+      decision,
+      [],
+      stepOnlyEvidence,
+      decisionRecordsAppend(app, run.runId, evidence),
+    );
     const stepOnlyCount = app.gameDatabase.raw.prepare(
       "SELECT insert_count FROM decision_record_insert_audit",
     ).get() as { insert_count: number };
